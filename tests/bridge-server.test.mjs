@@ -1,0 +1,335 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { BridgeStore } from '../dsh-plugin/lib/bridge-store.mjs';
+import {
+  DEFAULT_CLI_RUN_PERMISSION_PROFILE,
+  buildQuotaView,
+  resolveCliRunPermissionProfile,
+  startBridgeServer,
+} from '../dsh-plugin/lib/bridge-server.mjs';
+import { readDiscovery } from '../dsh-plugin/lib/protocol.mjs';
+
+function rawHttpRequest({ port, path, method = 'GET', headers = {}, body = '' }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path, method, headers }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+test('BridgeServer loopback auth, Host/Origin guard, port fallback, and Streamable HTTP /mcp', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-bridge-srv-'));
+  const discoveryFile = join(tmpDir, 'bridge.json');
+  const store = new BridgeStore();
+
+  // Occupy an ephemeral port first to test EADDRINUSE fallback
+  const blocker = http.createServer((_req, res) => res.end('busy'));
+  await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+  const busyPort = blocker.address().port;
+
+  let srv;
+  try {
+    srv = await startBridgeServer({}, store, {
+      host: '127.0.0.1',
+      port: busyPort,
+      portFallback: true,
+      discoveryFile,
+    });
+    assert.notEqual(srv.port, busyPort);
+    assert.ok(srv.port > 0);
+
+    const disc = readDiscovery(discoveryFile);
+    assert.equal(disc.port, srv.port);
+    assert.equal(disc.secret, srv.secret);
+
+    // Health without secret returns minimal liveness
+    const healthAnon = await fetch(`http://127.0.0.1:${srv.port}/bridge/health`);
+    assert.equal(healthAnon.status, 200);
+    const healthAnonJson = await healthAnon.json();
+    assert.equal(healthAnonJson.ok, true);
+    assert.equal(healthAnonJson.counts, undefined);
+
+    // Protected route without secret -> 401
+    const unauth = await fetch(`http://127.0.0.1:${srv.port}/bridge/context`);
+    assert.equal(unauth.status, 401);
+
+    // Bearer auth works
+    const authed = await fetch(`http://127.0.0.1:${srv.port}/bridge/health`, {
+      headers: { Authorization: `Bearer ${srv.secret}` },
+    });
+    assert.equal(authed.status, 200);
+    const authedJson = await authed.json();
+    assert.equal(authedJson.port, srv.port);
+    assert.ok(authedJson.counts);
+
+    // Non-loopback Host header -> 403
+    const badHost = await rawHttpRequest({
+      port: srv.port,
+      path: '/bridge/health',
+      headers: { Host: 'evil.example.com:47821', 'x-bridge-secret': srv.secret },
+    });
+    assert.equal(badHost.status, 403);
+
+    // Non-loopback Origin header -> 403
+    const badOrigin = await fetch(`http://127.0.0.1:${srv.port}/bridge/health`, {
+      headers: { Origin: 'https://evil.example.com', 'x-bridge-secret': srv.secret },
+    });
+    assert.equal(badOrigin.status, 403);
+
+    // Streamable HTTP /mcp initialize + tools/list + tools/call
+    const mcpInit = await fetch(`http://127.0.0.1:${srv.port}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-bridge-secret': srv.secret },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }),
+    });
+    assert.equal(mcpInit.status, 200);
+    const initJson = await mcpInit.json();
+    assert.equal(initJson.result.serverInfo.name, 'dsh-agy-bridge');
+    assert.ok(mcpInit.headers.get('mcp-session-id'));
+
+    const mcpList = await fetch(`http://127.0.0.1:${srv.port}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-bridge-secret': srv.secret },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+    });
+    const listJson = await mcpList.json();
+    const hostToolNames = listJson.result.tools.map((t) => t.name);
+    assert.equal(hostToolNames.length, 8);
+    assert.ok(hostToolNames.includes('dsh_exec'));
+
+    const mcpCall = await fetch(`http://127.0.0.1:${srv.port}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-bridge-secret': srv.secret },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'dsh_notify', arguments: { title: 'MCP HTTP', message: 'hello from /mcp' } },
+      }),
+    });
+    const callJson = await mcpCall.json();
+    assert.equal(callJson.result.isError, undefined);
+    // Compact JSON (no pretty-print newline indentation)
+    assert.equal(callJson.result.content[0].text.includes('\n  '), false);
+    assert.equal(store.unreadCount(), 1);
+  } finally {
+    store.dispose();
+    if (srv) await srv.close();
+    await new Promise((resolve) => blocker.close(() => resolve()));
+    assert.equal(readDiscovery(discoveryFile), null);
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('BridgeServer P0 context filtering, incremental mode, subagent filter, and P1 wait-turn', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-bridge-opt-'));
+  const discoveryFile = join(tmpDir, 'bridge.json');
+  const store = new BridgeStore();
+
+  let running = true;
+  const events = [
+    { seq: 1, type: 'user/message', data: { content: [{ type: 'text', text: '<system-reminder>big noise</system-reminder>' }] }, time: 100 },
+    { seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: 'Time sampled while preparing turn 2026' }] }, time: 200 },
+    { seq: 3, type: 'user/message', data: { content: [{ type: 'text', text: '（过程纪律提醒）请先读文件' }] }, time: 300 },
+    { seq: 4, type: 'user/message', data: { content: [{ type: 'text', text: 'Real prompt\n<system-reminder>inline noise</system-reminder>' }] }, time: 400 },
+    { seq: 5, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'First reply' }] } }, time: 500 },
+  ];
+
+  const mockCtx = {
+    workspaceRegistry: { list: () => [{ id: 'w1', title: 'Main', path: 'd:/workspace/demo' }] },
+    sessionController: {
+      async list() {
+        return {
+          items: [
+            { sessionId: 'main-1', cwd: 'd:/workspace/demo', running, origin: 'user', projections: { values: { title: 'Main' } } },
+            { sessionId: 'sub-1', cwd: 'd:/workspace/demo', running: false, origin: 'subagent', projections: { values: { title: 'Sub' } } },
+          ],
+        };
+      },
+    },
+    sessionQuery: {
+      async readSession() {
+        return { events };
+      },
+    },
+  };
+
+  let srv;
+  try {
+    srv = await startBridgeServer(mockCtx, store, { host: '127.0.0.1', port: 0, discoveryFile });
+    const headers = { 'x-bridge-secret': srv.secret, 'content-type': 'application/json' };
+
+    // Discovery mode (no sessionId): includes metadata, filters subagents and system noise
+    const discRes = await fetch(`http://127.0.0.1:${srv.port}/bridge/context`, { headers });
+    const disc = await discRes.json();
+    assert.equal(disc.activeSessionId, 'main-1');
+    assert.equal(disc.sessionRunning, true);
+    assert.equal(disc.lastSeq, 5);
+    assert.equal(disc.sessions.length, 1);
+    assert.equal(disc.sessions[0].sessionId, 'main-1');
+    assert.equal(disc.recentMessages.length, 2);
+    assert.equal(disc.recentMessages[0].text, 'Real prompt');
+    assert.equal(disc.recentMessages[1].text, 'First reply');
+
+    // Incremental mode (with sessionId + sinceSeq + roles): omits metadata
+    const incRes = await fetch(
+      `http://127.0.0.1:${srv.port}/bridge/context?sessionId=main-1&sinceSeq=4&roles=assistant`,
+      { headers },
+    );
+    const inc = await incRes.json();
+    assert.equal(inc.workspaces, undefined);
+    assert.equal(inc.sessions, undefined);
+    assert.equal(inc.lastSeq, 5);
+    assert.equal(inc.recentMessages.length, 1);
+    assert.equal(inc.recentMessages[0].seq, 5);
+
+    // P1 wait-turn: resolves immediately when turn ends with new assistant message
+    const waitPromise = fetch(`http://127.0.0.1:${srv.port}/bridge/wait-turn`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ sessionId: 'main-1', sinceSeq: 5, timeoutSec: 10 }),
+    }).then((r) => r.json());
+
+    setTimeout(() => {
+      events.push({
+        seq: 6,
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: 'Turn completed answer' }] } },
+        time: 600,
+      });
+      running = false;
+      store.noteSessionActivity('main-1', false);
+    }, 80);
+
+    const waitOut = await waitPromise;
+    assert.equal(waitOut.ok, true);
+    assert.equal(waitOut.status, 'completed');
+    assert.equal(waitOut.sessionRunning, false);
+    assert.equal(waitOut.lastSeq, 6);
+    assert.equal(waitOut.messages.length, 1);
+    assert.equal(waitOut.messages[0].text, 'Turn completed answer');
+  } finally {
+    store.dispose();
+    if (srv) await srv.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('/bridge/cli/run 默认权限档：未传 collab，显式档位保留', () => {
+  assert.equal(DEFAULT_CLI_RUN_PERMISSION_PROFILE, 'collab');
+  assert.equal(resolveCliRunPermissionProfile(undefined), 'collab');
+  assert.equal(resolveCliRunPermissionProfile({}), 'collab');
+  assert.equal(resolveCliRunPermissionProfile({ permissionProfile: '  ' }), 'collab');
+  assert.equal(resolveCliRunPermissionProfile({ permissionProfile: 'full' }), 'full');
+  assert.equal(resolveCliRunPermissionProfile({ permissionProfile: 'workspace' }), 'workspace');
+  assert.equal(resolveCliRunPermissionProfile({ permissionProfile: 'evil' }), 'collab');
+});
+
+test('/bridge/exec：放行只读命令并返回文本，破坏性命令返回 400', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-bridge-exec-'));
+  const discoveryFile = join(tmpDir, 'bridge.json');
+  const store = new BridgeStore();
+  let srv;
+  try {
+    srv = await startBridgeServer({}, store, { host: '127.0.0.1', port: 0, discoveryFile });
+    const headers = { 'content-type': 'application/json', 'x-bridge-secret': srv.secret };
+
+    const okRes = await fetch(`http://127.0.0.1:${srv.port}/bridge/exec`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ command: 'console.log("exec-ok")', interpreter: 'node', timeoutSec: 30 }),
+    });
+    assert.equal(okRes.status, 200);
+    const okJson = await okRes.json();
+    assert.equal(okJson.ok, true);
+    assert.match(okJson.stdout, /exec-ok/);
+    assert.match(okJson.text, /\[DSH exec\]/);
+
+    // 非 0 退出码：命令确实执行过，必须 200 且完整保留 stdout/stderr（P1-1 回归）
+    const failedRes = await fetch(`http://127.0.0.1:${srv.port}/bridge/exec`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        command: 'console.log("out-line"); console.error("err-line"); process.exit(2)',
+        interpreter: 'node',
+        timeoutSec: 30,
+      }),
+    });
+    assert.equal(failedRes.status, 200, '执行过但非 0 退出不得映射为 400');
+    const failedJson = await failedRes.json();
+    assert.equal(failedJson.ok, false);
+    assert.equal(failedJson.code, 'EXEC_FAILED');
+    assert.equal(failedJson.exitCode, 2);
+    assert.match(failedJson.stdout, /out-line/);
+    assert.match(failedJson.stderr, /err-line/);
+    assert.match(failedJson.text, /\[DSH exec\]/);
+
+    // 超时：同样返回 200 并标记 timedOut（进程树已回收）
+    const timeoutRes = await fetch(`http://127.0.0.1:${srv.port}/bridge/exec`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        command: 'console.log("before-timeout"); setTimeout(() => {}, 5000)',
+        interpreter: 'node',
+        timeoutSec: 1,
+      }),
+    });
+    assert.equal(timeoutRes.status, 200);
+    const timeoutJson = await timeoutRes.json();
+    assert.equal(timeoutJson.ok, false);
+    assert.equal(timeoutJson.code, 'EXEC_TIMEOUT');
+    assert.equal(timeoutJson.timedOut, true);
+    assert.match(timeoutJson.stdout, /before-timeout/, '超时前已产生的输出必须保留');
+
+    const deniedRes = await fetch(`http://127.0.0.1:${srv.port}/bridge/exec`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ command: 'rm -rf /' }),
+    });
+    assert.equal(deniedRes.status, 400);
+    const deniedJson = await deniedRes.json();
+    assert.equal(deniedJson.ok, false);
+    assert.equal(deniedJson.code, 'EXEC_DENIED');
+  } finally {
+    store.dispose();
+    if (srv) await srv.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+test('buildQuotaView: 只给水位与重置时间，不做费用换算', () => {
+  const view = buildQuotaView({
+    ok: true,
+    families: {
+      gemini: {
+        fiveHour: { remainingPct: 42, resetText: '3h' },
+        weekly: { remainingPct: 12, resetText: '6d' },
+      },
+    },
+    buckets: {},
+    lowestRemainingPct: 12,
+  });
+  assert.equal(view.fiveHourPct, 42);
+  assert.equal(view.fiveHourResetAt, '3h');
+  assert.equal(view.sevenDayPct, 12);
+  assert.equal(view.sevenDayResetAt, '6d');
+  assert.equal(view.stale, false);
+  assert.equal(view.available, true);
+  assert.ok(view.sampledAt > 0);
+  assert.equal(Object.prototype.hasOwnProperty.call(view, 'estimatedCost'), false, '严禁伪造费用换算');
+
+  const empty = buildQuotaView(null);
+  assert.equal(empty.fiveHourPct, null);
+  assert.equal(empty.available, false);
+  assert.equal(empty.stale, true);
+});

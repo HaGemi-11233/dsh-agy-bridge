@@ -1,0 +1,39 @@
+{
+  "_comment": [
+    "Antigravity 全局权限建议（桌面端 Settings > General > Global Permissions；CLI 端 ~/.gemini/antigravity-cli/settings.json 的 permissions）。",
+    "模板占位符：${AGY_HOME} 由 scripts/apply-global-permissions.mjs 在合并时替换为本机 home（已剥盘符），换机器无需手改。",
+    "Windows 路径铁律：AGY 在匹配前会自动剥离盘符（C:）并把反斜杠转为 /，因此这里一律写 ${AGY_HOME}/...；若写成 C:/... 规则会静默失效（不报错、也不生效）。",
+    "优先级 Deny > Ask > Allow：read_file(*) 负责跨区只读零弹框，下面的 deny 仍会硬拦截高敏凭据。",
+    "deny 中 read_file 与 write_file 成对出现；只防篡改的宿主配置只写 write_file。",
+    "mcp 前缀同时列新旧两个：dsh-agy-bridge_dsh 为正式名，dsh-bridge_dsh 为旧插件名，保证升级期两端都能放行。"
+  ],
+  "_home": "${AGY_HOME}",
+  "allow": [
+    "read_file(*)",
+    "command(*)",
+    "read_url(*)",
+    "mcp(dsh-agy-bridge_dsh/*)",
+    "mcp(dsh-bridge_dsh/*)",
+    "mcp(agy-fast_fast/*)"
+  ],
+  "deny": [
+    "read_file(${AGY_HOME}/.ssh)",
+    "write_file(${AGY_HOME}/.ssh)",
+    "read_file(${AGY_HOME}/.aws)",
+    "write_file(${AGY_HOME}/.aws)",
+    "read_file(${AGY_HOME}/.gnupg)",
+    "write_file(${AGY_HOME}/.gnupg)",
+    "read_file(${AGY_HOME}/.dsh/.credentials.yaml)",
+    "write_file(${AGY_HOME}/.dsh/.credentials.yaml)",
+    "read_file(${AGY_HOME}/.dsh/dsh-agy-bridge.json)",
+    "write_file(${AGY_HOME}/.dsh/dsh-agy-bridge.json)",
+    "read_file(${AGY_HOME}/.dsh/agy-token.json)",
+    "write_file(${AGY_HOME}/.dsh/agy-token.json)",
+    "read_file(${AGY_HOME}/.dsh/gemini-keys.txt)",
+    "write_file(${AGY_HOME}/.dsh/gemini-keys.txt)",
+    "write_file(${AGY_HOME}/.gemini/antigravity/mcp_config.json)",
+    "write_file(${AGY_HOME}/.gemini/antigravity-cli/settings.json)",
+    "write_file(${AGY_HOME}/.gemini/config/plugins)",
+    "write_file(${AGY_HOME}/.dsh/profiles)"
+  ]
+}

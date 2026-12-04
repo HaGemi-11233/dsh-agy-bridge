@@ -1,0 +1,203 @@
+#!/usr/bin/env node
+/**
+ * 把仓库 agy-plugin/ 同步到本机已安装的 AGY 全局插件副本。
+ *
+ * 目标目录自动探测：
+ *   1) ~/.gemini/config/plugins/dsh-agy-bridge（正式名）
+ *   2) ~/.gemini/config/plugins/dsh-bridge     （旧名，存在时沿用并打印迁移提示）
+ *
+ * 源：  <repo>/agy-plugin
+ *
+ * 用法：
+ *   node scripts/sync-installed-agy-plugin.mjs            # 覆盖同步
+ *   node scripts/sync-installed-agy-plugin.mjs --dry-run  # 只列出将要同步的文件
+ *   node scripts/sync-installed-agy-plugin.mjs --install  # 目标目录不存在时先创建（首次安装）
+ *
+ * 目标根目录可用 DSH_BRIDGE_AGY_HOME 覆盖（默认 ~/.gemini），便于沙箱单测。
+ *
+ * 同步清单（保留目录结构）：
+ *   hooks.json、mcp_config.json、plugin.json、bin/（递归）、rules/（递归）、ui/cli-sessions.html
+ *
+ * 副本不存在或为符号链接时跳过并说明（DSH 侧用 link: 指向仓库，AGY 侧才是独立拷贝）；
+ * 传 --install 时目标不存在会先建目录再同步（供 scripts/install.mjs 首次安装使用）。
+ */
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const SOURCE = join(REPO_ROOT, 'agy-plugin');
+const AGY_HOME = process.env.DSH_BRIDGE_AGY_HOME
+  ? resolve(process.env.DSH_BRIDGE_AGY_HOME)
+  : join(homedir(), '.gemini');
+const PLUGINS_ROOT = join(AGY_HOME, 'config', 'plugins');
+const PRIMARY_NAME = 'dsh-agy-bridge';
+const LEGACY_NAME = 'dsh-bridge';
+const ITEMS = ['hooks.json', 'mcp_config.json', 'plugin.json', 'bin', 'rules', 'ui/cli-sessions.html'];
+const dryRun = process.argv.includes('--dry-run');
+const install = process.argv.includes('--install');
+const help = process.argv.includes('--help') || process.argv.includes('-h');
+
+const USAGE = `用法: node scripts/sync-installed-agy-plugin.mjs [--dry-run] [--install]
+
+  --dry-run   只列出将要同步的文件，不写入
+  --install   目标插件目录不存在时先创建（首次安装用），否则按原行为跳过
+  --help, -h  显示本帮助
+
+环境变量: DSH_BRIDGE_AGY_HOME 覆盖 AGY 根目录（默认 ~/.gemini）
+`;
+
+function printUsage() {
+  process.stdout.write(USAGE);
+}
+
+/** 优先同步到正式目录；正式目录不存在但旧目录存在时沿用旧目录，并提示改名。 */
+function resolveTarget() {
+  const primary = join(PLUGINS_ROOT, PRIMARY_NAME);
+  const legacy = join(PLUGINS_ROOT, LEGACY_NAME);
+  if (existsSync(primary)) return { target: primary, legacyFallback: false };
+  if (existsSync(legacy)) return { target: legacy, legacyFallback: true };
+  return { target: primary, legacyFallback: false };
+}
+
+const { target: TARGET, legacyFallback: LEGACY_FALLBACK } = resolveTarget();
+
+function collectFiles(rel) {
+  const abs = join(SOURCE, rel);
+  if (!existsSync(abs)) return { missing: true, files: [] };
+  const st = statSync(abs);
+  if (st.isDirectory()) {
+    const files = [];
+    for (const entry of readdirSync(abs, { withFileTypes: true })) {
+      const childRel = `${rel}/${entry.name}`;
+      if (entry.isDirectory()) files.push(...collectFiles(childRel).files);
+      else if (entry.isFile()) files.push(childRel);
+      else console.warn(`! 跳过非普通文件：${childRel}`);
+    }
+    return { missing: false, files };
+  }
+  if (!st.isFile()) {
+    console.warn(`! 跳过非普通文件：${rel}`);
+    return { missing: false, files: [] };
+  }
+  return { missing: false, files: [rel] };
+}
+
+function sameContent(a, b) {
+  try {
+    return readFileSync(a).equals(readFileSync(b));
+  } catch {
+    return false;
+  }
+}
+
+function main() {
+  if (help) {
+    printUsage();
+    return 0;
+  }
+  console.log(`${dryRun ? '[dry-run] ' : ''}同步 AGY 全局插件副本`);
+  console.log(`源:   ${SOURCE}`);
+  console.log(`目标: ${TARGET}`);
+  if (LEGACY_FALLBACK) {
+    console.log(
+      `\n⚠ 未检测到正式目录 ${join(PLUGINS_ROOT, PRIMARY_NAME)}，本次写入旧目录 ${LEGACY_NAME}。\n` +
+        `  迁移建议：把该目录改名为 ${PRIMARY_NAME}（或删掉后重新在 AGY 插件页安装），再重载 AGY。`,
+    );
+  }
+
+  let targetStat = null;
+  try {
+    targetStat = lstatSync(TARGET);
+  } catch {
+    targetStat = null;
+  }
+
+  if (!targetStat) {
+    if (!install) {
+      console.log(`\n- 目标不存在，跳过同步。`);
+      console.log(`  AGY 侧尚未安装该插件（${TARGET}）；DSH 侧用 link: 指向仓库，不需要同步。`);
+      console.log(`  如需首次安装，重跑时加 --install。`);
+      return 0;
+    }
+    if (dryRun) {
+      console.log(`\n[dry-run] 目标目录不存在，--install 将新建：${TARGET}`);
+    } else {
+      mkdirSync(TARGET, { recursive: true });
+      console.log(`\n+ 已创建目标目录：${TARGET}`);
+    }
+  } else if (targetStat.isSymbolicLink()) {
+    console.log(`\n- 目标是符号链接，AGY 会直接读取仓库内容，无需覆盖，跳过。`);
+    return 0;
+  } else if (!targetStat.isDirectory()) {
+    console.error(`\n✗ 目标存在但不是目录：${TARGET}`);
+    return 1;
+  }
+
+  let listed = 0;
+  const files = [];
+  for (const item of ITEMS) {
+    const collected = collectFiles(item);
+    if (collected.missing) {
+      console.warn(`! 源中缺少 ${item}，跳过该项`);
+      continue;
+    }
+    files.push(...collected.files);
+    listed += collected.files.length;
+  }
+
+  let copied = 0;
+  let updated = 0;
+  let unchanged = 0;
+  for (const rel of files) {
+    const src = join(SOURCE, rel);
+    const dest = join(TARGET, rel);
+    const size = statSync(src).size;
+    const destExists = existsSync(dest);
+
+    if (destExists && sameContent(src, dest)) {
+      unchanged += 1;
+      console.log(`  = ${rel} (${size} B) 未变化`);
+      continue;
+    }
+
+    const verb = destExists ? '更新' : '新增';
+    if (dryRun) {
+      console.log(`  ${destExists ? '~' : '+'} ${rel} (${size} B) 将${verb}`);
+    } else {
+      mkdirSync(dirname(dest), { recursive: true });
+      copyFileSync(src, dest);
+      console.log(`  ${destExists ? '~' : '+'} ${rel} (${size} B) 已${verb}`);
+    }
+    if (destExists) updated += 1;
+    else copied += 1;
+  }
+
+  const summary = dryRun
+    ? `\n[dry-run] 计划同步 ${files.length} 个文件（新增 ${copied} / 更新 ${updated} / 未变化 ${unchanged}），未写入。`
+    : `\n同步完成：${files.length} 个文件（新增 ${copied} / 更新 ${updated} / 未变化 ${unchanged}）→ ${TARGET}`;
+  console.log(summary);
+  if (files.length !== listed) console.log(`（清单项 ${listed}，实际处理 ${files.length}）`);
+
+  // 检测 ~/.gemini/config/plugins 下是否存在 dsh-agy-bridge.* / dsh-bridge.* 阴影备份目录
+  // （会与正式目录冲突并加载旧 UI/Hook）
+  try {
+    const pluginsRoot = dirname(TARGET);
+    const shadows = readdirSync(pluginsRoot, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && /^(?:dsh-agy-bridge|dsh-bridge)\./.test(e.name))
+      .map((e) => e.name);
+    if (shadows.length > 0) {
+      console.warn(`\n⚠ 检测到插件扫描目录存在阴影备份目录：${shadows.join(', ')}`);
+      console.warn(`  Antigravity 会扫描 ${pluginsRoot} 下所有含 plugin.json 的子目录，可能导致加载旧版 UI/Hook！`);
+      console.warn(`  请将这些备份目录移出 ${pluginsRoot}（例如移至仓库外 backups/ 目录）后重载 AGY。`);
+    }
+  } catch {
+    /* ignore */
+  }
+
+  console.log('提示：AGY 桌面端/CLI 需重载插件或新开一轮才会读到新的 hooks 与工具声明。');
+  return 0;
+}
+
+process.exitCode = main();

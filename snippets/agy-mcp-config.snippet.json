@@ -1,0 +1,23 @@
+{
+  "_comment": "方式 B（仅挂载 MCP 工具，不含 PreInvocation hook）：二选一合并到 ~/.gemini/config/mcp_config.json。<path-to-dsh-agy-bridge> 换成你的仓库绝对路径（建议正斜杠）。",
+  "stdio_recommended": {
+    "mcpServers": {
+      "dsh": {
+        "command": "node",
+        "args": [
+          "<path-to-dsh-agy-bridge>/agy-plugin/bin/dsh-bridge-mcp.mjs"
+        ]
+      }
+    }
+  },
+  "streamable_http_direct": {
+    "mcpServers": {
+      "dsh": {
+        "url": "http://127.0.0.1:47821/mcp",
+        "headers": {
+          "X-Bridge-Secret": "<从 ~/.dsh/dsh-agy-bridge.json 的 secret 字段复制>"
+        }
+      }
+    }
+  }
+}

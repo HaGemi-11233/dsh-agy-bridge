@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+package-lock.json
+
+# Build artifacts
+build/
+
+# Local captures & probes that carry session fingerprints
+build/acp-probe-raw.jsonl
+build/backup-*/
+build/*export*
+*.bak-*
+
+# Internal process work orders & launch drafts (kept locally, never published)
+docs/archive/
+promo/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.log
+
+# DSH local workspace runtime state
+.dsh-context/
+.dsh-ops/

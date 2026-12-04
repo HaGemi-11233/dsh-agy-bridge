@@ -1,0 +1,21 @@
+{
+  "name": "dsh-agy-bridge-workspace",
+  "private": true,
+  "type": "module",
+  "version": "0.2.0",
+  "scripts": {
+    "build:ui": "node scripts/build-mcp-app.mjs",
+    "sync:agy": "node scripts/sync-installed-agy-plugin.mjs",
+    "apply:agy-perms": "node scripts/apply-global-permissions.mjs",
+    "risk:scan": "node scripts/scan-agy-risk-control.mjs",
+    "install:bridge": "node scripts/install.mjs",
+    "uninstall:bridge": "node scripts/install.mjs --uninstall",
+    "doctor": "node scripts/doctor.mjs",
+    "release:pack": "node scripts/pack-release.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "2.0.4",
+    "esbuild": "^0.28.2"
+  }
+}

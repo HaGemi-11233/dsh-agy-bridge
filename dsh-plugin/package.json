@@ -1,0 +1,30 @@
+{
+  "name": "@local/dsh-agy-bridge",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Bilateral MCP & HTTP bridge between DeepSeek Harness (DSH) and Antigravity (AGY).",
+  "license": "MIT",
+  "author": {
+    "name": "HaGemi-11233",
+    "url": "https://github.com/HaGemi-11233"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HaGemi-11233/dsh-agy-bridge.git"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "lib/*.mjs"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

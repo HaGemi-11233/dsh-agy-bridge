@@ -1,0 +1,28 @@
+{
+  "name": "dsh-agy-bridge",
+  "displayName": "dsh-agy-bridge",
+  "version": "0.2.0",
+  "description": "Peer-to-peer hybrid bridge between Google Antigravity (AGY) and DeepSeek Harness (DSH): bilateral MCP tools, PreInvocation steering hooks, ACP session continuity, and the CLI Sessions MCP App panel.",
+  "author": {
+    "name": "HaGemi-11233",
+    "url": "https://github.com/HaGemi-11233"
+  },
+  "homepage": "https://github.com/HaGemi-11233/dsh-agy-bridge",
+  "repository": "https://github.com/HaGemi-11233/dsh-agy-bridge",
+  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "deepseek",
+    "dsh",
+    "mcp",
+    "acp",
+    "bridge",
+    "orchestration",
+    "quota"
+  ],
+  "suggestedPrompts": [
+    "Ask DSH for the current workspace context and hand the task to it with dsh_send_message",
+    "Create a dedicated DSH session, run the build there, and pull the receipt back with dsh_wait",
+    "Open the CLI Sessions (DSH) panel and quote a background session into this chat"
+  ]
+}

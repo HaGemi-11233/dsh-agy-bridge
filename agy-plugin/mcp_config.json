@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "dsh": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/bin/dsh-bridge-mcp.mjs"],
+      "timeoutSeconds": 360
+    }
+  }
+}

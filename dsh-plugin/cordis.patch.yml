@@ -1,0 +1,10 @@
+- insert:
+    - id: dsh-agy-bridge
+      name: "@local/dsh-agy-bridge"
+      config:
+        host: "127.0.0.1"
+        port: 47821
+        portFallback: true
+        injectPromptContext: true
+        defaultSessionPermissionMode: "workspace-write"
+        defaultSessionApprovalPolicy: "never"

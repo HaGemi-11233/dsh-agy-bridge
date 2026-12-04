@@ -1,0 +1,174 @@
+/**
+ * @local/dsh-agy-bridge — Host-only Cordis plugin for DeepSeek Harness (DSH).
+ *
+ * Exposes a loopback HTTP + Streamable HTTP MCP server so Antigravity (AGY)
+ * can query DSH context, send notifications/asks/approvals, and prompt DSH
+ * sessions safely via `sessionController.prompt()` (never `agent.inject()`).
+ * Also registers DSH-side tools (`agy_run`, `agy_steer`, `agy_bridge_inbox`,
+ * `agy_bridge_reply`, `agy_bridge_status`) and a per-step `systemPrompt.context`
+ * digest (`interpolate: false`).
+ *
+ * Uses plain ESM + Node builtins only (zero `@deepseek-ai/*` static imports).
+ */
+import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { BridgeStore } from './lib/bridge-store.mjs';
+import { startBridgeServer } from './lib/bridge-server.mjs';
+import { registerDshBridgeTools } from './lib/dsh-tools.mjs';
+import { closeAllCliSessions } from './lib/agy-driver.mjs';
+import { closeAllAcpSessions } from './lib/acp-driver.mjs';
+
+export const name = '@local/dsh-agy-bridge';
+export const inject = [];
+
+function sessionIdOf(context) {
+  if (typeof context !== 'object' || context === null) return '';
+  for (const holder of [context.agent, context.scope]) {
+    if (typeof holder !== 'object' || holder === null) continue;
+    const id = holder.session?.id ?? holder.id;
+    if (typeof id === 'string' && id !== '') return id;
+  }
+  return '';
+}
+
+export function apply(ctx, rawConfig = {}) {
+  const config = rawConfig && typeof rawConfig === 'object' ? rawConfig : {};
+  const auditFile =
+    config.auditFile === false
+      ? ''
+      : typeof config.auditFile === 'string' && config.auditFile
+        ? config.auditFile
+        : join(homedir(), '.dsh', 'dsh-agy-bridge-audit.jsonl');
+
+  const store = new BridgeStore({ auditFile });
+  let activeServer = null;
+  let serverError = null;
+  let disposed = false;
+
+  const logWarn = (msg) => {
+    try {
+      ctx.logger?.warn?.(`[dsh-agy-bridge] ${msg}`);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const serverReady = startBridgeServer(ctx, store, config)
+    .then((srv) => {
+      if (disposed) {
+        return srv.close().catch(() => {});
+      }
+      activeServer = srv;
+      return srv;
+    })
+    .catch((err) => {
+      serverError = err;
+      logWarn(`failed to start bridge server: ${err?.message || err}`);
+      return null;
+    });
+
+  ctx.effect(() => () => {
+    disposed = true;
+    closeAllCliSessions();
+    void closeAllAcpSessions().catch(() => {});
+    store.dispose();
+    if (activeServer) {
+      void activeServer.close().catch(() => {});
+    }
+  }, 'dsh-agy-bridge:lifecycle');
+
+  try {
+    ctx.on(
+      'agent/status',
+      (payload) => {
+        const sid = payload?.agent?.session?.id ?? payload?.agent?.id ?? payload?.sessionId;
+        if (typeof sid === 'string' && sid) {
+          store.noteSessionActivity(sid, payload?.status === 'running');
+        }
+      },
+      { global: true },
+    );
+  } catch {
+    /* optional event */
+  }
+
+  try {
+    ctx.on(
+      'session/event',
+      (session, event) => {
+        const sid = session?.id ?? event?.sessionId;
+        if (typeof sid === 'string' && sid) {
+          const running = event?.type === 'turn/start' ? true : event?.type === 'turn/end' ? false : undefined;
+          store.noteSessionActivity(sid, running);
+        }
+      },
+      { global: true },
+    );
+  } catch {
+    /* optional event */
+  }
+
+  let liveLlm = null;
+  if (typeof ctx.inject === 'function') {
+    try {
+      ctx.inject(['llm'], (llmScoped) => {
+        liveLlm = llmScoped?.llm || (typeof llmScoped?.get === 'function' ? llmScoped.get('llm') : null) || null;
+        llmScoped.effect?.(
+          () => () => {
+            liveLlm = null;
+          },
+          'dsh-agy-bridge:llm',
+        );
+      });
+    } catch {
+      /* optional host llm service */
+    }
+
+    ctx.inject(['tools'], (scoped) => {
+      const disposeTools = registerDshBridgeTools(scoped, {
+        store,
+        config,
+        getLlm: () =>
+          liveLlm ||
+          (typeof scoped?.get === 'function' ? scoped.get('llm') : null) ||
+          scoped?.llm ||
+          (typeof ctx?.get === 'function' ? ctx.get('llm') : null) ||
+          ctx?.llm ||
+          null,
+        serverInfo: () => ({
+          host: activeServer?.host || config.host || '127.0.0.1',
+          port: activeServer?.port || 0,
+          discoveryFile: activeServer?.discoveryFile || '',
+          error: serverError ? String(serverError.message || serverError) : '',
+        }),
+      });
+      scoped.effect(() => disposeTools, 'dsh-agy-bridge:tools');
+    });
+
+    if (config.injectPromptContext !== false) {
+      ctx.inject(['systemPrompt'], (scoped) => {
+        scoped.effect(() =>
+          scoped.systemPrompt.context({
+            name: 'dsh-agy-bridge:inbox',
+            order: Number.isFinite(Number(config.promptOrder)) ? Number(config.promptOrder) : 640,
+            interpolate: false,
+            text(context) {
+              try {
+                return (
+                  store.renderPromptContext(sessionIdOf(context), {
+                    includeNotifications: config.injectNotifications === true,
+                    includePromptedAsks: config.injectPromptedAsks === true,
+                  }) || ''
+                );
+              } catch {
+                return '';
+              }
+            },
+          }),
+        );
+      });
+    }
+  }
+
+  return { store, serverReady };
+}

@@ -1,0 +1,387 @@
+/**
+ * DeepSeekFlash 小上下文语义路由器（零外部依赖，适配 DSH Host `ctx.llm`）。
+ *
+ * 设计约束：
+ * 1. 只走「免费/基本免费」路线（默认 `opencode-go/deepseek-v4.1-flash` → `ustc-llm/deepseek-flash`
+ *    → `ustc-llm-borrow/deepseek-flash`），未经显式配置绝不触碰按量计费 provider
+ *    （`deepseek-official` / `deepseek-account` 在默认 deny 名单里）。
+ * 2. 严格小上下文：任务文本截断在 <=1000 字符（头 750 + 尾 250），仅附文件数量与后缀摘要。
+ * 3. 有界快判（默认 4500ms 超时）+ LRU 缓存（64 条 / 5 分钟 TTL，避免 `agy_route` -> `agy_run` 重复请求）。
+ * 4. 任何异常、限流或坏 JSON 一律静默返回 `null`，由调用方无缝回退到确定性规则 `routeTask()`。
+ */
+
+export const DEFAULT_ROUTER_LLM_TIMEOUT_MS = 4500;
+export const MAX_ROUTER_TASK_CHARS = 1000;
+const ROUTER_CACHE_LIMIT = 64;
+const ROUTER_CACHE_TTL_MS = 5 * 60 * 1000;
+
+/**
+ * 路由器候选 provider（按顺序尝试）：
+ * 1. `opencode-go` —— 用户 2026-12-02 确认 OpenCode-Deepseek-Flash 换算基本免费，且响应比校内线快；
+ * 2. `ustc-llm` / `ustc-llm-borrow` —— 校内免费额度，响应可能较慢，仅作后备。
+ * `deepseek-official` / `deepseek-account` 按量计费，默认在 deny 名单里，需显式配置才用。
+ */
+export const DEFAULT_ROUTER_PROVIDERS = Object.freeze(['opencode-go', 'ustc-llm', 'ustc-llm-borrow']);
+
+/** 默认拒付名单：除非显式传 routes，或配置里把 provider 从 deny 名单移除，否则一律不碰。 */
+export const DEFAULT_DENY_PROVIDERS = Object.freeze(['deepseek-official', 'deepseek-account']);
+
+/** @deprecated 兼容旧名，等价于 DEFAULT_ROUTER_PROVIDERS。 */
+export const DEFAULT_FREE_FLASH_PROVIDERS = DEFAULT_ROUTER_PROVIDERS;
+
+/** @deprecated 兼容旧名，用 DEFAULT_DENY_PROVIDERS 或配置 routerLlmDenyProviders 代替。 */
+export const PAID_PROVIDER_DENYSET = new Set(DEFAULT_DENY_PROVIDERS);
+
+export const DEFAULT_FLASH_ROUTES = Object.freeze([
+  Object.freeze({ provider: 'opencode-go', model: 'deepseek-v4.1-flash' }),
+  Object.freeze({ provider: 'ustc-llm', model: 'deepseek-flash' }),
+  Object.freeze({ provider: 'ustc-llm-borrow', model: 'deepseek-flash' }),
+]);
+
+const VALID_TARGETS = new Set(['dsh', 'agy', 'merge']);
+const VALID_COMPLEXITIES = new Set(['simple', 'medium', 'complex', 'audit']);
+const VALID_CONFIDENCES = new Set(['high', 'medium', 'low']);
+
+const ROUTER_SYSTEM_PROMPT = [
+  '你是 DSH↔AGY 双边桥的任务分流路由器。只输出一个单行 JSON 对象，严禁输出 Markdown 代码块或任何额外解释。',
+  'JSON 格式：{"target":"dsh|agy|merge","complexity":"simple|medium|complex|audit","confidence":"high|medium|low","steps":["dsh"],"reason":"≤30字理由"}',
+  '分工准则（§8）：',
+  '1. target="agy"（steps=["agy"]）：',
+  '   - 图像生成/画图/配图/插画 -> complexity="medium"',
+  '   - 艺术审美/视觉方向/配色/留白层次/排版质感/圆角阴影高级感/UI设计品控 -> complexity="complex"',
+  '   - 跨模块架构评审/状态机死锁根因/复杂重构方案/高价值代码审查 -> complexity="complex"',
+  '   - 安全合规审计/权限边界与凭据隔离审查 -> complexity="audit"',
+  '2. target="dsh"：',
+  '   - 网页打开/点击/DOM核对/浏览器截图/单纯识图看图 -> steps=["dsh"], complexity="medium"',
+  '   - Shell命令/构建打包/npm test/日志检索/批量文件处理/日常单文件小改/简单概念解释 -> steps=["dsh"], complexity="simple"',
+  '   - 联网搜索/抓取公开网页/查官方文档/读取页面资料（DSH 侧 Official-Deepseek 的 web-search/web-fetch 免费）-> steps=["dsh"], complexity="simple"',
+  '   - 复合分步（需先在本地打开网页截图/采集日志证据/联网取证，再做艺术审美诊断或跨模块根因/合规审计）-> target="dsh", steps=["dsh","agy"], complexity="complex"（含合规审计则为"audit"），confidence="medium"',
+  '3. target="merge"（steps=["merge"], complexity="simple"）：连续多次 dsh_ask/dsh_notify 逐条询问确认或高频细碎远程往返。',
+].join('\n');
+
+const decisionCache = new Map(); // key -> { at, value }
+let discoveredRoutesCache = { at: 0, llmRef: null, routes: null };
+
+function deepFreezePlain(value, seen = new Set()) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
+  if (typeof value === 'function') return value;
+  if (seen.has(value)) return value;
+  const proto = Object.getPrototypeOf(value);
+  if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) return value;
+  seen.add(value);
+  for (const key of Reflect.ownKeys(value)) {
+    try {
+      deepFreezePlain(value[key], seen);
+    } catch {
+      /* ignore non-configurable accessors */
+    }
+  }
+  return Object.freeze(value);
+}
+
+/** 裁剪任务输入为小上下文摘要，避免把大段文件/日志塞进路由判断。 */
+export function buildRouterPromptPayload({ task = '', files = [], addDirs = [] } = {}) {
+  const raw = String(task || '').trim();
+  let snippet = raw;
+  let truncated = false;
+  if (raw.length > MAX_ROUTER_TASK_CHARS) {
+    const head = raw.slice(0, 750).trimEnd();
+    const tail = raw.slice(-250).trimStart();
+    snippet = `${head}\n...[中间省略 ${raw.length - 1000} 字]...\n${tail}`;
+    truncated = true;
+  }
+  const cleanFiles = Array.isArray(files)
+    ? files.filter((f) => typeof f === 'string' && f.trim()).map((f) => f.trim())
+    : [];
+  const cleanDirs = Array.isArray(addDirs)
+    ? addDirs.filter((d) => typeof d === 'string' && d.trim()).map((d) => d.trim())
+    : [];
+  const fileSample = cleanFiles.slice(0, 8).map((f) => f.split(/[\\/]/).pop() || f);
+  return {
+    snippet,
+    truncated,
+    totalTaskChars: raw.length,
+    fileCount: cleanFiles.length,
+    addDirCount: cleanDirs.length,
+    promptText: JSON.stringify({
+      task: snippet,
+      totalChars: raw.length,
+      fileCount: cleanFiles.length,
+      filesSample: fileSample,
+      addDirCount: cleanDirs.length,
+    }),
+  };
+}
+
+/** 解析并校验 DeepSeekFlash 输出的 JSON 路由对象；不合法返回 null。 */
+export function parseRouterLlmDecision(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return null;
+  const stripped = text
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const start = stripped.indexOf('{');
+  const end = stripped.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(stripped.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+
+  const target = String(parsed.target || '').trim().toLowerCase();
+  if (!VALID_TARGETS.has(target)) return null;
+
+  const rawComp = String(parsed.complexity || '').trim().toLowerCase();
+  const complexity = VALID_COMPLEXITIES.has(rawComp)
+    ? rawComp
+    : target === 'agy'
+      ? 'medium'
+      : 'simple';
+
+  const rawConf = String(parsed.confidence || '').trim().toLowerCase();
+  const confidence = VALID_CONFIDENCES.has(rawConf) ? rawConf : 'high';
+
+  let steps = Array.isArray(parsed.steps)
+    ? parsed.steps
+        .map((s) => String(s || '').trim().toLowerCase())
+        .filter((s) => VALID_TARGETS.has(s))
+    : [];
+  if (steps.length === 0) {
+    steps = [target];
+  }
+
+  const reason = String(parsed.reason || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  return { target, complexity, confidence, steps, reason };
+}
+
+async function consumeLlmStreamText(stream) {
+  let text = '';
+  let blockText = '';
+  for await (const chunk of stream) {
+    if (!chunk || typeof chunk !== 'object') continue;
+    if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+      text += chunk.text;
+    } else if (chunk.type === 'block-end' && chunk.block?.type === 'text' && typeof chunk.block.text === 'string') {
+      blockText = chunk.block.text;
+    } else if (chunk.type === 'finish') {
+      if (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted') {
+        const msg = chunk.reason?.failure?.message || chunk.reason?.kind;
+        throw new Error(`llm stream ${msg}`);
+      }
+    }
+  }
+  return text || blockText;
+}
+
+/** 在 provider 的模型清单里挑一个「轻量、非推理」的 flash 模型；挑不到返回 ''。 */
+export function pickFlashModelId(ids, fallbackModel = '') {
+  const list = (Array.isArray(ids) ? ids : []).map((id) => String(id || '').trim()).filter(Boolean);
+  if (list.length === 0) return '';
+  const preferred = String(fallbackModel || '').trim().toLowerCase();
+  if (preferred) {
+    const exact = list.find((id) => id.toLowerCase() === preferred);
+    if (exact) return exact;
+  }
+  const flash = list.find((id) => /deepseek.*flash/i.test(id));
+  if (flash) return flash;
+  const chat = list.find((id) => /deepseek.*chat/i.test(id));
+  if (chat) return chat;
+  // 兜底：DeepSeek v4 家族里避开贵的 pro / 慢的 reasoner
+  const v4 = list.find((id) => /deepseek.*v4/i.test(id) && !/pro|reason/i.test(id));
+  return v4 || '';
+}
+
+function normalizeProviderSet(list, fallback) {
+  const source = Array.isArray(list) ? list : fallback;
+  return new Set(
+    (Array.isArray(source) ? source : [])
+      .map((p) => String(p || '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
+
+export async function resolveFlashRoutes(
+  llm,
+  explicitRoutes = null,
+  { providers = DEFAULT_ROUTER_PROVIDERS, denyProviders = null } = {},
+) {
+  if (Array.isArray(explicitRoutes) && explicitRoutes.length > 0) {
+    const cleaned = explicitRoutes
+      .filter((r) => r && typeof r.provider === 'string' && typeof r.model === 'string')
+      .map((r) => ({ provider: r.provider.trim(), model: r.model.trim() }))
+      .filter((r) => r.provider && r.model);
+    if (cleaned.length > 0) return cleaned;
+  }
+
+  const now = Date.now();
+  if (
+    discoveredRoutesCache.llmRef === llm &&
+    discoveredRoutesCache.routes &&
+    now - discoveredRoutesCache.at < ROUTER_CACHE_TTL_MS
+  ) {
+    return discoveredRoutesCache.routes;
+  }
+
+  const deny = normalizeProviderSet(denyProviders, DEFAULT_DENY_PROVIDERS);
+  const wanted = Array.isArray(providers) && providers.length > 0 ? providers : DEFAULT_ROUTER_PROVIDERS;
+  const defaultModelByProvider = new Map(DEFAULT_FLASH_ROUTES.map((r) => [r.provider, r.model]));
+
+  if (llm && typeof llm.listModels === 'function') {
+    const found = [];
+    for (const rawProvider of wanted) {
+      const provider = String(rawProvider || '').trim();
+      if (!provider || deny.has(provider.toLowerCase())) continue;
+      try {
+        const models = await llm.listModels(provider);
+        if (Array.isArray(models)) {
+          const ids = models.map((m) => String(m?.id || m || '').trim()).filter(Boolean);
+          const picked = pickFlashModelId(ids, defaultModelByProvider.get(provider) || '');
+          if (picked) found.push({ provider, model: picked });
+        }
+      } catch {
+        /* provider unavailable, try next */
+      }
+    }
+    if (found.length > 0) {
+      discoveredRoutesCache = { at: now, llmRef: llm, routes: found };
+      return found;
+    }
+  }
+
+  // 探测不可用：退回静态默认值（仍受 deny 名单约束）
+  return wanted
+    .map((p) => {
+      const provider = String(p || '').trim();
+      const model = defaultModelByProvider.get(provider);
+      if (!provider || !model || deny.has(provider.toLowerCase())) return null;
+      return { provider, model };
+    })
+    .filter(Boolean);
+}
+
+function makeCacheKey({ snippet, fileCount, addDirCount }) {
+  return `${fileCount}:${addDirCount}:${snippet}`;
+}
+
+function getCachedDecision(key, now = Date.now()) {
+  const hit = decisionCache.get(key);
+  if (!hit) return null;
+  if (now - hit.at > ROUTER_CACHE_TTL_MS) {
+    decisionCache.delete(key);
+    return null;
+  }
+  decisionCache.delete(key);
+  decisionCache.set(key, hit);
+  return hit.value;
+}
+
+function setCachedDecision(key, value, now = Date.now()) {
+  if (decisionCache.has(key)) decisionCache.delete(key);
+  decisionCache.set(key, { at: now, value });
+  while (decisionCache.size > ROUTER_CACHE_LIMIT) {
+    const oldest = decisionCache.keys().next().value;
+    if (oldest === undefined) break;
+    decisionCache.delete(oldest);
+  }
+}
+
+export function clearRouterLlmCache() {
+  decisionCache.clear();
+  discoveredRoutesCache = { at: 0, llmRef: null, routes: null };
+}
+
+/**
+ * 使用 DeepSeekFlash 对任务摘要做一次小上下文语义分流。
+ * 成功返回 `{ ...decision, llmRoute }`；不可用/超时/解析失败一律返回 `null`。
+ */
+export async function classifyWithDeepSeekFlash({
+  task = '',
+  files = [],
+  addDirs = [],
+  llm = null,
+  llmClassifier = null,
+  routes = null,
+  providers = DEFAULT_ROUTER_PROVIDERS,
+  denyProviders = null,
+  timeoutMs = DEFAULT_ROUTER_LLM_TIMEOUT_MS,
+  useCache = true,
+} = {}) {
+  const trimmed = String(task || '').trim();
+  if (!trimmed) return null;
+  if (typeof llmClassifier !== 'function' && (!llm || typeof llm.stream !== 'function')) {
+    return null;
+  }
+
+  const payload = buildRouterPromptPayload({ task: trimmed, files, addDirs });
+  const cacheKey = makeCacheKey(payload);
+  if (useCache) {
+    const cached = getCachedDecision(cacheKey);
+    if (cached) return { ...cached, cached: true };
+  }
+
+  if (typeof llmClassifier === 'function') {
+    try {
+      const raw = await llmClassifier({
+        system: ROUTER_SYSTEM_PROMPT,
+        promptText: payload.promptText,
+        payload,
+        timeoutMs,
+      });
+      const parsed =
+        raw && typeof raw === 'object' && typeof raw.target === 'string'
+          ? parseRouterLlmDecision(JSON.stringify(raw))
+          : parseRouterLlmDecision(raw);
+      if (!parsed) return null;
+      const out = { ...parsed, llmRoute: String(raw?.llmRoute || 'custom/deepseek-flash') };
+      if (useCache) setCachedDecision(cacheKey, out);
+      return out;
+    } catch {
+      return null;
+    }
+  }
+
+  const candidateRoutes = await resolveFlashRoutes(llm, routes, { providers, denyProviders });
+  const boundedTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Math.min(15_000, Math.max(500, Math.trunc(Number(timeoutMs))))
+    : DEFAULT_ROUTER_LLM_TIMEOUT_MS;
+
+  const denySet = Array.isArray(routes) ? new Set() : normalizeProviderSet(denyProviders, DEFAULT_DENY_PROVIDERS);
+  for (const route of candidateRoutes) {
+    if (denySet.has(String(route.provider || '').toLowerCase())) {
+      continue;
+    }
+    const signal = AbortSignal.timeout(boundedTimeout);
+    const reqOptions = deepFreezePlain({
+      provider: route.provider,
+      model: route.model,
+      system: ROUTER_SYSTEM_PROMPT,
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'text', text: payload.promptText }],
+        },
+      ],
+      temperature: 0,
+      purpose: 'dsh-agy-router',
+      signal,
+    });
+    try {
+      const text = await consumeLlmStreamText(llm.stream(reqOptions));
+      const parsed = parseRouterLlmDecision(text);
+      if (parsed) {
+        const out = { ...parsed, llmRoute: `${route.provider}/${route.model}` };
+        if (useCache) setCachedDecision(cacheKey, out);
+        return out;
+      }
+      // 模型返回了非预期文本（协议不匹配），不再换号重试以免浪费请求
+      return null;
+    } catch {
+      // 超时 / 422 预算耗尽 / 429 限流 -> 尝试下一个免费备份号
+    }
+  }
+  return null;
+}

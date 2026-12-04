@@ -1,0 +1,10 @@
+# 可选：若需自定义端口或关闭 prompt context 注入，将此段合并到
+# ~/.dsh/profiles/desktop/cordis.patch.yml（修改前请先备份）
+- id: dsh-agy-bridge
+  name: "@local/dsh-agy-bridge"
+  config:
+    host: "127.0.0.1"
+    port: 47821
+    portFallback: true
+    injectPromptContext: true
+    promptOrder: 640

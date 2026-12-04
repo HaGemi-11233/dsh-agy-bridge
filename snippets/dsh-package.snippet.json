@@ -1,0 +1,13 @@
+{
+  "_comment": "合并到 ~/.dsh/profiles/<profile>/package.json（修改前请先备份）。<path-to-dsh-agy-bridge> 换成你 clone 下来的仓库绝对路径。",
+  "dependencies": {
+    "@local/dsh-agy-bridge": "link:<path-to-dsh-agy-bridge>/dsh-plugin"
+  },
+  "dsh": {
+    "profile": {
+      "bundles_append": [
+        "@local/dsh-agy-bridge"
+      ]
+    }
+  }
+}

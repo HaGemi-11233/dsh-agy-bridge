@@ -1,0 +1,9 @@
+{
+  "_comment": "方式 A（推荐）：将 <path-to-dsh-agy-bridge> 加入 ~/.gemini/config/plugins.json 的 entries 中（修改前请先备份）；或在 AGY 插件页启用 dsh-agy-bridge。旧目录名 dsh-bridge 仍被 scripts/sync-installed-agy-plugin.mjs 识别并提示迁移。",
+  "entries": [
+    {
+      "path": "<path-to-dsh-agy-bridge>",
+      "include_only": ["agy-plugin"]
+    }
+  ]
+}

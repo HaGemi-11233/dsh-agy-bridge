@@ -1,0 +1,1231 @@
+import { mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve as resolvePath } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  MODEL_CATALOG,
+  TIER_NAMES,
+  TIERS,
+  hasAgyCli,
+  probeCliModelsAsync,
+  resolveAgyBinary,
+  runAgy,
+} from './agy-driver.mjs';
+import { probeAgyUsage, getCachedAgyUsage } from './usage-probe.mjs';
+import { cancelAcpSession, getAcpStats } from './acp-driver.mjs';
+import { evaluateAcpPermission } from './permission-policy.mjs';
+import { pickAutoResumeConversation, sanitizeUntrustedText, wrapUntrustedAgyInbox } from './bridge-store.mjs';
+import {
+  agyModelForComplexity,
+  composeRoutingHint,
+  formatRouteAdvice,
+  routeTask,
+  routeTaskAsync,
+  shouldSkipRouterLlm,
+} from './task-router.mjs';
+import { formatBridgeStatsLine, summarizeBridgeAudit } from './audit-stats.mjs';
+import { checkPluginCodeFreshness } from './code-freshness.mjs';
+import { planChunks } from './chunk-planner.mjs';
+
+/** 插件根目录（本文件位于 `<root>/lib/dsh-tools.mjs`），供 P-03 代码新鲜度扫描。 */
+const PLUGIN_ROOT = resolvePath(fileURLToPath(new URL('..', import.meta.url)));
+
+export const DEFAULT_MAX_OUTPUT_CHARS = 12_000;
+const MIN_MAX_OUTPUT_CHARS = 500;
+const MAX_MAX_OUTPUT_CHARS = 100_000;
+const INBOX_MSG_MAX_CHARS = 500;
+
+const SPILL_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+const SPILL_RETAIN_COUNT = 50;
+const SPILL_RETAIN_MS = 7 * 24 * 60 * 60 * 1000;
+let lastSpillCleanupAt = 0;
+
+/** 仅供测试：重置落盘清理的节流时间戳。 */
+export function resetSpillCleanupThrottle() {
+  lastSpillCleanupAt = 0;
+}
+
+/**
+ * 清理落盘输出目录：按 mtimeMs 降序只保留最新 retainCount 个、且未超过 retainMs 的 .md 文件。
+ * 删除失败静默；目录不存在视为无事可做。返回 { scanned, removed, skipped }。
+ */
+export function cleanupSpillOutputs(outputDir, { now = Date.now(), retainCount = SPILL_RETAIN_COUNT, retainMs = SPILL_RETAIN_MS } = {}) {
+  if (!outputDir) return { scanned: 0, removed: 0, skipped: true };
+  let entries;
+  try {
+    entries = readdirSync(outputDir, { withFileTypes: true });
+  } catch {
+    return { scanned: 0, removed: 0, skipped: true };
+  }
+  const files = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue;
+    const filePath = join(outputDir, entry.name);
+    try {
+      files.push({ path: filePath, mtimeMs: statSync(filePath).mtimeMs });
+    } catch {
+      /* 读取失败的文件不参与清理 */
+    }
+  }
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  let removed = 0;
+  files.forEach((file, index) => {
+    const expired = now - file.mtimeMs > retainMs;
+    const overLimit = index >= retainCount;
+    if (!expired && !overLimit) return;
+    try {
+      unlinkSync(file.path);
+      removed += 1;
+    } catch {
+      /* 删除失败静默 */
+    }
+  });
+  return { scanned: files.length, removed, skipped: false };
+}
+
+function maybeCleanupSpillOutputs(outputDir, now) {
+  if (!(now - lastSpillCleanupAt >= SPILL_CLEANUP_INTERVAL_MS)) return null;
+  lastSpillCleanupAt = now;
+  try {
+    return cleanupSpillOutputs(outputDir, { now });
+  } catch {
+    return null;
+  }
+}
+
+const OUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    text: { type: 'string' },
+    data: {},
+  },
+  required: ['text'],
+};
+
+function makeTool({ name, description, properties = {}, required = [], execute }) {
+  return {
+    name,
+    description,
+    parameters: {
+      type: 'object',
+      properties,
+      required,
+      additionalProperties: false,
+    },
+    output: {
+      schema: OUT_SCHEMA,
+      render(_args, value) {
+        return [{ type: 'text', text: String(value?.text ?? '') }];
+      },
+    },
+    async execute(args, exec) {
+      const input = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+      for (const key of Object.keys(input)) {
+        if (!Object.prototype.hasOwnProperty.call(properties, key)) {
+          throw new Error(`${name}: unknown argument "${key}"`);
+        }
+      }
+      for (const key of required) {
+        if (input[key] === undefined || input[key] === null) {
+          throw new Error(`${name}: missing required argument "${key}"`);
+        }
+      }
+      return await execute(input, exec);
+    },
+  };
+}
+
+function callerSessionId(exec) {
+  const s = exec?.agent?.session?.id ?? exec?.agent?.id;
+  return typeof s === 'string' && s ? s : '';
+}
+
+async function resolveCallerCwd(ctx, exec, dshSessionId) {
+  const direct = exec?.agent?.session?.cwd ?? exec?.session?.cwd;
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  if (!dshSessionId) return '';
+  try {
+    const sc = typeof ctx?.get === 'function' ? ctx.get('sessionController') : ctx?.sessionController;
+    if (sc && typeof sc.list === 'function') {
+      const listed = await sc.list({}, AbortSignal.timeout(1500));
+      const hit = (listed?.items || []).find((item) => item?.sessionId === dshSessionId);
+      if (typeof hit?.cwd === 'string' && hit.cwd.trim()) return hit.cwd.trim();
+    }
+  } catch {
+    /* ignore */
+  }
+  return '';
+}
+
+export function clampMaxOutputChars(val, fallback = DEFAULT_MAX_OUTPUT_CHARS) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.max(MIN_MAX_OUTPUT_CHARS, Math.min(MAX_MAX_OUTPUT_CHARS, Math.floor(n)));
+}
+
+/** 提取 ACP 权限回调里的命令文本；兼容 CommandLine / Command / command / cmd。 */
+export function extractToolCommand(toolCall) {
+  const args = toolCall?.args || {};
+  return String(args.CommandLine || args.Command || args.command || args.cmd || '');
+}
+
+/**
+ * 统一 ACP camelCase 与 CLI snake_case 的 usage 字段，输出固定 camelCase。
+ * 缺失字段为 null，不伪造 0。
+ */
+export function normalizeUsage(usage) {
+  const pick = (...keys) => {
+    for (const key of keys) {
+      const raw = usage?.[key];
+      if (raw === null || raw === undefined || raw === '') continue;
+      const n = Number(raw);
+      if (Number.isFinite(n)) return n;
+    }
+    return null;
+  };
+  return {
+    totalTokens: pick('totalTokens', 'total_tokens'),
+    inputTokens: pick('inputTokens', 'input_tokens'),
+    outputTokens: pick('outputTokens', 'output_tokens'),
+    cachedReadTokens: pick('cachedReadTokens', 'cached_read_tokens'),
+  };
+}
+
+/**
+ * T5：白名单轻量重试。
+ * 只重试「瞬时」类失败（EMPTY_RESULT / UPSTREAM_ERROR）且总耗时仍小于 ceiling 的回合；
+ * TIMEOUT、PERMISSION_DENIED、以及任何已耗时 >= ceiling 的失败都不重试——
+ * 超时重试只会把账单与等待时间翻倍，权限拒绝重试也不会改变结论。
+ */
+export const RETRYABLE_AGY_CODES = Object.freeze(['EMPTY_RESULT', 'UPSTREAM_ERROR']);
+export const DEFAULT_RETRY_BACKOFF_MS = 1500;
+export const DEFAULT_RETRY_ELAPSED_CEILING_MS = 60_000;
+
+const defaultRetrySleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 判断一次失败的 agy_run 结果是否属于白名单可重试失败（纯函数，便于单测）。 */
+export function isRetryableAgyFailure(
+  res,
+  { elapsedCeilingMs = DEFAULT_RETRY_ELAPSED_CEILING_MS, codes = RETRYABLE_AGY_CODES } = {},
+) {
+  if (!res || res.ok !== false) return false;
+  if (!codes.includes(String(res.code || ''))) return false;
+  // 防跨层重试放大：ACP 已经失败并回退过一次 CLI（fallbackFrom === 'acp'），外层若再重试，
+  // 单次 agy_run 会变成 4 次进程拉起（ACP + CLI 各两轮）。注意模型自动降级也会写
+  // fallbackFrom（值是模型 id），那条路径仍应允许重试，所以只拦 'acp'。
+  if (res.fallbackFrom === 'acp') return false;
+  if (res.retried === true) return false;
+  return Number(res.elapsedMs || 0) < Number(elapsedCeilingMs);
+}
+
+/**
+ * 执行一轮 agy_run，命中白名单瞬时失败时退避后重试至多 `maxRetries` 次。
+ * 返回值始终带 `retried`（是否真的发生过重试）与 `firstErrorCode`（第一次失败的 code，未重试时为空串）。
+ * `sleep` 可注入，测试里传同步桩即可零等待。
+ */
+export async function runAgyWithRetry(
+  runFn,
+  {
+    retryBackoffMs = DEFAULT_RETRY_BACKOFF_MS,
+    sleep = defaultRetrySleep,
+    elapsedCeilingMs = DEFAULT_RETRY_ELAPSED_CEILING_MS,
+    maxRetries = 1,
+  } = {},
+) {
+  if (typeof runFn !== 'function') throw new TypeError('runAgyWithRetry: runFn 必须是函数');
+  const first = await runFn();
+  const retries = Math.max(0, Math.floor(Number(maxRetries) || 0));
+  if (retries < 1 || !isRetryableAgyFailure(first, { elapsedCeilingMs })) {
+    return { ...(first || {}), retried: false, firstErrorCode: '' };
+  }
+  try {
+    await sleep(Math.max(0, Number(retryBackoffMs) || 0));
+  } catch {
+    /* 退避失败也继续重试：重试本身比等待更重要 */
+  }
+  const second = await runFn();
+  return {
+    ...(second || { ok: false, code: 'RETRY_NO_RESULT' }),
+    retried: true,
+    firstErrorCode: String(first.code || ''),
+  };
+}
+
+export function capOutputWithSpill(text, { maxChars = DEFAULT_MAX_OUTPUT_CHARS, conversationId = '', outputDir = '', now } = {}) {
+  const raw = String(text ?? '');
+  const dir = outputDir || join(homedir(), '.dsh', 'agy-outputs');
+  const cleanupNow = Number.isFinite(now) ? now : Date.now();
+  if (raw.length <= maxChars) {
+    maybeCleanupSpillOutputs(dir, cleanupNow);
+    return { text: raw, truncated: false, totalChars: raw.length, outputFile: '' };
+  }
+  const safeCid = String(conversationId || 'agy').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'agy';
+  const filePath = join(dir, `${safeCid}-${Date.now()}.md`);
+  let savedPath = '';
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(filePath, raw, 'utf8');
+    savedPath = filePath;
+  } catch {
+    /* best effort */
+  }
+  maybeCleanupSpillOutputs(dir, cleanupNow);
+
+  const headLen = Math.max(200, Math.floor(maxChars * 0.8));
+  const tailLen = Math.max(100, maxChars - headLen);
+  const head = raw.slice(0, headLen).trimEnd();
+  const tail = raw.slice(-tailLen).trimStart();
+  const notice = savedPath
+    ? `\n\n...[已截断：原文共 ${raw.length} 字符，超出上限 ${maxChars}；完整输出已保存至 ${savedPath}]...\n\n`
+    : `\n\n...[已截断：原文共 ${raw.length} 字符，超出上限 ${maxChars}]...\n\n`;
+
+  return {
+    text: head + notice + tail,
+    truncated: true,
+    totalChars: raw.length,
+    outputFile: savedPath,
+  };
+}
+
+/**
+ * `agy_steer` 目标解析（纯函数，便于单测）：
+ * - 具体 conversationId（非空且非 '*'）→ 定向；
+ * - conversationId === '*' 或 broadcast === true → 广播，仅 user/system 允许（terminate 必须拒绝）；
+ * - 省略目标 → 回落到当前 DSH 会话绑定的 AGY 会话，未命中返回清晰错误。
+ */
+export function resolveSteerTarget({ conversationId = '', broadcast = false, mode = 'user', boundConversationId = '' } = {}) {
+  const cid = typeof conversationId === 'string' ? conversationId.trim() : '';
+  const bound = typeof boundConversationId === 'string' ? boundConversationId.trim() : '';
+  const effectiveMode = mode === 'system' || mode === 'terminate' ? mode : 'user';
+  if (cid && cid !== '*') {
+    return { ok: true, conversationId: cid, mode: effectiveMode, broadcast: false, source: 'explicit' };
+  }
+  if (cid === '*' || broadcast === true) {
+    if (effectiveMode === 'terminate') {
+      return {
+        ok: false,
+        error:
+          'agy_steer: mode="terminate" 禁止广播（conversationId="*" 或 broadcast:true 会中止所有工作区的 AGY 会话）；请传入具体 conversationId 定向中止目标会话。',
+      };
+    }
+    return {
+      ok: true,
+      conversationId: '*',
+      mode: effectiveMode,
+      broadcast: true,
+      source: cid === '*' ? 'explicit-star' : 'broadcast-flag',
+    };
+  }
+  if (bound) {
+    return { ok: true, conversationId: bound, mode: effectiveMode, broadcast: false, source: 'bound' };
+  }
+  return {
+    ok: false,
+    error:
+      'agy_steer: 未指定 conversationId，且当前 DSH 会话未绑定任何 AGY 会话。请传入目标 conversationId，或显式传 broadcast: true 广播（terminate 模式禁止广播）。',
+  };
+}
+
+/**
+ * 元数据行内的单行值：剥离控制字符、折叠换行/连续空白，限长防止污染正文。
+ * 仅用于 `[agy/...]` 尾部遥测，不改变正文。
+ */
+function sanitizeMetaValue(raw, maxLen = 80) {
+  const s = String(raw ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return s.length > maxLen ? s.slice(0, maxLen) : s;
+}
+
+/**
+ * 组装 `agy_run` 的返回文本。
+ * - 遥测一律走结构化 `data` 与尾部 `[agy/...]` 元数据行；
+ * - 低配额降档只在尾部元数据行追加中性键值 `quotaDowngraded=...`，
+ *   不再向正文顶部前置 banner（避免占用注意力、也不给伪造指令留位置）。
+ */
+export function composeAgyRunText({ text, res = {}, capped = {} } = {}) {
+  const body = capped && typeof capped.text === 'string' ? capped.text : String(text ?? '');
+  const usageText = res.usage
+    ? ` tokens=${res.usage.totalTokens ?? '?'} (in=${res.usage.inputTokens ?? '?'}, out=${res.usage.outputTokens ?? '?'})`
+    : '';
+  const warmTag = res.warm ? ' [warm]' : '';
+  const compTag = res.complexity ? ` complexity=${res.complexity}` : '';
+  const fbTag = res.fallbackFrom ? ` fallbackFrom=${res.fallbackFrom}` : '';
+  const fileTag = capped && capped.outputFile ? ` fullOutput=${capped.outputFile}` : '';
+  const downgradeTag = res.quotaDowngraded
+    ? ` quotaDowngraded=${sanitizeMetaValue(res.quotaDowngradeReason || 'quota')}(${sanitizeMetaValue(res.quotaDowngradeFrom || '?')}->${res.model})`
+    : '';
+  const rotateTag = res.rotateReason
+    ? ` rotated=${sanitizeMetaValue(res.rotateReason)}${res.rotatedFrom ? `(from=${sanitizeMetaValue(String(res.rotatedFrom).slice(0, 8))})` : ''}`
+    : '';
+  // F-2 尾项：显式 conversationId 绕过 turn-cap 的告警必须进 `[agy/...]` 行——
+  // 调用方（DSH 模型）通常只读 text，不读结构化 data。
+  const budgetTag = res.budgetWarning ? ` budgetWarn=${sanitizeMetaValue(res.budgetWarning)}` : '';
+  const elapsed = Number.isFinite(res.elapsedMs) ? res.elapsedMs : 0;
+  const meta = `\n\n---\n[agy/${res.engine}${warmTag}] model=${res.model}${fbTag}${compTag}${downgradeTag} elapsed=${(elapsed / 1000).toFixed(1)}s conv=${res.conversationId}${rotateTag}${budgetTag}${usageText}${fileTag}`;
+  return body + meta;
+}
+
+/** 从 AGY 回合结果里收集被触碰的文件路径（ACP 工具调用的 locations 与 Path 参数）。 */
+export function collectTouchedFiles(res = {}) {
+  const out = [];
+  const push = (value) => {
+    const path = String(value ?? '').trim();
+    if (path && !out.includes(path)) out.push(path);
+  };
+  const toolCalls = Array.isArray(res?.toolCalls) ? res.toolCalls : [];
+  for (const call of toolCalls) {
+    if (Array.isArray(call?.locations)) {
+      for (const loc of call.locations) push(loc?.path);
+    }
+    push(call?.args?.Path);
+    push(call?.args?.path);
+  }
+  return out;
+}
+
+/**
+ * T19 / P-01：换仓交接快照。
+ *
+ * 关键时序：轮换发生在**本轮入口**（`pickAutoResumeConversation` 判定 `turn-cap`/`idle-window` 后
+ * 立刻以空 conversationId 派发）。若只把 `rotatedFrom` 回传给 DSH 让它「下一轮」补指针，
+ * 本轮就已经带着失忆跑完了——所以必须在**派发前**把上一轮原文快照落成文件并挂进本轮 `files`。
+ *
+ * 内容红线：只搬运纯原文（上一轮输出截断 + 触达文件列表），**不做任何模型总结或改写**。
+ */
+export function buildRotationHandoff({ rotatedFrom = '', reason = '', priorSnapshot = null, outputDir = '' } = {}) {
+  const from = String(rotatedFrom || '').trim();
+  if (!from || !priorSnapshot) return null;
+  const dir = outputDir || join(homedir(), '.dsh', 'agy-outputs');
+  const safeId = from.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8) || 'prev';
+  const filePath = join(dir, `handoff-${safeId}.md`);
+  const touchedFiles = Array.isArray(priorSnapshot.touchedFiles) ? priorSnapshot.touchedFiles : [];
+  const excerpt = String(priorSnapshot.lastTextExcerpt || '').trim();
+  const lines = [
+    '<!-- 自动生成的换仓交接快照：纯原文搬运，未经任何模型改写 -->',
+    `- 上一轮 AGY 会话: ${from}`,
+    `- 换仓原因: ${reason || 'unknown'}`,
+    `- 原工作目录: ${priorSnapshot.cwd || ''}`,
+    `- 上一轮模型: ${priorSnapshot.model || ''}`,
+  ];
+  if (touchedFiles.length > 0) {
+    lines.push('', '## 上一轮触达的文件', ...touchedFiles.map((file) => `- ${file}`));
+  }
+  if (priorSnapshot.outputFile) {
+    lines.push('', '## 上一轮完整输出', `- ${priorSnapshot.outputFile}`);
+  }
+  lines.push('', '## 上一轮输出原文（截断）', excerpt || '(上一轮无正文输出)');
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(filePath, `${lines.join('\n')}\n`, 'utf8');
+  } catch {
+    return null;
+  }
+  return { file: filePath, rotatedFrom: from, reason: String(reason || '') };
+}
+
+/**
+ * P-01 尾项：合并调用方 `addDirs` 与换仓快照所在目录。
+ *
+ * 快照默认落在 `~/.dsh/agy-outputs/`，而 `permissionProfile: 'workspace'` 是严格沙箱
+ * （只放行 cwd 子树），不把父目录并入 `--add-dir` 时 AGY 读不到本轮交接文件。
+ * 去重键统一为「正斜杠 + 去尾斜杠 + 小写」（Windows 路径大小写不敏感）。
+ */
+export function mergeAddDirs(primary, extra) {
+  const out = [];
+  const seen = new Set();
+  const push = (value) => {
+    const dir = String(value ?? '').trim();
+    if (!dir) return;
+    const key = dir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(dir);
+  };
+  for (const item of Array.isArray(primary) ? primary : []) push(item);
+  for (const item of Array.isArray(extra) ? extra : []) push(item);
+  return out;
+}
+
+/** 同一 AGY 会话经 `agy_run` 的累计调用次数达到该值即置位结构化遥测 `data.budgetHintFired`（不向 LLM 正文追加提示句，不拦截）。 */
+const AGY_RUN_BUDGET_HINT_THRESHOLD = 4;
+
+
+export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, getLlm, deps = {} } = {}) {
+  const disposers = [];
+  // 测试接缝：允许注入 mock driver（不传时行为与旧版完全一致）。
+  const runAgyFn = typeof deps?.runAgy === 'function' ? deps.runAgy : runAgy;
+  const defaultMaxOutput = clampMaxOutputChars(config.maxOutputChars, DEFAULT_MAX_OUTPUT_CHARS);
+  const resolveLlm = () => {
+    try {
+      if (typeof getLlm === 'function') {
+        const provided = getLlm();
+        if (provided) return provided;
+      }
+      if (typeof ctx?.get === 'function') {
+        const fromCtx = ctx.get('llm');
+        if (fromCtx) return fromCtx;
+      }
+      return ctx?.llm || config.llm || null;
+    } catch {
+      return config.llm || null;
+    }
+  };
+
+  disposers.push(
+    ctx.tools.register(
+      makeTool({
+        name: 'agy_run',
+        description:
+          '调用本机 Antigravity（AGY）执行任务或续接会话。默认走后台 ACP（静默免弹框、支持跨回合续接）；按复杂度自动选单模型并锁定会话（simple=Hydrogen-Low / medium=Hydrogen-Medium / complex=Neon-Medium / audit=Carbon-Medium）。engine="cli" 为按需短进程回退（ACP 不支持 jsonSchema/自定义 --settings 时自动回落）；要静默执行请用 acp/cli。非用户明确要求勿传 flagship 或 effort="high"。',
+        properties: {
+          task: { type: 'string', description: '任务正文或续接指令。' },
+          complexity: {
+            type: 'string',
+            enum: ['auto', 'simple', 'medium', 'complex', 'audit'],
+            description: '复杂度档位（默认 auto；audit 用于规划/审计→Carbon-Medium；续接会话自动沿用锁定模型）。',
+          },
+          model: {
+            type: 'string',
+            description: `可选显式模型覆盖：档位（${TIER_NAMES.join('/')}）、家族简称或模型 ID。`,
+          },
+          conversationId: {
+            type: 'string',
+            description:
+              '续接已有 AGY 会话 ID（ACP 与 CLI 通道均支持）。**同目录追问请留空**走自动热续接（自动带上 turn-cap / idle-window 换仓桥接）；只有需要精确指定某个历史会话时才填，手抄上一轮尾部 conv= 会绕过轮次护栏。',
+          },
+          resume: {
+            type: 'boolean',
+            description:
+              '是否允许自动续接同 DSH 会话最近的 AGY 会话（默认 true；仅在热缓存 5 分钟、同 cwd、同模型、<4 轮时生效）。显式传 false 强制新会话。',
+          },
+          llmMode: {
+            type: 'string',
+            enum: ['ambiguous', 'always', 'off'],
+            description:
+              '路由器 LLM 档位（默认 ambiguous：只有规则拿不准才问；always 无条件问；off 纯规则）。续接会话或已显式锁档时自动按 off 处理。',
+          },
+          engine: { type: 'string', enum: ['auto', 'acp', 'cli'], description: '通道（默认 auto → acp；acp 不支持 jsonSchema/自定义 --settings，流前失败自动回退 cli；cli 为按需短进程）。' },
+          mode: { type: 'string', enum: ['accept-edits', 'auto', 'plan'], description: 'CLI 模式（默认 accept-edits）。' },
+          effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: '单模型推理强度（常规勿传 high）。' },
+          cwd: { type: 'string', description: '工作目录（默认继承当前 DSH 会话）。' },
+          files: { type: 'array', items: { type: 'string' }, description: '传入给 AGY 的文件/目录路径列表。' },
+          addDirs: { type: 'array', items: { type: 'string' }, description: '额外挂载目录（--add-dir）。' },
+          permissionProfile: { type: 'string', enum: ['collab', 'full', 'workspace', 'bridge-only'], description: '权限档位（默认 collab：跨区只读零弹框 + 受控写入 + 凭据黑名单；full 显式跨区写入；workspace 严格沙箱；bridge-only 仅桥接工具）。' },
+          maxOutputChars: { type: 'number', description: `返回正文上限（默认 ${defaultMaxOutput}，超长自动落盘）。` },
+          timeoutSec: { type: 'number', description: '超时秒数（默认 600）。' },
+          title: { type: 'string', description: '桌面可见会话标题。' },
+        },
+        required: ['task'],
+        async execute(args, exec) {
+          const dshSessionId = callerSessionId(exec);
+          if (dshSessionId) store.noteSessionActivity(dshSessionId, true);
+          if (args.conversationId && dshSessionId) {
+            store.bindConversation(args.conversationId, dshSessionId);
+          }
+          const effectiveCwd = (typeof args.cwd === 'string' && args.cwd.trim()) || (await resolveCallerCwd(ctx, exec, dshSessionId));
+
+          let cachedQuota = null;
+          try {
+            cachedQuota = getCachedAgyUsage();
+          } catch {
+            cachedQuota = null;
+          }
+          const rawComplexity = typeof args.complexity === 'string' ? args.complexity.trim().toLowerCase() : '';
+          const hasCallerComplexity = rawComplexity !== '' && rawComplexity !== 'auto';
+          const hasResumeConv = Boolean(String(args.conversationId || '').trim());
+          // P1-2：续接会话、或调用方已显式锁档/锁模型时，路由结果不再影响本次执行，
+          // 直接 0 网络走确定性规则，避免白烧一次 LLM 请求（旧实现先跑 LLM 再丢弃结果）。
+          const skipRouterLlm = shouldSkipRouterLlm({
+            conversationId: args.conversationId,
+            complexity: args.complexity,
+            model: args.model,
+          });
+
+          const routing = await routeTaskAsync({
+            task: args.task,
+            files: args.files,
+            addDirs: args.addDirs,
+            model: args.model,
+            quota: cachedQuota,
+            useLlm: config.routerLlm !== false,
+            llmMode: skipRouterLlm ? 'off' : args.llmMode || config.routerLlmMode || 'ambiguous',
+            llm: resolveLlm(),
+            llmClassifier: config.llmClassifier,
+            llmRoutes: config.routerLlmRoutes,
+            llmProviders: config.routerLlmProviders,
+            llmDenyProviders: config.routerLlmDenyProviders,
+            llmTimeoutMs: config.routerLlmTimeoutMs,
+          });
+
+          const involvesAgy =
+            routing.target === 'agy' || (Array.isArray(routing.steps) && routing.steps.includes('agy'));
+          const routedComplexity =
+            !hasCallerComplexity && !hasResumeConv && involvesAgy && routing.complexity
+              ? routing.complexity
+              : undefined;
+
+          // Phase B：热 KV Cache 自动续接（5 条护栏见 bridge-store.pickAutoResumeConversation）。
+          const explicitConversationId = String(args.conversationId || '').trim();
+          const explicitModel = String(args.model || '').trim();
+          const expectedModel =
+            explicitModel ||
+            (hasCallerComplexity ? agyModelForComplexity(rawComplexity) : routing.model || '');
+          const autoResume = explicitConversationId
+            ? { conversationId: '', reason: 'explicit' }
+            : pickAutoResumeConversation({
+                last: store.getLastAgyRun(dshSessionId),
+                idleMs: Number.isFinite(Number(config.autoResumeIdleMs))
+                  ? Number(config.autoResumeIdleMs)
+                  : 300_000,
+                cwd: effectiveCwd || '',
+                model: explicitModel,
+                expectedModel,
+                maxTurns: AGY_RUN_BUDGET_HINT_THRESHOLD,
+                resume: args.resume !== false,
+              });
+          const conversationIdForRun = explicitConversationId || autoResume.conversationId;
+          const autoResumed = Boolean(!explicitConversationId && autoResume.conversationId);
+          const effectiveResume = Boolean(conversationIdForRun);
+
+          // T19 / P-01：轮换发生在「本轮入口」，所以必须在派发前把上一轮原文快照挂进本轮 files，
+          // 否则本轮已经带着失忆跑完，晚一轮补指针救不了本轮。
+          // 换仓事实与「是否生成快照」是两件事：关掉桥接开关不代表没换仓，遥测必须照报。
+          const rotation = autoResume?.rotatedFrom
+            ? { rotatedFrom: autoResume.rotatedFrom, reason: String(autoResume.reason || '') }
+            : null;
+          const rotationHandoff =
+            rotation && config.autoBridgeOnRotate !== false
+              ? buildRotationHandoff({
+                  rotatedFrom: rotation.rotatedFrom,
+                  reason: rotation.reason,
+                  priorSnapshot: autoResume.priorSnapshot,
+                  outputDir: config.outputDir || '',
+                })
+              : null;
+          const baseFiles = Array.isArray(args.files) ? args.files : [];
+          const runTask = rotationHandoff
+            ? `${args.task}\n\n[Context ref: rotated from ${rotationHandoff.rotatedFrom.slice(
+                0,
+                8,
+              )} (${rotationHandoff.reason}); verbatim prior turn output in ${rotationHandoff.file}]`
+            : args.task;
+
+          // P-01 尾项：换仓快照默认落在 `~/.dsh/agy-outputs/`，workspace 严格沙箱必须显式挂载其父目录，
+          // 否则 AGY 读不到本轮交接文件（同 cwd 派发，但快照在 cwd 之外）。
+          const effectiveAddDirs = mergeAddDirs(
+            args.addDirs,
+            rotationHandoff?.file ? [dirname(rotationHandoff.file)] : [],
+          );
+
+          const runAgyArgs = {
+            task: runTask,
+            model: args.model,
+            complexity: hasCallerComplexity ? args.complexity : routedComplexity,
+            conversationId: conversationIdForRun || undefined,
+            engine: args.engine || 'auto',
+            defaultEngine: config.defaultEngine || 'acp',
+            mode: args.mode,
+            effort: args.effort,
+            cwd: effectiveCwd || undefined,
+            files: rotationHandoff ? [...baseFiles, rotationHandoff.file] : baseFiles,
+            addDirs: effectiveAddDirs,
+            permissionProfile: args.permissionProfile || config.permissionProfile || 'collab',
+            timeoutSec: args.timeoutSec,
+            title: args.title,
+            agyBin: config.agyBin,
+            autoAllowBridgeTools: config.autoAllowBridgeTools,
+            onPermissionRequest: async ({ toolCall, options } = {}) => {
+              // ACP `session/request_permission`：凭据黑名单/范围写/桥接工具按策略裁决；
+              // 越界操作转 apr_* 审批并等待 DSH 用 agy_bridge_reply 裁决（有界超时）。
+              const targetPaths = [];
+              if (Array.isArray(toolCall?.locations)) {
+                for (const loc of toolCall.locations) {
+                  if (loc && typeof loc.path === 'string' && loc.path) targetPaths.push(loc.path);
+                }
+              }
+              const argPath = toolCall?.args?.Path || toolCall?.args?.path;
+              if (typeof argPath === 'string' && argPath) targetPaths.push(argPath);
+              const command = extractToolCommand(toolCall);
+              const verdict = evaluateAcpPermission({
+                toolName: toolCall?.name || toolCall?.title || '',
+                command,
+                targetPaths,
+                permissionProfile: args.permissionProfile || config.permissionProfile || 'collab',
+                cwd: effectiveCwd || process.cwd(),
+                addDirs: effectiveAddDirs,
+                home: homedir(),
+              });
+              if (verdict.decision !== 'ask') return verdict;
+              const approval = store.createApproval({
+                sessionId: dshSessionId,
+                action: `ACP 权限请求: ${toolCall?.name || 'unknown'}`,
+                detail: `${toolCall?.title || ''}${command ? ` | command: ${command}` : ''}`.slice(0, 1000),
+                risk: 'high',
+                timeoutMs: 180_000,
+              });
+              const decided = await approval.promise;
+              const allowed = decided?.status === 'allowed';
+              void options;
+              return {
+                decision: allowed ? 'allow' : 'deny',
+                reason: allowed ? 'approved by DSH' : `denied by DSH (${decided?.reason || decided?.status || 'timeout'})`,
+              };
+            },
+            onInit({ conversationId }) {
+              if (conversationId && dshSessionId) {
+                store.bindConversation(conversationId, dshSessionId);
+              }
+            },
+            // P-05：ACP 阶段心跳（thinking / tool_call）必须在生产路径上有人消费，
+            // 否则「运行中心跳」只剩被动查 `agy_bridge_status`。这里转发给 DSH 的
+            // exec.onProgress（纯字符串进度）与可选 `config.onAgyEvent` 宿主钩子；
+            // 任何异常都吞掉——心跳是遥测，绝不能打断回合。
+            onEvent(event) {
+              if (!event || event.type !== 'heartbeat') return;
+              const text = `[agy ${event.phase || 'running'}] ${Number(event.toolCount) || 0} 次工具调用${
+                event.lastToolName ? ` · 最近 ${event.lastToolName}` : ''
+              } · ${(Math.max(0, Number(event.elapsedMs) || 0) / 1000).toFixed(1)}s`;
+              try {
+                if (typeof exec?.onProgress === 'function') exec.onProgress(text);
+              } catch {
+                /* 进度上报失败不影响回合 */
+              }
+              try {
+                if (typeof config.onAgyEvent === 'function') {
+                  config.onAgyEvent(event, { dshSessionId, conversationId: conversationIdForRun || '' });
+                }
+              } catch {
+                /* 宿主钩子失败不影响回合 */
+              }
+            },
+          };
+
+          // T5：经白名单轻量重试执行（至多 1 次；退避可由 config.retryBackoffMs 注入，测试用更短值）。
+          const retryBackoffMs = Number.isFinite(Number(config.retryBackoffMs))
+            ? Math.max(0, Number(config.retryBackoffMs))
+            : DEFAULT_RETRY_BACKOFF_MS;
+          const res = await runAgyWithRetry(() => runAgyFn(runAgyArgs), { retryBackoffMs });
+
+          const usage = normalizeUsage(res.usage);
+          store.recordAudit({
+            type: 'agy_run',
+            sessionId: dshSessionId,
+            conversationId: res.conversationId || args.conversationId || '',
+            engine: res.engine || args.engine || 'auto',
+            warm: Boolean(res.warm),
+            model: res.model || args.model || '',
+            complexity: res.complexity || args.complexity || routedComplexity || '',
+            ok: Boolean(res.ok),
+            code: res.code || '',
+            resume: effectiveResume,
+            autoResumed,
+            autoResumeReason: autoResume.reason || '',
+            resumeFallback: Boolean(res.resumeFallback),
+            llmMode: hasResumeConv ? 'off' : args.llmMode || config.routerLlmMode || 'ambiguous',
+            elapsedMs: res.elapsedMs ?? null,
+            retried: Boolean(res.retried),
+            firstErrorCode: res.firstErrorCode || '',
+            // T13 经济性统计需要的三个字段：没有它们，「ACP 回退数 / 降档数」永远算成 0。
+            fallbackFrom: res.fallbackFrom || '',
+            quotaDowngraded: Boolean(res.quotaDowngraded),
+            totalTokens: usage.totalTokens,
+            inputTokens: usage.inputTokens,
+            outputTokens: usage.outputTokens,
+            cachedReadTokens: usage.cachedReadTokens,
+          });
+
+          if (res.modelUnavailableEvent && res.fallbackFrom) {
+            store.recordAudit({
+              type: 'model_unavailable',
+              sessionId: dshSessionId,
+              engine: res.engine || args.engine || 'acp',
+              model: res.fallbackFrom,
+              fallbackModel: res.model || '',
+            });
+          }
+
+          if (!res.ok) {
+            const msg = [
+              `[agy_run 失败] code=${res.code} engine=${res.engine}`,
+              res.error ? `原因: ${res.error}` : '',
+              res.hint ? `建议: ${res.hint}` : '',
+              res.conversationId ? `conversationId: ${res.conversationId}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n');
+            return { text: msg, data: { ok: false, code: res.code, engine: res.engine, conversationId: res.conversationId || '', error: res.error || '', retried: Boolean(res.retried), firstErrorCode: res.firstErrorCode || '', ...(res.fallbackFrom ? { fallbackFrom: res.fallbackFrom } : {}) } };
+          }
+
+          const maxChars = clampMaxOutputChars(args.maxOutputChars, defaultMaxOutput);
+          const capped = capOutputWithSpill(res.text, {
+            maxChars,
+            conversationId: res.conversationId,
+            outputDir: config.outputDir || '',
+          });
+
+          // T16/T19：落「上一轮快照」供下次换仓桥接使用（纯原文截断 + 触达文件，模型未改写一个字）。
+          if (res.ok && res.conversationId && String(res.engine || '').toLowerCase() === 'acp') {
+            store.noteAgySuccess({
+              sessionId: dshSessionId,
+              conversationId: res.conversationId,
+              cwd: effectiveCwd || '',
+              model: res.model || expectedModel || '',
+              complexity: rawComplexity || routing.complexity || '',
+              outputFile: capped.outputFile || '',
+              lastTextExcerpt: res.text || '',
+              touchedFiles: collectTouchedFiles(res),
+            });
+          }
+
+          const routingHint = composeRoutingHint(routing);
+          // P0 可观测预算遥测：同一 AGY 会话的累计 agy_run 次数达到阈值时置位 data.budgetHintFired（不拼正文、不拦截）。
+          const budgetCount = res.conversationId
+            ? store.noteAgyRun({ conversationId: res.conversationId, resume: effectiveResume })
+            : 0;
+          const budgetFired = budgetCount >= AGY_RUN_BUDGET_HINT_THRESHOLD;
+          // F-2：显式 conversationId 会绕过 turn-cap / idle-window 护栏（不硬切会话，保护面板续接
+          // 与 dsh_ask 长链路），但超轮必须让调用方看得见，避免「手抄 conv= 却以为有轮次保护」。
+          const explicitOverCap = Boolean(explicitConversationId) && budgetCount >= 6;
+          // 预算提示是「成功路径才计数」的遥测，不能塞进上面那条已经落盘的 agy_run 记录，
+          // 否则要改计数语义；单独落一条事件供 T13 统计 budgetHintFiredCount。
+          if (budgetFired) {
+            store.recordAudit({
+              type: 'agy_run_budget_hint',
+              sessionId: dshSessionId,
+              conversationId: res.conversationId,
+              budgetCount,
+            });
+          }
+          // 遥测尾巴：rotate 事实与 F-2 超轮告警都必须进 `[agy/...]` 元数据行（模型只看 text）。
+          const telemetryRes = { ...res };
+          if (rotation) {
+            telemetryRes.rotateReason = rotation.reason;
+            telemetryRes.rotatedFrom = rotation.rotatedFrom;
+          }
+          if (explicitOverCap) telemetryRes.budgetWarning = 'explicit-conversation-over-turn-cap';
+
+          return {
+            // 只返回 AGY 的产物：routing / budget 都是遥测，走结构化 data（读者是 DSH，不是 AGY）。
+            text: composeAgyRunText({
+              text: res.text,
+              res: telemetryRes,
+              capped,
+            }),
+            data: {
+              ok: true,
+              engine: res.engine,
+              warm: Boolean(res.warm),
+              model: res.model,
+              ...(res.fallbackFrom ? { fallbackFrom: res.fallbackFrom } : {}),
+              tier: res.tier ?? null,
+              complexity: res.complexity ?? null,
+              conversationId: res.conversationId,
+              autoResumed,
+              autoResumeReason: autoResume.reason,
+              ...(res.resumeFallback
+                ? { resumeFallback: true, resumeFallbackReason: res.resumeFallbackReason || '' }
+                : {}),
+              elapsedMs: res.elapsedMs,
+              retried: Boolean(res.retried),
+              firstErrorCode: res.firstErrorCode || '',
+              usage: res.usage ?? null,
+              truncated: capped.truncated,
+              totalChars: capped.totalChars,
+              budgetCount,
+              budgetHintFired: budgetFired,
+              ...(explicitOverCap ? { budgetWarning: 'explicit-conversation-over-turn-cap' } : {}),
+              ...(rotation
+                ? { rotatedFromConversationId: rotation.rotatedFrom, rotateReason: rotation.reason }
+                : {}),
+              ...(rotationHandoff ? { handoffFile: rotationHandoff.file } : {}),
+              ...(routingHint ? { routingHint } : {}),
+              ...(capped.outputFile ? { outputFile: capped.outputFile } : {}),
+              ...(res.quotaDowngraded
+                ? {
+                    quotaDowngraded: true,
+                    quotaDowngradeFrom: res.quotaDowngradeFrom || '',
+                    quotaDowngradeReason: res.quotaDowngradeReason || '',
+                  }
+                : {}),
+              routing: {
+                target: routing.target,
+                confidence: routing.confidence,
+                complexity: routing.complexity,
+                tier: routing.tier,
+                model: routing.model,
+                rule: routing.rule,
+                steps: routing.steps,
+                routerSource: routing.routerSource || 'rules',
+                ...(routing.llmRoute ? { llmRoute: routing.llmRoute } : {}),
+              },
+            },
+          };
+        },
+      }),
+    ),
+  );
+
+  disposers.push(
+    ctx.tools.register(
+      makeTool({
+        name: 'agy_route',
+        description:
+          '只读外派路由建议：按桥接 §8 分工表与免费 DeepSeekFlash 小上下文语义判断（失败静默回退确定性规则）评估任务该由 DSH 本地做、外派 AGY、还是合并委派，并结合当前 5h/7d 配额给出档位/模型与降档提示。不调用 AGY、不改任何状态。',
+        properties: {
+          task: { type: 'string', description: '任务正文（越具体越准）' },
+          files: { type: 'array', items: { type: 'string' }, description: '涉及的本地文件（可选）' },
+          addDirs: { type: 'array', items: { type: 'string' }, description: '涉及的额外目录（可选）' },
+          hint: { type: 'string', enum: ['dsh', 'agy', 'merge'], description: '显式指定归属，覆盖自动判断（可选）' },
+          model: { type: 'string', description: '显式模型（传了则不因低配额降档）' },
+          useLlm: {
+            type: 'boolean',
+            description: '是否允许调用免费 DeepSeekFlash 模型进行小上下文语义路由判断（默认 true；传 false 仅走确定性规则）',
+          },
+          llmMode: {
+            type: 'string',
+            enum: ['ambiguous', 'always', 'off'],
+            description:
+              'LLM 档位（默认 ambiguous：仅当规则 confidence != high 时才问 LLM；always 无条件问；off 等同 useLlm:false）',
+          },
+        },
+        required: ['task'],
+        async execute(args) {
+          let quota = null;
+          try {
+            quota = getCachedAgyUsage();
+          } catch {
+            quota = null;
+          }
+          const routing = await routeTaskAsync({
+            task: args.task,
+            files: args.files,
+            addDirs: args.addDirs,
+            hint: args.hint,
+            model: args.model,
+            quota,
+            useLlm: args.useLlm !== false && config.routerLlm !== false,
+            llmMode: args.llmMode || config.routerLlmMode || 'ambiguous',
+            llm: resolveLlm(),
+            llmClassifier: config.llmClassifier,
+            llmRoutes: config.routerLlmRoutes,
+            llmProviders: config.routerLlmProviders,
+            llmDenyProviders: config.routerLlmDenyProviders,
+            llmTimeoutMs: config.routerLlmTimeoutMs,
+          });
+          return { text: formatRouteAdvice(routing), data: routing };
+        },
+      }),
+    ),
+  );
+
+  disposers.push(
+    ctx.tools.register(
+      makeTool({
+        name: 'agy_steer',
+        description: '向运行中的 AGY 回合注入转向或中止指令（在下次 PreInvocation 生效）。',
+        properties: {
+          message: { type: 'string', description: '指令内容。' },
+          conversationId: { type: 'string', description: '目标 AGY 会话 ID（省略时回落到当前 DSH 会话绑定的 AGY 会话；"*" 表示广播）。' },
+          broadcast: { type: 'boolean', description: '显式广播到所有 AGY 会话（默认 false；仅在省略 conversationId 时需要；terminate 模式禁止广播）。' },
+          mode: { type: 'string', enum: ['user', 'system', 'terminate'], description: 'user（默认）/ system / terminate。' },
+        },
+        required: ['message'],
+        async execute(args, exec) {
+          const dshSessionId = callerSessionId(exec);
+          let boundConversationId = '';
+          if (typeof store.getBoundConversation === 'function') {
+            try {
+              const bound = store.getBoundConversation(dshSessionId);
+              boundConversationId = typeof bound === 'string' ? bound : '';
+            } catch {
+              boundConversationId = '';
+            }
+          }
+          const target = resolveSteerTarget({
+            conversationId: args.conversationId,
+            broadcast: args.broadcast === true,
+            mode: args.mode,
+            boundConversationId,
+          });
+          if (!target.ok) throw new Error(target.error);
+          const item = store.enqueueSteer({
+            conversationId: target.conversationId,
+            message: args.message,
+            mode: target.mode,
+            fromSessionId: dshSessionId,
+          });
+          // terminate：若目标会话正跑在 ACP 上，立即 session/cancel（毫秒级），同时保留入队留痕。
+          let acpCancelled = false;
+          if (target.mode === 'terminate' && !target.broadcast) {
+            try {
+              acpCancelled = await cancelAcpSession(target.conversationId);
+            } catch {
+              acpCancelled = false;
+            }
+          }
+          const targetTag = target.broadcast ? 'broadcast=*' : `target=${target.conversationId}`;
+          return {
+            text: `已入队 AGY 转向指令 ${item.id}（${targetTag}, mode=${target.mode}, source=${target.source}）${acpCancelled ? '；ACP 会话已即时取消' : ''}。`,
+            data: { ...item, steerSource: target.source, acpCancelled },
+          };
+        },
+      }),
+    ),
+  );
+
+  disposers.push(
+    ctx.tools.register(
+      makeTool({
+        name: 'agy_bridge_inbox',
+        description: '查看来自 AGY 的通知、待答问题（ask_*）和待批请求（apr_*），默认仅当前会话未读。',
+        properties: {
+          unreadOnly: { type: 'boolean', description: '仅看未读通知（默认 true）。' },
+          markRead: { type: 'boolean', description: '查看后标为已读（默认 true）。' },
+          allSessions: { type: 'boolean', description: '是否跨会话查看全部（默认 false）。' },
+          limit: { type: 'number', description: '最多返回通知条数（默认 10）。' },
+        },
+        required: [],
+        async execute(args, exec) {
+          const scopeSessionId = args.allSessions === true ? '' : callerSessionId(exec);
+          const notifications = store.listNotifications({
+            unreadOnly: args.unreadOnly !== false,
+            markRead: args.markRead !== false,
+            limit: args.limit ?? 10,
+            sessionId: scopeSessionId,
+          });
+          const pendingAsks = store.listPendingAsks({
+            sessionId: scopeSessionId,
+            includeExpiredWait: true,
+          });
+          const pendingApprovals = store.listPendingApprovals({
+            sessionId: scopeSessionId,
+            includeExpiredWait: true,
+          });
+
+          const lines = [];
+          lines.push(`- 待批准请求: ${pendingApprovals.length}`);
+          for (const a of pendingApprovals) {
+            const lateTag = a.status === 'expired_wait' && a.canLateReply !== false ? ' [迟到可批]' : '';
+            const risk = sanitizeUntrustedText(a.risk, 40);
+            const action = sanitizeUntrustedText(a.action, 200);
+            const detail = sanitizeUntrustedText(a.detail, 200);
+            lines.push(`  - [${a.id}]${lateTag} (${risk}) ${action}${detail ? ` — ${detail}` : ''}`);
+          }
+          lines.push(`- 待回答问题: ${pendingAsks.length}`);
+          for (const q of pendingAsks) {
+            const lateTag = q.status === 'expired_wait' ? ' [迟到可答]' : '';
+            const question = sanitizeUntrustedText(q.question, 300);
+            const options = q.options.map((o) => sanitizeUntrustedText(o, 80)).join(', ');
+            lines.push(`  - [${q.id}]${lateTag} ${question}${options ? ` (选项: ${options})` : ''}`);
+          }
+          lines.push(`- 通知消息: ${notifications.length}`);
+          for (const n of notifications) {
+            const kind = sanitizeUntrustedText(n.kind, 40);
+            const title = sanitizeUntrustedText(n.title, 200);
+            const message = sanitizeUntrustedText(n.message, INBOX_MSG_MAX_CHARS);
+            lines.push(`  - [${kind}] ${title}: ${message}`);
+          }
+          return {
+            // 双通道对齐：显式收件箱同样走中性策略声明 + untrusted 边界，禁止代审批。
+            text: wrapUntrustedAgyInbox(lines, { maxChars: Number.MAX_SAFE_INTEGER, title: '# AGY Bridge 收件箱' }),
+            data: { pendingApprovals, pendingAsks, notifications },
+          };
+        },
+      }),
+    ),
+  );
+
+  disposers.push(
+    ctx.tools.register(
+      makeTool({
+        name: 'agy_bridge_reply',
+        description: '回复 AGY 的问题（ask_*）或审批请求（apr_*）。',
+        properties: {
+          id: { type: 'string', description: 'ask_* 或 apr_* ID。' },
+          answer: { type: 'string', description: 'ask_* 的回答文本。' },
+          decision: { type: 'string', enum: ['allow', 'deny'], description: 'apr_* 的审批决定。' },
+          reason: { type: 'string', description: '可选审批说明。' },
+        },
+        required: ['id'],
+        async execute(args, exec) {
+          const id = String(args.id).trim();
+          const responder = callerSessionId(exec) || 'dsh';
+          if (id.startsWith('ask_')) {
+            if (args.answer === undefined || args.answer === null) {
+              throw new Error('回复 ask_* 问题必须提供 answer 参数');
+            }
+            const res = store.replyAsk(id, { answer: args.answer, responder });
+            if (!res.found) return { text: `未找到问题 ${id}。`, data: res };
+            if (res.alreadySettled) return { text: `问题 ${id} 已结束（status=${res.entry.status}）。`, data: res };
+            if (res.lateReply) {
+              return { text: `已迟到回复 ${id}（AGY 可用 dsh_wait(askId="${id}") 获取）。`, data: res };
+            }
+            return { text: `已回复 AGY 问题 ${id}。`, data: res };
+          }
+          if (id.startsWith('apr_')) {
+            if (args.decision !== 'allow' && args.decision !== 'deny') {
+              throw new Error('决定 apr_* 请求必须提供 decision: "allow" 或 "deny"');
+            }
+            const res = store.decideApproval(id, { decision: args.decision, reason: args.reason });
+            if (!res.found) return { text: `未找到审批请求 ${id}。`, data: res };
+            if (res.alreadySettled) return { text: `审批请求 ${id} 已结束（status=${res.entry.status}）。`, data: res };
+            return { text: `已处理 AGY 审批 ${id} -> ${args.decision}。`, data: res };
+          }
+          throw new Error(`无法识别的 ID 前缀: ${id}（应为 ask_* 或 apr_*）`);
+        },
+      }),
+    ),
+  );
+
+  disposers.push(
+    ctx.tools.register(
+      makeTool({
+        name: 'agy_bridge_status',
+        description: '查看 DSH-AGY 双边桥运行状态与队列统计。',
+        properties: {},
+        required: [],
+        async execute() {
+          const info = serverInfo();
+          const counts = store.snapshotCounts();
+          const cliAvailable = hasAgyCli(config.agyBin);
+          // Phase D：异步非阻塞 + 10 分钟 TTL；实测 `agy models` 冷启约 8.2s，旧的同步 8s 超时必失败且被永久缓存。
+          const cliProbe = cliAvailable
+            ? await probeCliModelsAsync(config.agyBin)
+            : { models: [], error: 'CLI not found', stale: false };
+          const cliModelsText =
+            cliProbe.models.length > 0
+              ? `${cliProbe.models.join(', ')}${cliProbe.stale ? '（缓存，后台刷新中）' : ''}`
+              : cliAvailable
+                ? `探测暂不可用 (${cliProbe.error || 'unknown'})${cliProbe.refreshing ? '；已触发后台刷新' : ''}`
+                : '不可用';
+          const quota = await probeAgyUsage(config.agyBin);
+          const acpStats = getAcpStats();
+          const quotaBucketText = (bucket) => {
+            if (!bucket) return '未知';
+            if (bucket.disabled) return 'disabled';
+            return bucket.remainingPct === null || bucket.remainingPct === undefined
+              ? '未知'
+              : `${bucket.remainingPct}%${bucket.resetText ? ` (重置 ${bucket.resetText})` : ''}`;
+          };
+          const quotaText = quota.ok
+            ? `5h=${quotaBucketText(quota.buckets.fiveHour)} | 7d=${quotaBucketText(quota.buckets.weekly)} | 最低剩余=${quota.lowestRemainingPct ?? '未知'}%`
+            : `不可用${quota.error ? ` (${quota.error})` : ''}`;
+          let economicsLine = '审计日志不可用';
+          try {
+            economicsLine =
+              formatBridgeStatsLine(
+                summarizeBridgeAudit({ auditFile: store.auditFile || '', windowMs: 24 * 3600_000 }),
+              ) || '审计日志不可用';
+          } catch {
+            /* 统计失败不得影响状态查询 */
+          }
+          // P-03：ESM 不热重载，改了代码不重启宿主就是旧代码，且无任何告警——这里做成可判定的。
+          let freshness = { codeStale: false, hint: '', newestFile: '', deltaMs: 0 };
+          try {
+            freshness = checkPluginCodeFreshness({ pluginRoot: PLUGIN_ROOT });
+          } catch {
+            /* 自检失败不影响状态查询 */
+          }
+          const lines = [
+            '# DSH-AGY Bilateral Bridge 状态',
+            `- 监听地址: http://${info.host}:${info.port}`,
+            `- MCP Endpoint: http://${info.host}:${info.port}/mcp`,
+            `- 发现文件: ${info.discoveryFile}`,
+            `- AGY CLI: ${cliAvailable ? `可用 (${resolveAgyBinary(config.agyBin)})` : '未检测到，ACP/CLI 通道不可用'}`,
+            `- CLI 通道: 按需短进程（v2 已移除热池）`,
+            `- cli.models: ${cliModelsText}`,
+            `- AGY 配额: ${quotaText}`,
+            `- 通道路由目录: cli(${Object.entries(MODEL_CATALOG.cli).map(([k, v]) => `${k}=${v}`).join(', ')})`,
+            `- 模型档位: ${Object.entries(TIERS).map(([k, v]) => `${k}=${v.model}`).join(', ')}`,
+            `- ACP 通道: 连接=${acpStats.connected ? 'yes' : 'no'} pid=${acpStats.pid || '-'} 活跃会话=${acpStats.activeSessions} 累计回合=${acpStats.totalTurns}`,
+            `- 代码新鲜度: ${
+              freshness.codeStale
+                ? `⚠ ${freshness.hint}`
+                : '已是最新（运行中的代码与磁盘一致）'
+            }`,
+            ...(Array.isArray(acpStats.activeTurnDetails) && acpStats.activeTurnDetails.length > 0
+              ? [
+                  `- 运行中回合: ${acpStats.activeTurnDetails
+                    .map(
+                      (turn) =>
+                        `${turn.phase}/${turn.toolCount} 工具/${Math.round(turn.elapsedMs / 1000)}s${
+                          turn.lastToolName ? `/${turn.lastToolName}` : ''
+                        }`,
+                    )
+                    .join('; ')}`,
+                ]
+              : []),
+            `- 队列统计: 未读通知=${counts.notificationsUnread}, 待答问题=${counts.pendingAsks}, 待审批=${counts.pendingApprovals}, 待注入转向=${counts.steerQueued}, 会话绑定=${counts.bindings}`,
+            `- 近24h 经济性: ${economicsLine}`,
+          ];
+          return {
+            text: lines.join('\n'),
+            data: {
+              ...info,
+              counts,
+              cliAvailable,
+              cli: {
+                available: cliAvailable,
+                models: cliProbe.models,
+                catalog: { ...MODEL_CATALOG.cli },
+                ...(cliProbe.error ? { error: cliProbe.error } : {}),
+              },
+              quota,
+              acp: acpStats,
+              economics: economicsLine,
+              freshness,
+            },
+          };
+        },
+      }),
+    ),
+  );
+
+  disposers.push(
+    ctx.tools.register(
+      makeTool({
+        name: 'bridge_plan_chunks',
+        description:
+          '校验多文件并行分块契约并排出并行波次：拦文件独占冲突、依赖缺失与依赖成环，' +
+          '并在某块的 readOnlyRefs 命中他人独占文件时自动补一条串行依赖（避免并行读到改一半的旧接口）。',
+        properties: {
+          contract: {
+            type: 'object',
+            description:
+              '分块契约，形如 {chunks:[{chunkId, ownedFiles[], readOnlyRefs[], verifyCmd, dependsOn[]}]}',
+          },
+          maxConcurrency: { type: 'number', description: '单波最大并发块数（默认 3）' },
+        },
+        required: ['contract'],
+        async execute(args = {}) {
+          const plan = planChunks(args?.contract, { maxConcurrency: args?.maxConcurrency });
+          const head = plan.ok
+            ? `分块契约通过：${plan.chunks.length} 块 / ${plan.waves.length} 波（并发上限 ${plan.maxConcurrency}）`
+            : `分块契约未通过：${plan.errors.length} 个硬错误（共 ${plan.chunks.length} 块）`;
+          const lines = [head];
+          plan.waves.forEach((wave, index) => {
+            lines.push(`- 波 ${index + 1}: ${wave.join(', ')}`);
+          });
+          for (const err of plan.errors) lines.push(`✗ [${err.code}] ${err.message}`);
+          for (const warning of plan.warnings) lines.push(`⚠ [${warning.code}] ${warning.message}`);
+          for (const rec of plan.sharedRecommendations) lines.push(`→ ${rec}`);
+          return { text: lines.join('\n'), data: plan };
+        },
+      }),
+    ),
+  );
+
+  return () => {
+    for (const dispose of disposers) {
+      try {
+        if (typeof dispose === 'function') dispose();
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+}
