@@ -60,6 +60,14 @@ function makeSandbox() {
   return { root, dshHome, agyHome };
 }
 
+function resolveTarBin() {
+  if (process.platform === 'win32') {
+    const sysTar = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+    if (existsSync(sysTar)) return sysTar;
+  }
+  return 'tar';
+}
+
 function addProfile(sandbox, name, pkg) {
   const dir = join(sandbox.dshHome, 'profiles', name);
   mkdirSync(dir, { recursive: true });
@@ -109,7 +117,7 @@ function fakeRepo(root, { dshVersion = '1.2.3', agyVersion = '1.2.3', rootVersio
   write('package.json', JSON.stringify({ name: 'fake-bridge', private: true, type: 'module', version: rootVersion }, null, 2));
   write('LICENSE', 'MIT\n');
   write('README.md', '# fake\n');
-  write('README.zh-CN.md', '# fake\n');
+  write('README.en.md', '# fake\n');
   write('dsh-plugin/package.json', JSON.stringify({ name: DEP, version: dshVersion }, null, 2));
   write('dsh-plugin/index.js', 'export default {};\n');
   write('dsh-plugin/cordis.patch.yml', '- insert: []\n');
@@ -340,6 +348,7 @@ test('t25-11 pack-release 真实打包：两个归档 + SHA256SUMS，中间目�
   const sandbox = makeSandbox();
   const repo = join(sandbox.root, 'fake-repo');
   const outDir = join(sandbox.root, 'fake-out');
+  const tarBin = resolveTarBin();
   fakeRepo(repo);
 
   // 不带 --skip-tests：顺带覆盖「白名单仓库里跑 node --test」这条路径。
@@ -364,7 +373,7 @@ test('t25-11 pack-release 真实打包：两个归档 + SHA256SUMS，中间目�
 
   assert.ok(!existsSync(join(versionDir, 'dsh-agy-bridge-v1.2.3')), '中间暂存目录应被清理');
 
-  const listing = spawnSync('tar', ['-tzf', join(versionDir, 'dsh-agy-bridge-v1.2.3.tar.gz')], { encoding: 'utf8' });
+  const listing = spawnSync(tarBin, ['-tzf', join(versionDir, 'dsh-agy-bridge-v1.2.3.tar.gz')], { encoding: 'utf8' });
   assert.equal(listing.status, 0, listing.stderr);
   assert.doesNotMatch(listing.stdout, /node_modules/, '发布包不得含 node_modules');
   assert.doesNotMatch(listing.stdout, /docs\/archive/, '发布包不得含 docs/archive');

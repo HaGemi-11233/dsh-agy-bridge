@@ -1,0 +1,345 @@
+<div align="center">
+
+# dsh-agy-bridge
+
+**Peer-to-Peer Dual-Master Hybrid Bridge for Google Antigravity ↔ DeepSeek Harness**
+
+No account pools · No unauthorized reverse proxies · No stripped native toolchains  
+Two complete native agents dispatching work to each other — sustaining all-day heavy refactoring on **1 legitimate subscription account**.
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Runtime Deps: 0](https://img.shields.io/badge/runtime_deps-0-blue.svg)](#system-architecture)
+[![Tests: 268 passing](https://img.shields.io/badge/tests-268_passing-brightgreen.svg)](#install-in-one-command)
+[![ToS-Safe: Dual Native Loops](https://img.shields.io/badge/ToS--safe-dual_native_loops-informational.svg)](#compliance-and-security-armor)
+
+[**Background**](#background-from-an-impossible-choice-to-the-dec-1-tos-shift) · [**4 Core Differences**](#landscape-how-is-dsh-agy-bridge-fundamentally-different) · [**Workflows**](#two-everyday-workflows) · [**Pain Points & Features**](#real-pain-points-and-core-capabilities) · [**Under the Hood**](#under-the-hood-five-core-engineering-designs) · [**Architecture**](#system-architecture) · [**One-Command Install**](#install-in-one-command) · [**Measured Numbers**](#single-account-measured-numbers) · **中文 →** [简体中文](./README.md)
+
+</div>
+
+---
+
+## Background: From an Impossible Choice to the Dec 1 ToS Shift
+
+Antigravity quota inside a Google AI subscription is a classic love-hate affair:
+
+- **Gemini is one of the smoothest frontier daily-driver models available**: as the community saying goes, *Claude for frontend, GPT for backend, Gemini for human taste and aesthetics*. With cross-region risk controls tightening, access hurdles rising across top coding models, and Google officially opening Antigravity in regions such as Hong Kong, Gemini has become a go-to first-line official model for many developers.
+
+- **Yet running Antigravity solo has painful quota economics**: official Orchestrator sub-agents suffer from context bloat, switching models mid-session cannot share the KV cache, custom agents bill at a **4× rate**, and unfamiliar shell commands or sensitive keywords readily trigger full-context cloud security audits. Heavy users are routinely forced into a bleak binary choice:
+
+  - Let top-tier Carbon fix typos, retry lints ten times, run `npm test` twenty times, and scrape a dozen web pages — burning through quota at breakneck speed until people drift toward multi-account pools under constant risk of suspension; or
+
+  - Act as a human SuperAgent — reserving the frontier model strictly for planning and analysis while manually copy-pasting tasks back and forth to a low-cost model.
+
+Pairing AGY with dirt-cheap **DeepSeek Harness (DSH)** is the natural answer. That ecosystem, however, went through a dramatic shake-up around **December 1**:
+
+- **Before December 1 (the reverse-proxy ban wave & hand-rolled GUI survival era)**:
+
+  - The wildest early approach was *"extract OAuth credentials + protocol reverse proxy + multi-account pool"* (disguising AGY as an OpenAI / Anthropic API endpoint for external harnesses). Late November brought widespread service suspensions — even reverse-proxy projects slapped ban warnings onto their own READMEs — alongside a broad sweep of grey-market subscription perks. Power users urgently needed a genuinely compliant way to conserve tokens.
+  - Automating unexposed channels carried enforcement precedent too. That is why v1 of this project (`engine="hub"` in earlier code) strictly avoided grey zones and painstakingly built session sync solely against AGY's public desktop surface.
+
+- **After December 1 (Google officially opens `agy acp`, putting everyone on the same starting line)**:
+
+  - When Google updated its Terms of Service and officially opened the standard `agy acp` (Agent Client Protocol) channel to external harnesses, the compliant front door swung wide open. In v2, we retired our legacy `hub` channel and moved squarely onto the official **`agy acp` + native plugin MCP/Hooks** stack.
+
+Yet the question that actually separates toys from production infrastructure only begins *after* everyone connects to ACP:
+
+When `t3code`, `dsh-agy-link`, `dsh-plugin-bundle`, and every multi-AI orchestrator on the market plug into `agy acp`, **why do intense sessions still burn through a single account's quota, distort cross-engine context, and trample files during parallel edits?**
+
+---
+
+## Landscape: How Is dsh-agy-bridge Fundamentally Different?
+
+Compared with existing AGY bridges and multi-agent orchestrators, `dsh-agy-bridge` takes the exact opposite path across four fundamental dimensions:
+
+### 1. "Bare Model Provider" vs. "Dual Native Agents with Preserved Agency"
+
+Most plugins downgrade AGY into an oversized text-generation backend ("Model Provider"): an external harness stitches together second-hand context, feeds it over, and only wants plain text back — ignoring or deliberately disabling AGY's own native toolchain (`read_file`, `edit_file`, native symbol search).
+
+- Not only does this **neuter AGY's most valuable asset — its native agentic agency** (its instinct to slice files on demand and trace dependency chains disappears), it also **treads on a ToS grey line by disabling official tools to use a subscription client as a raw model proxy** (some comparable plugins even resort to zero-width character obfuscation to dodge risk filters).
+- **`dsh-agy-bridge` never strips either side's tool loop**: AGY runs its authentic official loop; DSH runs its fast local loop. They are not "driver and fuel," but **peer collaborators — Principal Architect and Local Combat Engineering Squad**. The compliance boundary is baked into the architecture, requiring zero obfuscation tricks.
+
+### 2. "External One-Way Master → Worker" vs. "Full-Duplex Peer-to-Peer Co-Lead"
+
+Multi-AI orchestrators like `t3code` lock control permanently inside the external orchestrator — spawning AGY one-way, collecting output, and exiting. When *you* are sitting inside the Antigravity Desktop GUI/IDE reading code and tuning UI, an external-only orchestrator feels disconnected or invisible.
+
+- **`dsh-agy-bridge` is genuinely reversible**: from the terminal inside DSH, you call `agy_run` to ask AGY for a blueprint; **conversely, while driving from Antigravity Desktop**, AGY uses 9 native MCP tools to offload an 8-file refactor and a 200-test suite to background DSH — and once DSH finishes, one click on **`@[Quote]`** in AGY's native right-hand sidebar pulls the raw output straight into your active chat for final sign-off.
+
+### 3. "Model-Paraphrased Telephone Game (Secondary Hallucination)" vs. "433B Verbatim Pointer Handoff"
+
+The stealthiest slow poison in cross-agent collaboration is **secondary hallucination**: the user states a requirement → a small local model "summarizes and expands" it into a prompt for AGY → AGY replies with nuanced details → the local model "summarizes" again into history. Two hops later, function signatures have drifted, edge cases have vanished, and a small model's invented assumptions are treated as gospel.
+
+- **`dsh-agy-bridge` eliminates telephone-game distortion**: cross-engine delegation passes **ground-truth file path pointers and static JSON contracts** so the receiving agent reads primary source files with its own native tools; every 4-turn workspace rotation **strictly forbids model-written summaries**, persisting only a **~433-byte verbatim snapshot** mounted for direct reading in the new session; and sidebar `@[Quote]` injects raw transcripts without middleman rewriting.
+
+### 4. "Billing Gemini Quota on Every Utterance" vs. "Token-Pinched Single-Account Hybrid Economics"
+
+Treating AGY as a base model or replaying full conversation history every turn inevitably forces users onto multi-account pools. Our sole economic premise is **saving scarce frontier quota wherever possible**: combining **5-minute hot ACP resume (−91% input tokens) + 4-turn anti-snowball workspace rotation + 0-model-call `dsh_exec` (bypassing cloud command-audit tax) + low-quota auto-downgrade** stretches a single subscription account **3×–5×** further.
+
+| Dimension                  | Account-Pool Reverse Proxy                                 | Provider Adapter / Orchestrator<br>*(e.g. `dsh-agy-link`, `t3code`)*         | **`dsh-agy-bridge` (This Project)**                                               |
+|:-------------------------- |:---------------------------------------------------------- |:---------------------------------------------------------------------------- |:--------------------------------------------------------------------------------- |
+| **Core Positioning**       | Extract & rotate credentials; spoof OpenAI / Anthropic API | Wrap AGY as a model provider, or spawn it one-way from outside               | **Two complete native agents dispatching peer-to-peer**                           |
+| **Control Direction**      | External tools only                                        | Single external master (invisible when working inside AGY Desktop)           | **Reversible dual-master: either DSH or AGY can lead**                            |
+| **AGY Agency**             | Stripped down to a bare text model                         | Often reduced to a passive Q&A node                                          | **Full native toolchains active on both sides; intact agent instincts**           |
+| **Cross-Engine Context**   | Replays full conversation history                          | Relies on model paraphrasing/summaries, inviting **secondary hallucination** | **File pointers + 433B verbatim snapshot + `@[Quote]` raw citation**              |
+| **Google Cloud Audit Tax** | Host-dependent                                             | Native AGY shell calls readily trigger multi-stage cloud audits              | **`dsh_exec` runs single scripts locally (0 AGY model calls)**                    |
+| **Quota Model**            | Burns multi-account pools in parallel                      | Bills full context on every utterance                                        | **Single-account precision hybrid (auto workload split + hot-cache delta input)** |
+| **ToS Posture**            | Explicitly banned (many READMEs carry ban warnings)        | Raw model proxying & account pools sit in grey zones                         | **Official `agy acp` + native plugin MCP, zero credential extraction**            |
+
+---
+
+## Two Everyday Workflows
+
+No need to change your muscle memory after installing — whether you primarily live in **Antigravity Desktop** or the **DSH Terminal**, the other side automatically becomes your hybrid secondary engine:
+
+### Workflow A: Leading from Antigravity Desktop (Architecture Up Front, Grunt Work in the Background)
+
+1. **Keep brainwork in the foreground**: discuss architecture and review UI inside AGY, having AGY produce a read-only modification plan or a multi-chunk JSON contract.
+2. **Offload heavy lifting to the background**:
+   - Facing builds, full unit-test suites, or bulk log scans? AGY writes a script and passes its absolute path to **`dsh_exec`**, executed directly by the local interpreter — **a single tool call that completely bypasses the latency and full-context replay of cloud Stage 2/3 risk audits triggered by repeated `run_command` calls**.
+   - Facing tedious multi-file edits? AGY calls `dsh_create_session` / `dsh_send_message` to delegate closed-loop execution to dirt-cheap background DSH (auto-approved inside the workspace, hard-sandboxed outside it).
+
+> **Zero-prompt automatic volume routing**: Once enabled, the built-in always-on rule (`rules/AGENTS.md`) handles small quick edits meeting `≤ 3 files`, `≤ 150 lines`, and `no new modules` directly in place; as soon as a task spans more files, adds new modules, or needs complex scripts / full test gates, **AGY automatically wakes background DSH to take over even if you never mention DSH in chat** (to force delegation explicitly, just add *"run via DSH"*).
+
+### Workflow B: Leading from DSH in the Terminal (Fast Local Coding, Senior Counsel at Key Forks)
+
+1. **Zero-network deterministic routing**: `agy_route` evaluates **11 local deterministic rules** (0 latency, 0 API cost) up front — routine edits, test runs, and free web searches stay local for instant replies; complex planning, security audits, and UI aesthetics route to AGY.
+2. **Automatic context resume within 5 minutes**: `agy_run` rides a resident `agy acp` channel, sending only incremental deltas inside a 5-minute hot window (measured input drops from `24,250` cold-start tokens straight down to **`2,162` tokens — saving 91%**).
+3. **Static-lock parallel execution**: on sweeping 10+-file refactors (a nightmare without frontier planning — or a quota furnace if executed purely on a frontier model!), ask AGY for a chunk contract first, run **`bridge_plan_chunks`** locally to block path collisions and schedule serial/parallel waves before touching a single byte, then let DSH fan the waves out to disk concurrently.
+
+---
+
+## Real Pain Points and Core Capabilities
+
+If you have hit any of these walls during heavy coding sessions, here is why each module in this bridge exists:
+
+| Real Pain Point You Hit                                                                                                                                                                                                  | Corresponding Core Capability                                                                                                                                                                                            |
+|:------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |:------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Frontier quota burns way too fast** — fixing typos, chasing lint errors, and running tests all bill AGY's `5h / 7d` pools, forcing people to set quota timers or hoard account pools                                   | **Light/heavy hybrid split + hot-cache resume (~9% incremental input) + low-quota alert & downgrade**: architecture and audit stay on AGY; high-frequency edits and free search stay on local DSH                        |
+| **Dual-app human copy-paste is jarring** — either you can only call AGY one-way from a terminal, or you cannot dispatch background work while coding inside Antigravity Desktop                                          | **Peer-to-peer dual-master + native sidebar one-click `@[Quote]`**: AGY and DSH act as each other's co-engine; pull raw background results straight into chat from the sidebar                                           |
+| **Chaining shell commands inside AGY is slow and costly** — repeated cloud Stage 2/3 audit pauses, swallowed logs on non-zero exits, and orphan processes left behind on timeouts                                        | **0-model-call `dsh_exec` direct runner**: hands script pointers straight to the local interpreter (0 audit tax), preserves full error diagnostics, and reaps entire timed-out process trees                             |
+| **Long-session token snowball vs. fresh-session amnesia** — long chats replay 100k+ stale tokens per turn, while asking a small model to summarize before switching causes secondary hallucination                       | **Automatic verbatim workspace rotation every 4 turns**: writes a 433B raw-text snapshot and auto-mounts read access — cutting off context bloat with 0 model-summary distortion                                         |
+| **Parallel multi-file edits overwrite and trample each other** — spawning cloud sub-agents is both expensive and prone to breaking repos over path casing or unspoken ordering dependencies                              | **`bridge_plan_chunks` static anti-collision lock**: catches exact, case-insensitive, slash/backslash, parent/child directory overlaps, and implicit read-after-write hazards before disk writes, scheduling clean waves |
+| **Cross-engine blocking asks expire into thin air / drifting tasks must be killed** — once a blocking wait times out the answer is lost; if a long run drifts you can only abort and re-burn tens of thousands of tokens | **10-minute late-reply lossless recovery + `agy_steer` mid-turn steering**: late answers are reclaimed inside the same turn; course corrections inject seamlessly mid-flight                                             |
+| **Full-auto risks wiping secrets; semi-auto buries you in approval popups** — new background sessions land in "Ungrouped", and every edited line triggers another confirmation dialog                                    | **3-tier path auto-grouping + in-workspace auto-approval + hard credential denylist**: zero popups inside the workspace, sandbox blocks outside, and `.ssh / .aws / .dsh` read/write-denied in every profile             |
+
+---
+
+## Under the Hood: Five Core Engineering Designs
+
+If an agent is an engine, **AGY is a high-revving V12** and **DSH is a high-torque electric drive**. The five precision mechanisms below form the transmission and Battery Management System (BMS) between them:
+
+### 1. Hot-Window Resume + Verbatim Workspace Rotation at Turn > 4
+
+- **Hot-window resume**: ACP processes stay resident; whenever four guardrails align (`cwd`, model tier, resume flag, and turn count `< 4`), the bridge automatically reuses the warm session — delivering an **88.6%** measured cache hit rate and cutting per-turn latency from `25.7s` down to `3.0s`.
+- **Lossless gear-shifting**: once a conversation hits 4 turns (even if a caller explicitly passes a stale `conversationId`, a budget guard fires), the bridge steers into a fresh workspace and mounts a verbatim `handoff-*.md` snapshot via `mergeAddDirs`. In live testing, Turn 5 not only recalled the exact function names modified across Turns 1–4, it still captured a **79.4% (`17,414` tokens)** cache read rate.
+
+### 2. Diagnostics Engineering in `dsh_exec` (No Swallowed Errors, No Mojibake, Zero Orphan Processes)
+
+- Strictly separates *"rejected before spawn"* (`EXEC_DENIED` / `EXEC_BAD_REQUEST`) from *"failed or timed out after spawn"* (`EXEC_FAILED` / `EXEC_TIMEOUT` / `EXEC_INTERPRETER_MISSING`) — if a process ran at all, even on a non-zero exit, you always get complete `stdout/stderr`, `signal`, `spawnErrorCode`, and a plain-language diagnostic `hint`.
+- Purpose-built hardening for notorious Windows edge cases: timeouts invoke `taskkill /T /F` first to wipe the entire child/grandchild process tree at the root (**0** surviving grandchildren in tests), normalize `TerminateProcess`'s misleading exit code `1` to `null`, and automatically detect and losslessly decode Chinese Windows console CP936/GBK byte streams. Ships with `gate-and-sync.mjs` and `report-economics.mjs` single-entry mothership scripts to compress ten trivial commands into one zero-tax call.
+
+### 3. `bridge_plan_chunks` Static DAG Conflict Lock
+
+- The main AGY session spends just 1 frontier turn emitting a static contract (`ownedFiles` / `readOnlyRefs` / `verifyCmd` / `dependsOn`), never blindly fanning out heavy cloud sub-agents (saving quota while sidestepping legacy CLI `--agent` Issue #1890 multi-rate billing pitfalls).
+- The planner normalizes paths cross-platform to statically reject exact-match, case-collision (`Foo.ts` vs `foo.ts`), forward/backslash, and parent/child directory overlaps before a single byte changes; if chunk B's `readOnlyRefs` touches chunk A's `ownedFiles`, it automatically inserts a serial dependency edge and emits an `IMPLICIT_READ_AFTER_WRITE_DEP` warning.
+
+### 4. Precision Upstream Fault Tolerance + 10-Minute Late-Reply Recovery + Single-Source Amber Downgrade
+
+- **Smart retry discipline**: upstream `429` (rate/quota limit) is **never retried**; `502/503/504` retries once with backoff **only when zero stream chunks were emitted (`!hasStream`) and elapsed time is `< 60s`** — mid-stream drops are never re-billed, and failure paths always book fallback usage via `extractPartialUsage`.
+- **Late-reply recovery**: if a blocking `dsh_ask` wait expires, answers submitted on the DSH side within the next 10 minutes stay buffered so AGY can reclaim them immediately via `dsh_wait(askId)` (dual-actor verified: 5s timeout → 8s reply recovered losslessly in the same turn).
+- **Transparent downgrade**: `agy_route` hard-wires pay-as-you-go API providers into `DEFAULT_DENY_PROVIDERS`; when quota drops below `5h < 35%` or `7d < 20%`, both the router and the sidebar UI trigger model downgrade from the exact same threshold source and light up the amber **`⚠ Quota-protection downgrade active`** indicator.
+
+### 5. Native Sidebar `CLI Sessions (DSH)` + Unrestarted ESM Staleness Self-Check
+
+- Registered natively in Antigravity's sidebar and auxiliary pane: supports offline direct inspection of local CLI session stores inside the GUI, `ACP / CLI·Bridge / CLI` channel badges, per-turn token & cache-hit telemetry, and one-click `@[Quote]`.
+- Built-in `code-freshness` timestamp verification: because DSH does not hot-reload plugins, modifying bridge source code without restarting the host immediately surfaces a prominent `⚠ Code updated — host restart required` banner at the top of `agy_bridge_status`.
+
+---
+
+## System Architecture
+
+One ironclad rule governs the entire stack: **both ends keep their complete official native tool loops; the bridge only orchestrates hot-resume dispatch and zero-tax script offloading, never touching account credentials.**
+
+```text
+┌────────────────────── Terminal Side: DeepSeek Harness (DSH) ───────────────────────┐
+│  Native fast loop (high-freq edits · parallel disk writes · free web search)       │
+│  Plugin @local/dsh-agy-bridge (7 tools: agy_run / agy_route / bridge_plan_chunks…) │
+│  Loopback 127.0.0.1:47821 (timingSafeEqual X-Bridge-Secret + Host/Origin checks)   │
+│  Local audit ledger ~/.dsh/dsh-agy-bridge-audit.jsonl                              │
+└──────────────────┬──────────────────────────────────────────────▲──────────────────┘
+                   │ (1) DSH dispatches brainwork to AGY          │ (2) AGY offloads grunt work to DSH
+                   │  • Resident agy acp (NDJSON JSON-RPC)        │  • stdio MCP -> loopback :47821
+                   │  • 300s hot-window delta resume (-91% input) │  • dsh_exec runs scripts locally
+                   │  • 433B verbatim handoff rotation @ turn 4   │    (0 AGY model calls, 0 audit tax)
+                   │  • Stateless fallback: agy -p stream-json    │  • Auto-approved edits + late reply
+┌──────────────────▼──────────────────────────────────────────────┴──────────────────┐
+│  Native Desktop/IDE loop (architecture · UI taste · code & security sign-off)      │
+│  Plugin ~/.gemini/config/plugins/dsh-agy-bridge/                                   │
+│   ├─ MCP Server (9 tools: dsh_exec / dsh_create_session / dsh_ask / dsh_wait / …)  │
+│   ├─ Rules & Hooks (>3 files / 150 lines auto-offload; PreToolUse; PreInvocation)  │
+│   └─ Native sidebar "CLI Sessions (DSH)" (cache rate · amber guard · @[Quote])     │
+└────────────────────── Desktop Side: Google Antigravity (AGY) ──────────────────────┘
+```
+
+---
+
+## Install in One Command
+
+> **Prerequisites**: Node.js ≥ 20; DeepSeek Harness installed locally; Google Antigravity installed and signed in (`agy --version` runnable in your terminal). Supports Windows / macOS / Linux (with built-in automatic normalization for Windows drive-letter casing and backslash permission rules).
+
+```bash
+git clone https://github.com/HaGemi-11233/dsh-agy-bridge.git
+cd dsh-agy-bridge
+node scripts/install.mjs   # if multiple DSH profiles exist locally, pass e.g. --profile=desktop as prompted
+```
+
+**No `npm install` is needed at any point** (the sidebar UI panel ships prebuilt, and every installer script uses Node.js built-in modules only):
+
+- Automatically backs up and idempotently updates your DSH profile registration, creating an offline directory link directly (`junction` on Windows without admin privileges, `dir` symlink on macOS/Linux);
+- Automatically backs up and merges recommended AGY global allow rules and high-sensitivity path deny rules, copying plugin assets into `~/.gemini/config/plugins/dsh-agy-bridge`;
+- Follow the prompt to **restart DSH first → then reload your Antigravity window** to complete the bilateral handshake.
+
+Common maintenance & troubleshooting commands:
+
+```bash
+node scripts/install.mjs --dry-run        # preview files and links to be modified, zero disk writes
+node scripts/install.mjs --agy-mode=mount # mount repo in place via plugins.json on AGY side (no sync copy)
+node scripts/doctor.mjs                   # 5 read-only connectivity health checks (with one-liner fix hints)
+node scripts/install.mjs --uninstall      # clean symmetric uninstall (preserves *.bak-* backups & safety deny rules)
+```
+
+<details>
+<summary>Manual step-by-step configuration (for security audit & custom setups)</summary>
+
+### 1. Register the DSH-Side Plugin (Start the Loopback Server First)
+
+Edit `~/.dsh/profiles/<profile>/package.json` (back it up first; see [`snippets/dsh-package.snippet.json`](snippets/dsh-package.snippet.json)), replacing `<path-to-dsh-agy-bridge>` with the absolute path to your clone using forward slashes (`/`):
+
+```json
+{
+  "dependencies": {
+    "@local/dsh-agy-bridge": "link:<path-to-dsh-agy-bridge>/dsh-plugin"
+  },
+  "dsh": {
+    "profile": {
+      "bundles_append": [
+        "@local/dsh-agy-bridge"
+      ]
+    }
+  }
+}
+```
+
+Create a directory link at `<profile>/node_modules/@local/dsh-agy-bridge` pointing to `<repo>/dsh-plugin` (Windows `junction` / POSIX `symlink`), then **restart DSH first** so it generates `~/.dsh/dsh-agy-bridge.json` and listens on `127.0.0.1:47821`.
+
+### 2. Install and Configure the Antigravity-Side Plugin
+
+```bash
+node scripts/apply-global-permissions.mjs            # merge global tool allow rules & sensitive credential deny rules
+node scripts/sync-installed-agy-plugin.mjs --install # create plugin directory on first run and copy assets
+```
+
+(If you prefer mounting the repository in place, configure `~/.gemini/config/plugins.json` following [`snippets/agy-plugins.snippet.json`](snippets/agy-plugins.snippet.json) instead.) Then **reload the Antigravity window**.
+
+### 3. Rebuild the Frontend Panel (UI Contributors Only)
+
+```bash
+npm install
+npm run build:ui
+```
+
+</details>
+
+### 10-Second Self-Check and Gate Verification
+
+```bash
+node scripts/doctor.mjs         # verify runtime env, symlinks, loopback handshake, and plugin health
+npm test                        # run the full offline automated test suite (268 passing, incl. T24 zero-leak privacy gate)
+node scripts/gate-and-sync.mjs  # one-shot pipeline: unit tests → risk-control scan → incremental plugin sync
+```
+
+---
+
+## Single-Account Measured Numbers
+
+All figures below were recorded on the author's machine (2026-12-04) using a single official subscription account, alongside the reproducible unit test files covering each path:
+
+| Metric                                              | Measured Result                                             | Code & Test Provenance                                                  |
+|:--------------------------------------------------- |:----------------------------------------------------------- |:----------------------------------------------------------------------- |
+| **First turn → hot-resumed turn input tokens**      | `24,250 → 2,162` (**−91%**)                                 | ACP resume pipeline, `tests/t8-acp-driver.test.mjs`                     |
+| **Hot-resumed turn prompt cache hit rate**          | **88.6%** (latency `25.7s → 3.0s`)                          | Same measured session                                                   |
+| **4-turn workspace rotation snapshot size**         | **433 bytes** (verbatim text, 0 model rewriting)            | `turn-cap=4`, `tests/bridge-store.test.mjs`                             |
+| **Turn 5 cache read rate after workspace rotation** | **79.4%** (`17,414` cached tokens read)                     | Cross-session handoff run (accurately recalled modified function names) |
+| **AGY model calls consumed by `dsh_exec`**          | **0 calls** (0 cloud command-audit tax)                     | Direct local interpreter execution, `tests/t12-exec-delegate.test.mjs`  |
+| **Low-quota auto-downgrade thresholds**             | `5h < 35%` or `7d < 20%` → downgrade + amber alert          | `ROUTING_QUOTA_THRESHOLDS`, `tests/t11-routing.test.mjs`                |
+| **Async late-reply recovery window**                | **10 minutes** (5s timeout → 8s reply reclaimed in-turn)    | `DEFAULT_LATE_REPLY_WINDOW_MS`, `tests/t9` / `tests/t22`                |
+| **Core package third-party runtime dependencies**   | **0**                                                       | `dsh-plugin/package.json`                                               |
+| **Automated unit test coverage**                    | **268 passing**                                             | `npm test` (includes `t24` zero-leak privacy gate)                      |
+| **Network listener exposure**                       | **Loopback `127.0.0.1` only** (with `Host`/`Origin` checks) | `dsh-plugin/lib/bridge-server.mjs`                                      |
+
+---
+
+## Bilateral Tool Reference
+
+### DSH → AGY (7 Tools)
+
+| Tool                 | Description                                                                                                                                                     |
+|:-------------------- |:--------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agy_run`            | Execute a task in Antigravity. Defaults to `engine="acp"` (resident 300s hot resume guarded by cwd / model / turn-cap checks), with stateless `"cli"` fallback. |
+| `agy_route`          | Read-only router: combines 11 zero-network local deterministic rules with live `5h/7d` quota to keep work local, send to AGY, or split into plan + execute.     |
+| `agy_steer`          | Enqueue a mid-turn course correction into an active AGY run (automatically injected on AGY's next `PreInvocation`).                                             |
+| `agy_bridge_inbox`   | Read incoming questions, approval requests, and progress notifications sent from AGY.                                                                           |
+| `agy_bridge_reply`   | Reply to an `ask_*` question or issue an allow/deny decision on an `apr_*` approval request.                                                                    |
+| `agy_bridge_status`  | Inspect bridge health, active channels, PIDs, live quota, and unrestarted ESM code-staleness alerts.                                                            |
+| `bridge_plan_chunks` | Statically validate multi-file chunk contracts, block path collisions and implicit read-after-write hazards, and output parallel execution waves.               |
+
+### AGY → DSH (9 MCP Tools + 2 Native Hooks)
+
+| Tool / Hook                    | Description                                                                                                                                                                            |
+|:------------------------------ |:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dsh_exec`                     | **Zero-tax runner**: executes script files (`.mjs`/`.ps1`/`.sh`) directly via the local interpreter with 0 AGY model calls, full process-tree cleanup, and complete error diagnostics. |
+| `dsh_create_session`           | Create and bind a DSH session: 3-tier path auto-grouping (no more "Ungrouped" clutter), defaulting to in-workspace auto-approval (`workspace-write` + `never`).                        |
+| `dsh_send_message`             | Send follow-up instructions into a target DSH session (supports `auto` / `steer` / `queue` modes).                                                                                     |
+| `dsh_context`                  | Incrementally inspect DSH session context on demand (supports `sinceSeq` cursors and role filters to avoid context-window bloat).                                                      |
+| `dsh_ask` / `dsh_approve`      | Issue blocking questions or sensitive-action approval requests to DSH (wakes idle sessions; timeouts transition seamlessly into the 10-minute late-reply window).                      |
+| `dsh_wait`                     | Wait for a DSH turn to finish and fetch newly produced replies directly, or reclaim timed-out late replies by `ask_*` / `apr_*` ID.                                                    |
+| `dsh_notify`                   | Push non-blocking milestone updates or artifact paths to DSH.                                                                                                                          |
+| `dsh_cli_sessions`             | Power the native Antigravity sidebar panel `"CLI Sessions (DSH)"` for offline history browsing, token economics telemetry, and one-click `@[Quote]`.                                   |
+| `PreToolUse` / `PreInvocation` | Native plugin hooks: auto-approve *only* the bridge's own MCP tool calls, and seamlessly inject queued DSH steering instructions between model invocations.                            |
+
+---
+
+## Compliance and Security Armor
+
+### Explicit Compliance Boundaries
+
+- **What we do**: invoke the unmodified official `agy` CLI over the public `agy acp` protocol; extend AGY through official native plugin and MCP specifications; preserve complete native tool loops on both sides; lock all communication strictly to local loopback with zero telemetry and zero cloud relays.
+- **What we never do**: never extract or share OAuth credentials, never patch the `agy` binary, never rotate multi-account pools, never reverse-proxy AGY as an OpenAI/Anthropic API endpoint, and never disable AGY's tools to downgrade it into a bare model proxy.
+
+### Four-Layer Local Defense in Depth
+
+1. **Network layer**: binds strictly to `127.0.0.1`, validates `Host` and `Origin` headers to block browser DNS rebinding attacks, and compares `X-Bridge-Secret` via constant-time `timingSafeEqual` against timing side channels.
+2. **High-sensitivity credential layer**: `.ssh`, `.aws`, `.gnupg`, `~/.dsh/.credentials.yaml`, `~/.dsh/dsh-agy-bridge.json`, `~/.dsh/agy-token.json`, and related credential paths are **hard-denied for both read and write across every permission profile — including the highest `full` profile**.
+3. **Destructive command layer**: deleting root/home directories, disk formatting, boot-config tampering, `curl … | sh` pipe-to-shell execution, encoded/obfuscated PowerShell, and recursive force-deletion commands are unconditionally blocked.
+4. **Cross-engine prompt-injection containment layer**: untrusted cross-engine text entering DSH is quarantined inside `<untrusted_agy_payload>` (with security policy instructions placed *outside* and above the tag), while all forged closing-tag variants (including whitespace/attribute variants such as `</untrusted_agy_payload >` and `<system-reminder>`) undergo idempotent full-width escaping (`＜`).
+
+### Honest Scope Boundaries (When Do You *Not* Need This?)
+
+This is a heavy-duty impact wrench purpose-built for **high-intensity multi-file refactoring**. If you only open your editor to ask AI two or three quick questions and tweak a couple of small functions a day, **just use plain Antigravity or DSH directly** — for light workloads, stock setups are simpler and trouble-free. This hybrid powertrain truly earns its keep when you routinely refactor across seven or eight files in an hour, run hundreds of test gates, scrap and replan an approach three times mid-flight, and refuse to ration frontier quota.
+
+---
+
+## Complementary Ecosystem Tools
+
+This project is developed and distributed completely independently (0 external dependencies), and pairs naturally with two other open-source tools in the Antigravity community created and maintained by independent developer **[inkwhite](https://github.com/INK-Q)** — with full credit and respect:
+
+|     | Project                                               | Core Focus                                                                                                | Author                          |
+|:--- |:----------------------------------------------------- |:--------------------------------------------------------------------------------------------------------- |:------------------------------- |
+| ⚡   | [`agy-fast`](https://github.com/INK-Q/agy-fast)       | Single-session batched search, symbol-outline slicing, and atomic multi-hunk edit acceleration            | inkwhite                        |
+| 🔍  | [`agy-capsule`](https://github.com/INK-Q/agy-capsule) | Live status-bar telemetry for ground-truth context usage, dual-pool quota countdowns, and cache hit rates | inkwhite                        |
+| 🔀  | **`dsh-agy-bridge`**                                  | **Antigravity ↔ DSH cross-engine dual-master hybrid orchestration & zero-tax script delegation**          | **HaGemi-11233 (this project)** |
+
+---
+
+## License
+
+[MIT License](LICENSE) © 2026 HaGemi-11233

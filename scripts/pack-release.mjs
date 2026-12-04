@@ -235,7 +235,7 @@ function buildWhitelist(repoRoot) {
     'agy-plugin/hooks.json',
     'agy-plugin/ui/cli-sessions.html',
     'README.md',
-    'README.zh-CN.md',
+    'README.en.md',
     'LICENSE',
     'package.json',
   ]) {
@@ -268,11 +268,20 @@ function sha256(file) {
   return createHash('sha256').update(readFileSync(file)).digest('hex');
 }
 
+function resolveTarBin() {
+  if (process.platform === 'win32') {
+    const sysTar = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+    if (existsSync(sysTar)) return sysTar;
+  }
+  return 'tar';
+}
+
 function stageAndPack({ repoRoot, outRoot, version, files }) {
   const versionDir = join(outRoot, `v${version}`);
   const archiveName = `dsh-agy-bridge-v${version}`;
   const stageDir = join(versionDir, archiveName);
   const names = archiveNames(version);
+  const tarBin = resolveTarBin();
   const problems = [];
 
   // 安全边界：只清理我们自己命名的 v<version> 目录。
@@ -287,7 +296,7 @@ function stageAndPack({ repoRoot, outRoot, version, files }) {
   }
 
   const tarPath = join(versionDir, names.tar);
-  const tarRes = spawnSync('tar', ['-czf', tarPath, '-C', versionDir, archiveName], { encoding: 'utf8', windowsHide: true });
+  const tarRes = spawnSync(tarBin, ['-czf', tarPath, '-C', versionDir, archiveName], { encoding: 'utf8', windowsHide: true });
   if (tarRes.error || tarRes.status !== 0) {
     problems.push(
       `tar 打包失败：${tarRes.error ? tarRes.error.message : tarRes.stderr || `退出码 ${tarRes.status}`}\n` +
@@ -297,7 +306,7 @@ function stageAndPack({ repoRoot, outRoot, version, files }) {
 
   const zipPath = join(versionDir, names.zip);
   const agyStageDir = join(stageDir, 'agy-plugin');
-  let zipRes = spawnSync('tar', ['--format=zip', '-cf', zipPath, '-C', agyStageDir, '.'], {
+  let zipRes = spawnSync(tarBin, ['--format=zip', '-cf', zipPath, '-C', agyStageDir, '.'], {
     encoding: 'utf8',
     windowsHide: true,
   });

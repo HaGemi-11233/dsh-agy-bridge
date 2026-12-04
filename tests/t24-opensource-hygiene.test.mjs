@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 
 const REPO = fileURLToPath(new URL('..', import.meta.url));
 const SCAN_DIRS = ['dsh-plugin', 'agy-plugin', 'scripts', 'snippets', 'docs', 'tests'];
-const SCAN_FILES = ['README.md', 'README.zh-CN.md'];
+const SCAN_FILES = ['README.md', 'README.en.md'];
 const TEXT_EXT_RE = /\.(mjs|cjs|js|json|md|yml|yaml|css|html|txt|sh)$/i;
 
 /**
