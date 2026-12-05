@@ -7,6 +7,7 @@ const ALLOWED_DSH_TOOLS = new Set([
   'dsh_ask',
   'dsh_approve',
   'dsh_send_message',
+  'dsh_cancel_turn',
   'dsh_wait',
   'dsh_cli_sessions',
   'dsh_create_session',

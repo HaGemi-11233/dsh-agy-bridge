@@ -579,6 +579,11 @@ const MCP_TOOLS = [
         text: { type: 'string', description: 'Message text to send to DSH.' },
         sessionId: { type: 'string', description: 'Target DSH session ID (optional; defaults to bound/latest).' },
         mode: { type: 'string', enum: ['auto', 'steer', 'queue'], description: 'Delivery mode (default auto).' },
+        interrupt: {
+          type: 'boolean',
+          description:
+            'Hard-interrupt first: cancel the running turn, wait for it to leave running, then deliver (default false). Falls back to plain steer when the host cannot cancel.',
+        },
         conversationId: { type: 'string' },
       },
       required: ['text'],
@@ -600,6 +605,11 @@ const MCP_TOOLS = [
         },
         sinceSeq: { type: 'number', description: 'Baseline event seq; defaults to current session lastSeq.' },
         timeoutSec: { type: 'number', description: 'Wait timeout in seconds (0-300, default 240; 0 checks askId immediately).' },
+        stallTimeoutSec: {
+          type: 'number',
+          description:
+            'Stall early-exit: return status "stalled" when the session stays running with no activity for this many seconds (default 90, range 15-300; 0 disables).',
+        },
         roles: {
           type: 'array',
           items: { type: 'string', enum: ['user', 'assistant'] },
@@ -608,6 +618,23 @@ const MCP_TOOLS = [
         maxTextChars: { type: 'number', description: 'Max chars per returned message (200-50000, default 8000).' },
         includeSystem: { type: 'boolean', description: 'Include DSH system noise (default false).' },
         conversationId: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_cancel_turn',
+    description:
+      'Cancel/abort the currently running DSH turn for a session (hard interrupt). Idempotent when the session is already idle; reports CANCEL_UNSUPPORTED when the host exposes no cancel method.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Target DSH session ID (optional; defaults to bound/latest).' },
+        conversationId: { type: 'string' },
+        reason: {
+          type: 'string',
+          description: 'Optional reason recorded in the audit trail and forwarded to the host cancel call.',
+        },
       },
       additionalProperties: false,
     },
@@ -1219,6 +1246,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     roles = ['assistant'],
     maxTextChars = 8000,
     includeSystem = false,
+    stallTimeoutSec,
   } = {}) {
     // ask_/apr_ 前缀自动分流（MCP 与 REST 共用，契约 §3.3）。
     const rawAskId = typeof askId === 'string' ? askId.trim() : '';
@@ -1268,6 +1296,37 @@ export async function startBridgeServer(ctx, store, config = {}) {
     const wantSystem = parseBoolParam(includeSystem, false);
     const startedAt = Date.now();
 
+    // ── 卡死早退（stall early-exit）──
+    // 语义：会话仍在 running、但「没有任何活动迹象」持续 stallTimeoutSec 就提前返回，
+    // 免得 AGY 侧被一个假死回合拖到 timeoutSec 才拿到结果。
+    // 默认 90s；显式 0 关闭；非 0 夹在 [minSec, 300]。minSec 生产默认 15，
+    // 可经 config.minStallTimeoutMs 调低（单测用毫秒级下限）。
+    const minStallSec = (() => {
+      const rawMinMs = Number(config.minStallTimeoutMs);
+      if (Number.isFinite(rawMinMs) && rawMinMs > 0) return Math.max(0.001, rawMinMs / 1000);
+      return 15;
+    })();
+    const defaultStallSec = (() => {
+      const raw = Number(config.defaultStallTimeoutSec);
+      return Number.isFinite(raw) && raw >= 0 ? raw : 90;
+    })();
+    const rawStallSec =
+      stallTimeoutSec === undefined || stallTimeoutSec === null || stallTimeoutSec === ''
+        ? defaultStallSec
+        : Number(stallTimeoutSec);
+    const effectiveStallSec =
+      !Number.isFinite(rawStallSec) || rawStallSec <= 0 ? 0 : Math.min(300, Math.max(minStallSec, rawStallSec));
+    const stallTimeoutMs = effectiveStallSec > 0 ? Math.round(effectiveStallSec * 1000) : 0;
+    const waitPollMs = (() => {
+      const raw = Number(config.waitPollMs);
+      return Number.isFinite(raw) && raw > 0 ? Math.max(10, raw) : 1000;
+    })();
+    const stallSeqPollMs = (() => {
+      const raw = Number(config.stallSeqPollMs);
+      return Number.isFinite(raw) && raw > 0 ? Math.max(10, raw) : 5000;
+    })();
+    let lastActivityAt = startedAt;
+
     const readLatest = async (baseline) => {
       if (!sessionQuery || typeof sessionQuery.readSession !== 'function') {
         return { messages: [], lastSeq: baseline ?? 0 };
@@ -1291,6 +1350,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
       const initial = await readLatest(null);
       baselineSeq = initial.lastSeq;
     }
+    // 已观测到的最大事件序号：seq 增长本身就是「有活动」的证据（双保险之一）。
+    let lastSeenSeq = baselineSeq;
 
     const initialRunning = await isSessionRunning(targetId);
     let sawRunning = initialRunning;
@@ -1312,6 +1373,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
       let finished = false;
       let checking = false;
       let pollTimer = null;
+      let seqTimer = null;
       let timeoutTimer = null;
       let unsub = () => {};
 
@@ -1319,6 +1381,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
         if (finished) return;
         finished = true;
         clearInterval(pollTimer);
+        clearInterval(seqTimer);
         clearTimeout(timeoutTimer);
         unsub();
         resolve(payload);
@@ -1331,6 +1394,28 @@ export async function startBridgeServer(ctx, store, config = {}) {
           const running = typeof hintRunning === 'boolean' ? hintRunning : await isSessionRunning(targetId);
           if (running) {
             sawRunning = true;
+            // 只在「仍 running」时才可能卡死；先按活跃时间戳判断，疑似卡死再补读一次 seq，
+            // 避免把「轮询间隙刚到的新事件」误判成卡死。
+            if (stallTimeoutMs > 0 && Date.now() - lastActivityAt >= stallTimeoutMs) {
+              const delta = await readLatest(baselineSeq);
+              if (delta.lastSeq > lastSeenSeq) {
+                lastSeenSeq = delta.lastSeq;
+                lastActivityAt = Date.now();
+                return;
+              }
+              finish({
+                ok: true,
+                status: 'stalled',
+                stalled: true,
+                sessionId: targetId,
+                sessionRunning: true,
+                lastSeq: delta.lastSeq,
+                stalledForSec: Number(((Date.now() - lastActivityAt) / 1000).toFixed(2)),
+                stallTimeoutSec: effectiveStallSec,
+                elapsedSec: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
+                messages: delta.messages,
+              });
+            }
             return;
           }
           const delta = await readLatest(baselineSeq);
@@ -1352,6 +1437,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
       unsub = store.onSessionActivity((sid, state) => {
         if (sid !== targetId) return;
+        // 双保险之一：store 侧报告该会话有活动 → 立刻刷新活跃时间戳。
+        const stamp = Number(state?.lastEventAt) || Number(state?.updatedAt) || 0;
+        lastActivityAt = Math.max(lastActivityAt, stamp || Date.now());
         if (state.running) {
           sawRunning = true;
         } else {
@@ -1361,8 +1449,27 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
       pollTimer = setInterval(() => {
         void checkNow();
-      }, 1000);
+      }, waitPollMs);
       pollTimer.unref?.();
+
+      // 双保险之二：running 期间按 stallSeqPollMs 读一次 seq，序号增长即视为「有活动」。
+      // 覆盖「agent 还在推进、但 store 没收到状态变更事件」的场景。
+      if (stallTimeoutMs > 0) {
+        seqTimer = setInterval(() => {
+          void (async () => {
+            if (finished) return;
+            try {
+              const delta = await readLatest(baselineSeq);
+              if (delta.lastSeq > lastSeenSeq) {
+                lastSeenSeq = delta.lastSeq;
+                lastActivityAt = Date.now();
+              }
+            } catch {
+              /* ignore */
+            }
+          })();
+        }, stallSeqPollMs);
+      }
 
       timeoutTimer = setTimeout(async () => {
         const running = await isSessionRunning(targetId);
@@ -1381,7 +1488,177 @@ export async function startBridgeServer(ctx, store, config = {}) {
     });
   }
 
-  async function sendPromptToDsh({ sessionId = '', conversationId = '', text = '', mode = 'auto' } = {}) {
+  // ── 硬中断：能力探测 + 调用 ──────────────────────────────────────────────
+  // Step 0 核实结论：宿主 `sessionController` 真实暴露的是 `cancel(request)`，它是**同步**
+  // 方法（返回 SessionCancelValue，不是 Promise）；`agents.get()` 返回的 Agent 上没有任何
+  // 中止方法。因此这里按「cancel → 其它命名 → agent 级」的顺序探测，并对同步/异步两种
+  // 实现统一用 `await Promise.resolve(...)` 归一，避免把同步返回值误判成未完成。
+  const SESSION_CONTROLLER_CANCEL_METHODS = ['cancel', 'abort', 'interrupt', 'stop', 'cancelTurn', 'abortTurn'];
+  const AGENT_CANCEL_METHODS = ['abort', 'cancel', 'interrupt', 'stop'];
+
+  function isArgumentTypeError(err) {
+    if (!err) return false;
+    if (err instanceof TypeError) return true;
+    const msg = String(err?.message || err);
+    return /invalid (argument|parameter)|expected .*argument|argument .*(must|should)|not a function/i.test(msg);
+  }
+
+  /** 返回 { owner, fn, method, kind } 或 null；不调用、不产生副作用。 */
+  function detectCancelTarget({ sessionController, agents, targetId }) {
+    if (sessionController) {
+      for (const name of SESSION_CONTROLLER_CANCEL_METHODS) {
+        if (typeof sessionController[name] === 'function') {
+          return {
+            owner: sessionController,
+            fn: sessionController[name],
+            method: `sessionController.${name}`,
+            kind: name === 'cancel' ? 'request' : 'generic',
+          };
+        }
+      }
+    }
+    let agent = null;
+    try {
+      if (agents && typeof agents.get === 'function') agent = agents.get(targetId) || null;
+    } catch {
+      agent = null;
+    }
+    if (agent) {
+      for (const name of AGENT_CANCEL_METHODS) {
+        if (typeof agent[name] === 'function') {
+          return { owner: agent, fn: agent[name], method: `agent.${name}`, kind: 'generic' };
+        }
+      }
+    }
+    return null;
+  }
+
+  async function invokeCancelTarget(target, { targetId, reason }) {
+    if (target.kind === 'request') {
+      // 首选对象入参（与 sessionController.prompt 的调用风格一致）；若宿主因参数类型抛错，
+      // 再回退单参调用（把 SessionId 直接当实参）。
+      const payload = { sessionId: targetId, ...(reason ? { reason } : {}) };
+      try {
+        return await Promise.resolve(target.fn.call(target.owner, payload));
+      } catch (err) {
+        if (!isArgumentTypeError(err)) throw err;
+        return await Promise.resolve(target.fn.call(target.owner, targetId));
+      }
+    }
+    try {
+      return await Promise.resolve(target.fn.call(target.owner, targetId));
+    } catch (err) {
+      if (!isArgumentTypeError(err)) throw err;
+      return await Promise.resolve(target.fn.call(target.owner));
+    }
+  }
+
+  async function cancelDshTurn({ sessionId = '', conversationId = '', reason = '' } = {}) {
+    const sessionController = getService(ctx, 'sessionController');
+    const agents = getService(ctx, 'agents');
+
+    // 与 sendPromptToDsh 同款的目标解析：显式 sessionId → conversationId 绑定 → 最近活跃。
+    let targetId = store.resolveTargetSessionId({ sessionId, conversationId });
+    let sessions = [];
+    try {
+      if (sessionController && typeof sessionController.list === 'function') {
+        const listed = await sessionController.list({}, AbortSignal.timeout(4000));
+        sessions = Array.isArray(listed?.items) ? listed.items : [];
+      }
+    } catch {
+      /* ignore */
+    }
+    if (!targetId) {
+      targetId = sessions.find((s) => s.running)?.sessionId || sessions[0]?.sessionId || '';
+    }
+    if (!targetId) {
+      return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', error: 'No active or recent DSH session found' };
+    }
+    if (conversationId) store.bindConversation(conversationId, targetId);
+
+    const wasRunning = await isSessionRunning(targetId, sessions.length ? sessions : null);
+    const cancelTarget = detectCancelTarget({ sessionController, agents, targetId });
+
+    if (!cancelTarget) {
+      store.recordAudit({
+        type: 'cancel_turn_unsupported',
+        sessionId: targetId,
+        conversationId: String(conversationId || ''),
+        wasRunning,
+      });
+      return {
+        ok: false,
+        status: 501,
+        code: 'CANCEL_UNSUPPORTED',
+        sessionId: targetId,
+        wasRunning,
+        error: 'Host does not expose a turn cancel/abort method',
+      };
+    }
+
+    if (wasRunning !== true) {
+      // 幂等：宿主有能力取消，但目标本来就空闲 —— 不调用、不产生副作用。
+      return {
+        ok: true,
+        cancelled: false,
+        alreadyIdle: true,
+        sessionId: targetId,
+        method: cancelTarget.method,
+        wasRunning: false,
+        stillRunning: false,
+      };
+    }
+
+    let receipt;
+    try {
+      receipt = await invokeCancelTarget(cancelTarget, { targetId, reason: String(reason || '') });
+    } catch (err) {
+      const errMsg = err?.message || String(err);
+      store.recordAudit({
+        type: 'cancel_turn_failed',
+        sessionId: targetId,
+        conversationId: String(conversationId || ''),
+        method: cancelTarget.method,
+        error: errMsg,
+      });
+      return {
+        ok: false,
+        status: 502,
+        code: 'CANCEL_FAILED',
+        sessionId: targetId,
+        method: cancelTarget.method,
+        wasRunning: true,
+        error: errMsg,
+      };
+    }
+
+    const stillRunning = await isSessionRunning(targetId);
+    store.recordAudit({
+      type: 'cancel_turn',
+      sessionId: targetId,
+      conversationId: String(conversationId || ''),
+      method: cancelTarget.method,
+      reason: String(reason || ''),
+      stillRunning,
+    });
+    return {
+      ok: true,
+      cancelled: true,
+      sessionId: targetId,
+      method: cancelTarget.method,
+      wasRunning: true,
+      stillRunning,
+      ...(receipt !== undefined ? { receipt } : {}),
+    };
+  }
+
+  async function sendPromptToDsh({
+    sessionId = '',
+    conversationId = '',
+    text = '',
+    mode = 'auto',
+    interrupt = false,
+  } = {}) {
     const trimmed = String(text || '').trim();
     if (!trimmed) {
       return { ok: false, status: 400, error: 'text is required' };
@@ -1409,8 +1686,55 @@ export async function startBridgeServer(ctx, store, config = {}) {
     if (conversationId) store.bindConversation(conversationId, targetId);
 
     const matched = sessions.find((s) => s.sessionId === targetId);
-    const isRunning = matched?.running === true || store.sessionState.get(targetId)?.running === true;
-    const requested = mode === 'steer' ? 'steer' : mode === 'queue' ? 'queue' : isRunning ? 'steer' : 'queue';
+    let isRunningNow = matched?.running === true || store.sessionState.get(targetId)?.running === true;
+
+    // 硬中断投递：先取消当前回合，等它真正退出 running 之后再投递新消息。
+    // 宿主不支持取消（或取消失败）时优雅降级为普通 steer，绝不阻断消息投递。
+    let interrupted = false;
+    let cancelMethod = '';
+    let interruptFallbackReason = '';
+    if (interrupt === true && isRunningNow) {
+      const cancelRes = await cancelDshTurn({ sessionId: targetId, conversationId, reason: 'interrupt_before_send' });
+      if (cancelRes?.ok) {
+        cancelMethod = String(cancelRes.method || '');
+        const rawWaitMs = Number(config.interruptWaitMs);
+        const waitMs = Number.isFinite(rawWaitMs) && rawWaitMs >= 0 ? rawWaitMs : 3000;
+        const rawPollMs = Number(config.interruptPollMs);
+        const pollMs = Number.isFinite(rawPollMs) && rawPollMs > 0 ? Math.max(10, rawPollMs) : 200;
+        const deadline = Date.now() + waitMs;
+        let exited = false;
+        for (;;) {
+          if ((await isSessionRunning(targetId)) !== true) {
+            exited = true;
+            break;
+          }
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remaining)));
+        }
+        if (exited) {
+          interrupted = true;
+          isRunningNow = false;
+        } else {
+          // 取消指令已下发但回合仍未退出：降级 steer，把新消息插进运行中的回合。
+          interrupted = true;
+          interruptFallbackReason = 'CANCEL_WAIT_TIMEOUT';
+          isRunningNow = true;
+        }
+      } else {
+        interruptFallbackReason = cancelRes?.code || cancelRes?.error || 'CANCEL_FAILED';
+      }
+    }
+
+    const interruptMeta = interrupt === true
+      ? {
+          interrupted,
+          ...(cancelMethod ? { cancelMethod } : {}),
+          ...(interruptFallbackReason ? { interruptFallbackReason } : {}),
+        }
+      : {};
+
+    const requested = mode === 'steer' ? 'steer' : mode === 'queue' ? 'queue' : isRunningNow ? 'steer' : 'queue';
 
     const request = {
       sessionId: targetId,
@@ -1429,7 +1753,14 @@ export async function startBridgeServer(ctx, store, config = {}) {
         requestId: request.requestId,
         textPreview: trimmed.slice(0, 160),
       });
-      return { ok: true, accepted: true, sessionId: targetId, mode: requested, requestId: request.requestId };
+      return {
+        ok: true,
+        accepted: true,
+        sessionId: targetId,
+        mode: requested,
+        requestId: request.requestId,
+        ...interruptMeta,
+      };
     } catch (err) {
       if (requested !== 'steer') {
         const errMsg = err?.message || String(err);
@@ -1453,7 +1784,14 @@ export async function startBridgeServer(ctx, store, config = {}) {
           requestId: request.requestId,
           textPreview: trimmed.slice(0, 160),
         });
-        return { ok: true, accepted: true, sessionId: targetId, mode: 'queue', requestId: request.requestId };
+        return {
+          ok: true,
+          accepted: true,
+          sessionId: targetId,
+          mode: 'queue',
+          requestId: request.requestId,
+          ...interruptMeta,
+        };
       } catch (inner) {
         const errMsg = inner?.message || String(inner);
         store.recordAudit({
@@ -1617,6 +1955,13 @@ export async function startBridgeServer(ctx, store, config = {}) {
           conversationId: args.conversationId,
           text: args.text,
           mode: args.mode,
+          interrupt: args.interrupt === true,
+        });
+      case 'dsh_cancel_turn':
+        return await cancelDshTurn({
+          sessionId: args.sessionId,
+          conversationId: args.conversationId,
+          reason: args.reason,
         });
       case 'dsh_wait':
         // ask_/apr_ 前缀分流统一由 waitForTurn 处理，MCP 与 REST 共用同一实现。
@@ -1630,6 +1975,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
           roles: args.roles,
           maxTextChars: args.maxTextChars,
           includeSystem: args.includeSystem,
+          stallTimeoutSec: args.stallTimeoutSec,
         });
       default:
         return { isError: true, error: `Unknown tool: ${toolName}`, code: -32602 };
@@ -1829,6 +2175,12 @@ export async function startBridgeServer(ctx, store, config = {}) {
         return sendJson(res, out?.status && typeof out.status === 'number' ? out.status : out?.ok === false ? 404 : 200, out);
       }
 
+      if (url.pathname === '/bridge/cancel-turn' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = await cancelDshTurn(body);
+        return sendJson(res, typeof out?.status === 'number' ? out.status : out?.ok === false ? 404 : 200, out);
+      }
+
       if (url.pathname === '/bridge/notify' && req.method === 'POST') {
         const body = await readJsonBody(req);
         const out = await executeBridgeTool('dsh_notify', body);
@@ -2010,6 +2362,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     instanceId,
     discoveryFile,
     mcpTools: MCP_TOOLS,
+    cancelDshTurn,
     async close() {
       if (closed) return;
       closed = true;

@@ -179,7 +179,7 @@ export class BridgeStore {
     this.steerQueue = new Map();
     this.bindings = new Map(); // conversationId -> sessionId
     this.reverseBindings = new Map(); // sessionId -> latest conversationId
-    this.sessionState = new Map(); // sessionId -> { running, updatedAt }
+    this.sessionState = new Map(); // sessionId -> { running, updatedAt, lastEventAt }
     this.sessionListeners = new Set();
     this.lastActiveSessionId = '';
     this.agyRunCounts = new Map(); // conversationId -> { total, resume }（由审计日志重建）
@@ -406,9 +406,13 @@ export class BridgeStore {
     const id = sessionId.trim();
     this.lastActiveSessionId = id;
     const prev = this.sessionState.get(id) || {};
+    const now = Date.now();
+    // lastEventAt：最近一次「收到该会话活动」的单调时间戳，供 waitForTurn 的卡死早退判定；
+    // updatedAt 语义保持原样（每次 note 都会刷新），两者分开以便调用方区分「状态变更」与「有事件」。
     const nextState = {
       running: typeof running === 'boolean' ? running : Boolean(prev.running),
-      updatedAt: Date.now(),
+      updatedAt: now,
+      lastEventAt: now,
     };
     this.sessionState.set(id, nextState);
     trimMapBySize(this.sessionState, MAX_MAP_ENTRIES);
@@ -419,6 +423,27 @@ export class BridgeStore {
         /* listener errors must not break store */
       }
     }
+  }
+
+  /**
+   * 只读：返回该会话的活跃快照，未知会话返回 null（不创建条目、不触发监听器）。
+   * @returns {{ running: boolean, updatedAt: number, lastEventAt: number } | null}
+   */
+  getSessionActivity(sessionId) {
+    if (typeof sessionId !== 'string' || !sessionId.trim()) return null;
+    const state = this.sessionState.get(sessionId.trim());
+    if (!state) return null;
+    return {
+      running: state.running === true,
+      updatedAt: Number(state.updatedAt) || 0,
+      lastEventAt: Number(state.lastEventAt) || 0,
+    };
+  }
+
+  /** 只读：最近活动时间戳，未知会话返回 0（供 waitForTurn 直接比较，免去空值分支）。 */
+  getLastEventAt(sessionId) {
+    const state = this.getSessionActivity(sessionId);
+    return state ? state.lastEventAt : 0;
   }
 
   onSessionActivity(listener) {

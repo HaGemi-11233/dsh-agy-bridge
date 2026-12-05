@@ -202,6 +202,11 @@ const TOOLS = [
         text: { type: 'string', description: 'Message text to send to DSH.' },
         sessionId: { type: 'string' },
         mode: { type: 'string', enum: ['auto', 'steer', 'queue'] },
+        interrupt: {
+          type: 'boolean',
+          description:
+            'Hard-interrupt first: cancel the running turn, wait for it to leave running, then deliver (default false). Falls back to plain steer when the host cannot cancel.',
+        },
         conversationId: { type: 'string' },
       },
       required: ['text'],
@@ -223,6 +228,11 @@ const TOOLS = [
         },
         sinceSeq: { type: 'number', description: 'Baseline event seq; defaults to current session lastSeq.' },
         timeoutSec: { type: 'number', description: 'Wait timeout in seconds (0-300, default 240; 0 checks askId immediately).' },
+        stallTimeoutSec: {
+          type: 'number',
+          description:
+            'Stall early-exit: return status "stalled" when the session stays running with no activity for this many seconds (default 90, range 15-300; 0 disables).',
+        },
         roles: {
           type: 'array',
           items: { type: 'string', enum: ['user', 'assistant'] },
@@ -231,6 +241,23 @@ const TOOLS = [
         maxTextChars: { type: 'number', description: 'Max chars per returned message (200-50000, default 8000).' },
         includeSystem: { type: 'boolean', description: 'Include DSH system noise (default false).' },
         conversationId: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_cancel_turn',
+    description:
+      'Cancel/abort the currently running DSH turn for a session (hard interrupt). Idempotent when the session is already idle; reports CANCEL_UNSUPPORTED when the host exposes no cancel method.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Target DSH session ID (optional; defaults to bound/latest).' },
+        conversationId: { type: 'string' },
+        reason: {
+          type: 'string',
+          description: 'Optional reason recorded in the audit trail and forwarded to the host cancel call.',
+        },
       },
       additionalProperties: false,
     },
@@ -469,6 +496,8 @@ startMcpStdioServer({
       }
       case 'dsh_send_message':
         return await callBridge('/bridge/prompt-dsh', { method: 'POST', body: payload, timeoutMs: 25_000 });
+      case 'dsh_cancel_turn':
+        return await callBridge('/bridge/cancel-turn', { method: 'POST', body: payload, timeoutMs: 15_000 });
       case 'dsh_wait': {
         const rawSec = Number(payload.timeoutSec);
         const waitSec = Number.isFinite(rawSec) ? (rawSec <= 0 ? 0 : Math.min(300, Math.max(1, rawSec))) : 240;

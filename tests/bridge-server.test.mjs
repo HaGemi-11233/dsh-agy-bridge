@@ -103,8 +103,9 @@ test('BridgeServer loopback auth, Host/Origin guard, port fallback, and Streamab
     });
     const listJson = await mcpList.json();
     const hostToolNames = listJson.result.tools.map((t) => t.name);
-    assert.equal(hostToolNames.length, 8);
+    assert.equal(hostToolNames.length, 9);
     assert.ok(hostToolNames.includes('dsh_exec'));
+    assert.ok(hostToolNames.includes('dsh_cancel_turn'));
 
     const mcpCall = await fetch(`http://127.0.0.1:${srv.port}/mcp`, {
       method: 'POST',
