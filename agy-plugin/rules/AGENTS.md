@@ -8,8 +8,9 @@ When collaborating with DeepSeek Harness (DSH), you have access to the `dsh` MCP
 - `dsh_approve`: Request an explicit allow/deny decision from DSH before sensitive actions. By default it wakes an idle DSH session (`promptSession: true`) and waits for the decision; pass `wait: false` for a non-blocking request, then collect the decision with `dsh_wait(approvalId: "apr_...")`.
 - `dsh_create_session`: Create and bind a new DSH session for isolated testing, parallel tasks, or to avoid disturbing an active production session. When neither `workspaceId` nor `cwd` is given it targets the CoLab workspace; `bind` defaults to `true`, so your later calls route to the new session. Optional `title`, `prompt` (+ `wait` / `timeoutSec`) can create, prompt, and wait in one call. New sessions default to the workspace preset plus `approvalPolicy: "never"` (code edits/tests inside the workspace run without prompts; writes outside it are still blocked by the sandbox); override with `permissionMode` / `approvalPolicy`, and check the returned `permissionModeApplied` to confirm the setting took effect.
 - `dsh_exec`: Run a shell command or script file on the DSH host instead of inside AGY. **Use this for complex shell/构建/批量文件/日志 commands** — it executes without an AGY model call, so it avoids the Stage 2/3 audit tax that your own `run_command` triggers. Prefer a file pointer (`file` + `args`) over `command`; destructive commands are denied and every run is time/output bounded and audited.
-- `dsh_send_message`: Send a follow-up prompt (`auto`, `steer`, or `queue`) into a DSH session.
-- `dsh_wait`: Wait for a DSH turn to finish (default 240s, max 300s) and return newly produced assistant messages directly—avoiding repeated `dsh_context` polling—or collect a pending/late reply by `askId` / `approvalId` (the `ask_` / `apr_` prefix is dispatched automatically).
+- `dsh_send_message`: Send a follow-up prompt (`auto`, `steer`, or `queue`) into a DSH session; pass `interrupt: true` to cancel an active turn first (falls back to `steer` with `interruptFallbackReason` if host cancel is unsupported).
+- `dsh_cancel_turn`: Cancel the currently running turn in a DSH session via `POST /bridge/cancel-turn` (returns `501 / CANCEL_UNSUPPORTED` if the host does not expose a cancel/abort method).
+- `dsh_wait`: Wait for a DSH turn to finish (default 240s, max 300s) and return newly produced assistant messages directly—avoiding repeated `dsh_context` polling—or collect a pending/late reply by `askId` / `approvalId` (the `ask_` / `apr_` prefix is dispatched automatically). Supports `stallTimeoutSec` (default `90`, `0` disables, range `15..300`) to exit early with `status: "stalled", stalled: true` when a running turn stops emitting events/seq progress.
 
 ## Multi-Round Collaboration
 
@@ -61,9 +62,9 @@ When collaborating with DeepSeek Harness (DSH), you have access to the `dsh` MCP
 
 ### 5. 双向分工：AGY 动脑定方案，DSH 动手出结果
 
-- **DSH → AGY**：规划（方案设计、拆解、取舍、风险）与审计（代码 / 方案 / 合规审查）交给 AGY；DSH 不再从零推导大方案。
+- **DSH → AGY**：规划（方案设计、拆解、取舍、风险）、审计（代码 / 方案 / 合规审查）与**文学/产品叙事/审美类文案**（README、Release Notes、架构/复盘文案）交给 AGY 主笔或逐段终审；DSH 不再从零推导大方案，文案侧仅做机械同步（徽章/链接/版本号）。
 - **AGY → DSH**：简单、重复、机械、可脚本化的任务（批量改文件、跑测试、格式化、抓页面、搜资料）**先写出可执行的分步计划**（改哪个文件、第几步跑什么命令），再整包交 DSH 执行。
-- 不要互相抢活：AGY 不要自己跑长命令循环，DSH 不要把方案判断甩回来让 AGY 猜。
+- 不要互相抢活：AGY 不要自己跑长命令循环，DSH 不要把方案判断或产品叙事甩回来让 AGY 猜或自行直译凑数。
 
 ### 6. 禁止源码考古
 
@@ -103,3 +104,11 @@ When collaborating with DeepSeek Harness (DSH), you have access to the `dsh` MCP
   只出聚合数字（续接率 / 缓存命中率 / 失败率 / 重试挽回 / `dsh_exec:agy_run`），零原文。
 - **这两个脚本不接受路径参数**：凭据目录规则会拒绝任何参数含 `.dsh` 的调用（这是故意的安全边界，别要求放宽），审计文件位置固定在脚本内部。
 - 上游错误口径：`RATE_LIMITED`（429/配额）**永不重试**；`UPSTREAM_ERROR`（502/503/504/网络重置）只在零输出回合重试 1 次；半流中断绝不重试。详见 `docs/routing-rules.md` §10.5。
+
+### 11. 叙事归属、多目标强制分块与 Windows 沙箱白名单（2026-12-05 拍板）
+
+1. **文学/产品叙事/审美类归属 AGY**：README、Release Notes、架构/复盘文案一律由 AGY 主笔或逐段终审，DSH 仅做机械同步（徽章、链接、版本号等确定性字段）。
+2. **多独立目标强制分块**：含 ≥2 个互不重叠文件域且串行预计 >4 分钟的任务，**禁止塞进单个 DSH 会话**；必须先用 `bridge_plan_chunks` 校验分块契约并排波次，并行 ≤3 个 DSH 会话实施，将单块耗时压进 5 分钟缓存热窗。
+3. **Windows `workspace-write` 沙箱执行白名单**（根因：`session-48627ef0` 实测沙箱屏蔽命名管道与带管道 `stdio` 的嵌套 `spawn`/`execFile`）：
+   - **沙箱内仅允许**：内置文件读写编辑、`node --check`、单进程静态检查、明确不含 `child_process` 的 `node --test --test-isolation=none <单文件>`。
+   - **严禁在沙箱内运行**：`npm test` / 默认 `node --test`、`npm run build:ui`（`esbuild`）、`npm ci` / `npm install`、`gate-and-sync.mjs`、`pack-release.mjs`、`sync-installed-agy-plugin.mjs`、`doctor.mjs`，以及任何含 `spawn`/`execFile` 的测试——上述重型或子进程验收一律由主控通过宿主 `dsh_exec` 收口。

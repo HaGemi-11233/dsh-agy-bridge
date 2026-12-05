@@ -4,6 +4,7 @@
 >
 > 状态：2026-12-02 落地为代码 + 文档；同日二轮更新：`llmMode` 三档、router provider 链（opencode-go 优先）、`/bridge/exec` 状态码语义。
 > 2026-12-03 三轮（T9 文档沉淀，仅同步现状；并同步 T7/T8 的 `dsh_create_session` 权限与 cwd 三级解析）：配额降档改为尾部中性键值（正文不再有 banner）、自动续接窗口统一为 **300s（5 分钟）**、`dsh_exec` 新增 `signal`/`spawnErrorCode`/`hint` 与 `EXEC_SPAWN_ERROR`、新增 §10「可分块项目的并行子个体委派协议」。
+> 2026-12-05 四轮（批次 C Stage 1）：明确文学/产品叙事/审美类文案归属 AGY、补齐多独立目标强制分块（压进 5 分钟缓存热窗），并落地 Windows `workspace-write` 沙箱执行白名单（同步修正 §10.3 `verifyCmd` 口径，新增 §10.8）。
 > 真值来源：任务书 §8「分工建议（DSH / AGY）」+ 5 条路由原则；配额阈值按用户 2026-12-02 拍板统一为 **5h<35% / 7d<20%**（方案 A 单阈值）。
 > 代码：`dsh-plugin/lib/task-router.mjs`（判定与档位）、`dsh-plugin/lib/exec-delegate.mjs`（执行委派）。
 > 测试：`tests/t11-routing.test.mjs`、`tests/t12-exec-delegate.test.mjs`。改规则必须同步本文件与测试。
@@ -15,6 +16,7 @@
 | 浏览器内网页交互、页面核对、截图/看图 | **DSH** | 原生多模态 + 内置浏览器；本地做，零 AGY 冷启/风控税 |
 | 图像生成 | **AGY** | 按 L0，生图需要 AGY |
 | 艺术审美/视觉方向判断 | **AGY** | 按 L0，艺术审美需要 AGY |
+| 文学/产品叙事/审美类文案（README、Release Notes、架构/复盘文案） | **AGY** | 产品叙事与人类审美由 AGY 主笔或逐段终审；DSH 仅做机械同步（徽章/链接/版本号） |
 | 复杂架构、跨模块根因、高价值代码审查 | **AGY（ACP，锁单模型）** | Gemini 4 推理优势；单会话 ≤15 轮，里程碑即回 DSH 总结 |
 | 高频 Shell、构建测试、批量文件、日志审计 | **DSH** | 零 24k 底座、零 Stage 2/3 误报 |
 | 联网检索、抓取公开网页（`web-search` / `web-fetch`） | **DSH** | Official-Deepseek 的 web-search / web-fetch 免费；本地取证零 AGY 风控税 |
@@ -169,7 +171,7 @@ dsh_exec({ file: "E:\\Work\\scripts\\run-tests.sh", args: ["--filter", "bridge"]
 | 侧 | 红线 | 原因 |
 | --- | --- | --- |
 | **AGY** | **严禁**自动拆分/派生 sub-agent 并行执行 | Issue #1890：子智能体按 **4x** 计费，且跨个体上下文不共享，结果难合并 |
-| **DSH** | 收到 **≥2 个文件互不重叠（file-disjoint）且无前后强依赖**的实施块时，主会话**应当**拆分为并行 DSH 子个体同步实施（默认并发 **≤3**） | DSH 侧无 4x 费率惩罚，并行只占本地并发，收益是墙钟时间 |
+| **DSH** | 收到 **≥2 个文件互不重叠（file-disjoint）且无前后强依赖**的实施块时，主会话**应当**拆分为并行 DSH 子个体同步实施（默认并发 **≤3**）；特别是含 ≥2 互不重叠文件域且串行预计 **>4 分钟**的任务，**禁止塞进单个 DSH 会话** | DSH 侧无 4x 费率惩罚，用 `bridge_plan_chunks` 校验后并行 ≤3 会话可将单块压进 5 分钟缓存热窗，大幅缩短墙钟时间 |
 | **DSH** | **共享文件修改**（`package.json`、同一文档、同一测试文件等）与**全量测试**统一在主会话**汇总阶段**完成，不下发给子个体 | 共享文件是并行唯一真实冲突点；全量门禁需要一个统一责任人 |
 
 - AGY 的交付物**不是**「已拆好的并行任务列表」，而是**带独占文件边界的分块契约**：拆不拆、并发多少由 DSH 主会话决定；任何「让 AGY 并行开多个子智能体」的要求都应被拒绝并改写为「出分块契约，由 DSH 并行」。
@@ -219,8 +221,8 @@ dsh_exec({ file: "E:\\Work\\scripts\\run-tests.sh", args: ["--filter", "bridge"]
 
 1. **文件不重叠**：同一文件**不得**出现在两个 chunk 的 `ownedFiles`；出现交集即判契约非法——退回 AGY 重出，或把该文件提为主会话独占并改写契约。
 2. **无环**：`dependsOn` 必须构成 DAG；非空即串行，禁止「看起来能并行就先跑」。隐式依赖（A 的 `readOnlyRefs` 指向 B 的 `ownedFiles`）视为显式依赖，同样串行。
-3. **每块自带验收**：每个 chunk 必须有可执行的 `verifyCmd`，子个体交付前自己跑过并回报结果，不许把验证留到汇总阶段才发现。
-4. **汇总收口**：子个体只改自己的 `ownedFiles`；共享文件修改、跨块接口对齐、**全量门禁（本仓库 `npm test`）**全部由主会话在合并后统一执行，通过后才算交付。
+3. **每块自带验收（须服从沙箱白名单）**：每个 chunk 必须有可在目标运行环境执行的 `verifyCmd`，子个体交付前自验并回报结果。在 Windows `workspace-write` 沙箱内，`verifyCmd` **仅允许** `node --check <文件>`、单进程静态检查，或明确不含 `child_process` 的 `node --test --test-isolation=none <单文件>`（严禁在沙箱内跑默认 `node --test`、`npm test`、`build:ui` 或含 `spawn`/`execFile` 的测试，见 §10.8）。
+4. **汇总收口**：子个体只改自己的 `ownedFiles`；共享文件修改、跨块接口对齐，以及**全量门禁（`gate-and-sync.mjs` / `npm test` / `build:ui` / `pack-release.mjs` 等宿主命令）**全部由主控在合并后通过宿主 `dsh_exec` 统一执行，通过后才算交付。
 
 ### 10.4 契约校验工具与经济性体检（Batch 4–6 已落地）
 
@@ -261,3 +263,14 @@ dsh_exec({ file: "E:\\Work\\scripts\\run-tests.sh", args: ["--filter", "bridge"]
 | **边界消毒纵深防御**（`F-3`） | `wrapUntrustedAgyInbox` 内部对正文做**幂等**转义（复用 `FORGED_BOUNDARY_TAG_RE` + `ASCII_CONTROL_RE`），安全性不再依赖调用点自觉 | 只处理正文，header 的真实开边界不转义 |
 
 > **快照内容红线**：`handoff-*.md` 只搬运**纯原文**（上一轮输出截断 ≤2400 字符 + 触达文件 ≤12 条），**不做任何模型总结或改写**，避免 DSH 侧擅自篡改用户原意。
+
+### 10.8 Windows `workspace-write` 沙箱执行白名单（2026-12-05 拍板）
+
+> 根因记录（`session-48627ef0`）：Windows 下 `workspace-write` 沙箱会屏蔽命名管道以及带管道 `stdio` 的嵌套 `spawn` / `execFile` 调用；在沙箱内直接运行 `npm test`、默认隔离模式的 `node --test` 或 `esbuild` 均会触发管道/子进程异常或卡死。
+
+| 分类 | 命令清单 | 执行位置 |
+| --- | --- | --- |
+| **沙箱内允许** | 内置文件读写编辑、`node --check <file>`、单进程静态检查、明确不含 `child_process` 的 `node --test --test-isolation=none <单文件>` | DSH 子会话（`workspace-write` 沙箱） |
+| **沙箱内严禁** | `npm test`、默认 `node --test`（含隔离子进程）、`npm run build:ui`（`esbuild`）、`npm ci` / `npm install`、`scripts/gate-and-sync.mjs`、`scripts/pack-release.mjs`、`scripts/sync-installed-agy-plugin.mjs`、`scripts/doctor.mjs`，以及任何调用 `spawn`/`execFile` 的测试 | **一律由主控经宿主 `dsh_exec` 执行** |
+
+- 编写分块契约时，凡涉及子进程测试或全量构建/同步的 chunk，其 `verifyCmd` 必须降级为 `node --check` 或纯 mock 单进程测试（`--test-isolation=none`），把完整门禁留在主控 `dsh_exec({ file: "<repo>/scripts/gate-and-sync.mjs", cwd: "<repo>" })` 收口阶段。
