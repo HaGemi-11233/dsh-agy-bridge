@@ -13,6 +13,7 @@
 import { spawn } from 'node:child_process';
 
 import { classifyUpstreamFailure } from './upstream-errors.mjs';
+import { sanitizeAgySpawnEnv } from './permission-policy.mjs';
 
 const PROTOCOL_VERSION = 1;
 const MAX_STDOUT_LINE_BYTES = 8 * 1024 * 1024;
@@ -162,7 +163,7 @@ export class AcpClient {
       child = spawn(this.agyBin, args, {
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...process.env, ...this.env },
+        env: sanitizeAgySpawnEnv({ ...process.env, ...this.env }),
       });
     } catch (err) {
       throw rpcError(`spawn ${this.agyBin} failed: ${err?.message || err}`, 'PRE_STREAM_ERROR');

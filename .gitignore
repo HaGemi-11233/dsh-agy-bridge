@@ -1,6 +1,6 @@
 # Dependencies
 node_modules/
-package-lock.json
+# package-lock.json 必须入库：CI 的 verify-ui-build / release 用 `npm ci` 做可复现安装
 
 # Build artifacts
 build/

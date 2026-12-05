@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'CLI 会话 (DSH)', version: '0.2.0' }, {});
+const app = new App({ name: 'CLI 会话 (DSH)', version: '0.2.2' }, {});
 
 // Keep in sync with agy-plugin/bin/lib/cli-sessions.mjs CLI_MODEL_OPTIONS.
 // Inlined on purpose: the MCP App bundle must not import server-side files.
@@ -61,13 +61,63 @@ function showToast(msg) {
 
 const QUOTA_WARN_FIVE_PCT = 35;
 const QUOTA_WARN_WEEK_PCT = 20;
+/** 危急档：低于该值无论 5h/7d 都用红色，提示「随时可能被限流」。 */
+const QUOTA_CRITICAL_PCT = 15;
+
+/**
+ * 把配额重置时间压成简洁倒计时（`2h15m` / `3d4h`）。
+ *
+ * 上游 `resetText` 有两种形态：ISO 时间戳（真实 `agy -p /usage` 输出）与
+ * 已人读的短文本（`3h` / `4d`，旧快照/测试夹具）。两种都要能吃：
+ * ISO 才计算差值；解析不了且不像 `Nh/Nd/NhNm` 的一律返回空串——
+ * 宁可少显一个倒计时，也不要把 `2026-12-08T09:57:51Z` 这种长串硬塞进顶栏。
+ */
+function fmtQuotaCountdown(resetAt, now = Date.now()) {
+  const text = String(resetAt || '').trim();
+  if (!text) return '';
+  const ms = Date.parse(text);
+  if (Number.isFinite(ms)) {
+    const remain = ms - now;
+    if (remain <= 0) return ''; // 已过期：不显示负数倒计时
+    const totalMin = Math.floor(remain / 60_000);
+    const days = Math.floor(totalMin / 1440);
+    const hours = Math.floor((totalMin % 1440) / 60);
+    const minutes = totalMin % 60;
+    if (days > 0) return `${days}d${hours}h`;
+    if (hours > 0) return `${hours}h${minutes}m`;
+    return `${Math.max(1, minutes)}m`;
+  }
+  // 上游已经是 `3h` / `4d` / `2h15m` 这种短文本时原样复用；长文本视为不可读，不乱显。
+  return /^[0-9]{1,3}[dhm]([0-9]{1,3}[hm])?$/i.test(text) ? text.toLowerCase() : '';
+}
+
+/** 三档水位：ok（主题绿）→ warn（琥珀）→ crit（红）。阈值与降档判定同源。 */
+function quotaLevelOf(pct, warnPct) {
+  if (!Number.isFinite(Number(pct))) return 'unknown';
+  const value = Number(pct);
+  if (value < QUOTA_CRITICAL_PCT) return 'crit';
+  if (value < warnPct) return 'warn';
+  return 'ok';
+}
+
+/** 单池进度条：标签 + 平滑条 + 百分比 + 紧凑重置倒计时。 */
+function quotaBarHtml({ label, pct, warnPct, resetAt, title }) {
+  const available = Number.isFinite(Number(pct));
+  const value = available ? Math.max(0, Math.min(100, Number(pct))) : 0;
+  const level = quotaLevelOf(pct, warnPct);
+  const countdown = fmtQuotaCountdown(resetAt);
+  return `<span class="quota" title="${escHtml(title)}">
+        <span class="quota-label">${label}</span>
+        <span class="quota-track"><span class="quota-fill ${level}" style="width:${value}%"></span></span>
+        <span class="quota-pct ${level}">${available ? `${Math.round(value)}%` : '—'}</span>${
+          countdown ? `<span class="quota-reset">${escHtml(countdown)}</span>` : ''
+        }
+      </span>`;
+}
+
 let pollTimer = null;
 let statsFetchedAt = 0;
 const STATS_TTL_MS = 60_000;
-
-function fmtPct(value) {
-  return Number.isFinite(Number(value)) ? `${Math.round(Number(value))}%` : '—';
-}
 
 async function refreshQuota() {
   if (!state.caps?.serverTools) return;
@@ -833,7 +883,7 @@ function mountSkeleton() {
     <div class="app-shell">
       <header class="topbar">
         <div class="topbar-title" id="topbar-title"></div>
-        <div style="display:flex;gap:6px;">
+        <div class="topbar-actions">
           <button type="button" class="btn btn-sm" id="btn-new-cli">+ 新建 CLI</button>
         </div>
       </header>
@@ -874,17 +924,31 @@ function renderTopbar() {
   const weekWarn = q && Number.isFinite(q.sevenDayPct) && q.sevenDayPct < QUOTA_WARN_WEEK_PCT;
   // P-02：桥端 `buildQuotaView` 已给出同源判定；保留本地阈值兜底（旧版桥没有 downgradeActive 字段）。
   const downgrade = Boolean(q && (q.downgradeActive || fiveWarn || weekWarn));
-  const quotaBadges = q
-    ? `<span class="badge ${fiveWarn ? 'warn' : ''}" title="5 小时窗口剩余额度">5h ${fmtPct(q.fiveHourPct)}${
-        q.fiveHourResetAt ? ` · ${escHtml(q.fiveHourResetAt)}` : ''
-      }</span>
-       <span class="badge ${weekWarn ? 'warn' : ''}" title="7 天窗口剩余额度">7d ${fmtPct(q.sevenDayPct)}${
-         q.sevenDayResetAt ? ` · ${escHtml(q.sevenDayResetAt)}` : ''
-       }</span>${
-         downgrade
-           ? ' <span class="badge warn" title="5h < 35% 或 7d < 20% 时，Complex/Audit 自动降档至 Medium 保额度">⚠ 配额保护降档已启用</span>'
-           : ''
-       }`
+  const quotaBars = q
+    ? `<span class="quota-pair">
+        ${quotaBarHtml({
+          label: '5h',
+          pct: q.fiveHourPct,
+          warnPct: QUOTA_WARN_FIVE_PCT,
+          resetAt: q.fiveHourResetAt,
+          title: '5 小时滚动窗口剩余额度',
+        })}
+        ${quotaBarHtml({
+          label: '7d',
+          pct: q.sevenDayPct,
+          warnPct: QUOTA_WARN_WEEK_PCT,
+          resetAt: q.sevenDayResetAt,
+          title: '7 天周额度剩余',
+        })}
+      </span>${
+        downgrade
+          ? ' <span class="badge warn" title="5h < 35% 或 7d < 20% 时，Complex/Audit 自动降档至 Medium 保额度">⚠ 配额保护降档已启用</span>'
+          : ''
+      }${
+        q.stale
+          ? ' <span class="badge" title="最近一次配额探测未成功，顶栏显示的是缓存快照">配额快照过期</span>'
+          : ''
+      }`
     : '<span class="badge">配额 —</span>';
   const s = state.stats;
   const statsBadge = s && s.stats
@@ -903,8 +967,8 @@ function renderTopbar() {
       state.bridgeOnline ? 'DSH 桥在线（ACP 后台 + 按需 CLI）' : '独立本地模式（DSH 未运行）'
     }"></span>
     <span>CLI 会话 (DSH)</span>
-    <span class="badge">${state.sessions.length} 个会话</span>
-    ${quotaBadges}
+    <span class="badge badge-sessions">${state.sessions.length} 个会话</span>
+    ${quotaBars}
     ${statsBadge}
   `;
 }

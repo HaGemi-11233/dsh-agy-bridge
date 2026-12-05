@@ -15,6 +15,8 @@ import { spawn } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { extname, resolve as resolvePath } from 'node:path';
 
+import { isUncPath, windowsDriveLetter } from './permission-policy.mjs';
+
 export const DEFAULT_EXEC_TIMEOUT_SEC = 120;
 export const MAX_EXEC_TIMEOUT_SEC = 600;
 export const DEFAULT_EXEC_MAX_OUTPUT_CHARS = 20_000;
@@ -160,6 +162,27 @@ export function validateExecInput(input = {}) {
   }
   if (command && file) {
     return { ok: false, code: 'EXEC_BAD_REQUEST', error: 'command 与 file 不能同时提供' };
+  }
+  // UNC / 跨盘符 fail-closed：必须排在 existsSync/statSync 之前——对 SMB 共享做存在性
+  // 探测会阻塞到网络超时，且 UNC 归一后与本地路径无法可靠比较前缀（安全边界失效）。
+  const rawFile = typeof input.file === 'string' ? input.file.trim() : '';
+  const rawCwd = typeof input.cwd === 'string' ? input.cwd.trim() : '';
+  const uncPath = [rawFile, rawCwd, normalized.file, normalized.cwd].find((value) => isUncPath(value));
+  if (uncPath) {
+    return {
+      ok: false,
+      code: 'EXEC_DENIED',
+      error: `UNC 路径 fail-closed，拒绝作为工作目录或脚本路径: ${uncPath}`,
+    };
+  }
+  const scriptDrive = windowsDriveLetter(file ? resolvePath(file) : '');
+  const cwdDrive = rawCwd ? windowsDriveLetter(normalized.cwd) : '';
+  if (scriptDrive && cwdDrive && scriptDrive !== cwdDrive) {
+    return {
+      ok: false,
+      code: 'EXEC_DENIED',
+      error: `跨盘符 fail-closed：脚本位于 ${scriptDrive}:，工作目录位于 ${cwdDrive}:`,
+    };
   }
   if (file) {
     const abs = resolvePath(file);

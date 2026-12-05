@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Pack and publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # 发版第一道闸：tag 与三处 version 必须一致（pack-release 内部还会再交叉校验一次）。
+      # 只校验 package.json 会漏掉 dsh-plugin / agy-plugin 的版本漂移，这里同时要求它们相等。
+      - name: Verify tag matches package version
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME#v}"
+          pkg="$(node -p "require('./package.json').version")"
+          dsh="$(node -p "require('./dsh-plugin/package.json').version")"
+          agy="$(node -p "require('./agy-plugin/plugin.json').version")"
+          echo "tag=$tag package.json=$pkg dsh-plugin=$dsh agy-plugin=$agy"
+          if [ "$tag" != "$pkg" ] || [ "$tag" != "$dsh" ] || [ "$tag" != "$agy" ]; then
+            echo "::error::tag $GITHUB_REF_NAME (v-prefix stripped: $tag) 与版本号不一致：package.json=$pkg dsh-plugin=$dsh agy-plugin=$agy"
+            exit 1
+          fi
+
+      - name: Install build dependencies
+        run: npm ci
+
+      # 全量单测 + 隐私门禁 + UI 产物校验 + 白名单打包，产物落在 build/release/v<version>/
+      - name: Pack release archives
+        run: node scripts/pack-release.mjs
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/release/${{ github.ref_name }}/*
+          generate_release_notes: true

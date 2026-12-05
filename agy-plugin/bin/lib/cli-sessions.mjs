@@ -6,6 +6,30 @@ import { callBridge } from './bridge-client.mjs';
 
 const CONV_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/;
 
+/**
+ * 计费口径保护（与 dsh-plugin/lib/permission-policy.mjs 的同名实现刻意同源复制）：
+ * agy-plugin 允许被单独部署，不能 import dsh-plugin 的模块，因此这里保留一份
+ * 等价实现，并由 tests/t26 断言两边的剥离集合完全一致。
+ */
+export const AGY_BILLING_ENV_KEYS = Object.freeze([
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'AGY_ADC_AUTH',
+  'DSH_AGY_LOCAL_KEY',
+]);
+
+/** 大小写不敏感地剥离计费相关环境变量，返回新的 env 对象。 */
+export function sanitizeAgySpawnEnv(env = process.env) {
+  const source = env && typeof env === 'object' ? env : {};
+  const blocked = new Set(AGY_BILLING_ENV_KEYS.map((key) => key.toUpperCase()));
+  const out = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (blocked.has(String(key).toUpperCase())) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
 /** 权威模型选项（与 agy-driver.mjs 的 MODEL_CATALOG.cli 保持一致；MCP App 直接用）。 */
 export const CLI_MODEL_OPTIONS = [
   { value: '', label: '默认: auto (按复杂度自动选单模型并锁定)' },
@@ -721,7 +745,7 @@ export async function continueCliSession({
       cwd: resolvedCwd,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env },
+      env: sanitizeAgySpawnEnv(),
     });
 
     let stdout = '';

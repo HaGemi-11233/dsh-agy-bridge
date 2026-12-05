@@ -23,6 +23,39 @@ export const PERMISSION_PROFILES = ['collab', 'full', 'workspace', 'bridge-only'
 export const DEFAULT_AGY_OUTPUT_DIR = join(homedir(), '.dsh', 'agy-outputs');
 
 /**
+ * 计费口径保护：这几个变量一旦透传给 `agy`，AGY 会静默改走「按量付费 API」
+ * 而不是订阅额度，用户会在毫不知情的情况下被计费。拉起 agy 的子进程必须统一
+ * 走 `sanitizeAgySpawnEnv()`，绝不直接透传 `process.env`。
+ *
+ * 只剥离「凭据/计费开关」，其余环境变量（PATH、代理、AGY_* 行为开关、测试注入的
+ * MOCK_*）原样保留——剥太多会把正常链路一起打掉。
+ */
+export const AGY_BILLING_ENV_KEYS = Object.freeze([
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'AGY_ADC_AUTH',
+  'DSH_AGY_LOCAL_KEY',
+]);
+
+/**
+ * 返回一份剥离了计费相关环境变量的 spawn env（大小写不敏感：Windows 环境变量本就不区分大小写，
+ * `Gemini_Api_Key` 与 `GEMINI_API_KEY` 是同一个变量）。
+ *
+ * @param {Record<string, string|undefined>} [env]
+ * @returns {Record<string, string|undefined>}
+ */
+export function sanitizeAgySpawnEnv(env = process.env) {
+  const source = env && typeof env === 'object' ? env : {};
+  const blocked = new Set(AGY_BILLING_ENV_KEYS.map((key) => key.toUpperCase()));
+  const out = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (blocked.has(String(key).toUpperCase())) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+/**
  * 插件名与 MCP server 名共同决定工具前缀：AGY 的命名是 `<plugin-name>_<server-name>`。
  * `dsh-agy-bridge_dsh` 是本版正式前缀，`dsh-bridge_dsh` 是旧版插件名
  * （`agy-plugin/plugin.json` 曾为 `dsh-bridge`）的存量前缀，保留以做平滑升级。
@@ -51,6 +84,48 @@ const WORKSPACE_PERMISSION_ALLOW = [
 export function toAgyPermissionPath(targetPath) {
   const abs = resolve(String(targetPath || ''));
   return abs.replace(/^[A-Za-z]:/, '').replace(/\\/g, '/');
+}
+
+/**
+ * 判定 UNC / 网络命名空间路径。
+ *
+ * 拦截范围（全部 fail-closed，不允许充当工作区、权限目标或脚本路径）：
+ *   \\server\share\...、//server/share/...、\\?\UNC\server\share\...。
+ * `\\?\C:\...` 这类扩展长度**本地**盘符路径不是 UNC，但它同样绕过硬编码的
+ * 盘符归一，故由 `windowsDriveLetter` 单独兜底（取不到盘符即视为可疑，不当作本地路径）。
+ *
+ * 必须显式拦下 UNC：`resolve()` 之后它仍以双斜杠开头，而 `toAgyPermissionPath()`
+ * 会把它压成 `/server/share/...` 这种「看起来像本地绝对路径」的形态，一旦参与
+ * 前缀比较就可能与本地区域混淆，属于典型的「归一化吃掉安全语义」。
+ */
+export function isUncPath(input) {
+  const raw = String(input ?? '').trim();
+  if (!raw) return false;
+  // \\?\UNC\server\share 与 //?/UNC/server/share
+  if (/^[\\/]{2}[?][\\/]UNC[\\/]/i.test(raw)) return true;
+  // \\?\C:\... 是扩展长度本地盘符路径，不是 UNC
+  if (/^[\\/]{2}[?][\\/]/i.test(raw)) return false;
+  // \\server\share 与 //server/share（恰好两个前导斜杠，其后不是分隔符也不是问号）
+  return /^[\\/]{2}[^\\/?]/.test(raw);
+}
+
+/**
+ * 取 Windows 盘符（大写）；非盘符路径（相对路径、POSIX 绝对路径）返回空串。
+ *
+ * 用于「跨盘符」比较：Windows 下 `C:` 与 `E:` 是两个独立命名空间，而
+ * `toAgyPermissionPath()` 会剥掉盘符，使 `C:\repo\x` 与 `E:\repo\x` 归一成
+ * 同一个键。因此盘符必须在剥盘符**之前**先比一次。
+ */
+export function windowsDriveLetter(input) {
+  const match = /^([A-Za-z]):/.exec(String(input ?? '').trim());
+  return match ? match[1].toUpperCase() : '';
+}
+
+/** 目标与根是否位于不同盘符（任一方没有盘符时不算跨盘，交给前缀比较）。 */
+export function isCrossDrivePath(targetPath, rootPath) {
+  const targetDrive = windowsDriveLetter(targetPath);
+  const rootDrive = windowsDriveLetter(rootPath);
+  return Boolean(targetDrive) && Boolean(rootDrive) && targetDrive !== rootDrive;
 }
 
 /**
@@ -206,8 +281,10 @@ function permissionPathKey(targetPath) {
   return CASE_INSENSITIVE_PATHS ? normalized.toLowerCase() : normalized;
 }
 
-/** 前缀匹配必须带目录边界：`/a/b` 不得误匹配 `/a/bc`。 */
+/** 前缀匹配必须带目录边界：`/a/b` 不得误匹配 `/a/bc`。UNC 与跨盘符一律不视为「在范围内」。 */
 function isWithinPermissionPath(targetPath, rootPath) {
+  if (isUncPath(targetPath) || isUncPath(rootPath)) return false;
+  if (isCrossDrivePath(targetPath, rootPath)) return false;
   const target = permissionPathKey(targetPath);
   const root = permissionPathKey(rootPath);
   if (target === root) return true;
@@ -244,6 +321,13 @@ export function evaluateAcpPermission({
   const isWriteTool = WRITE_TOOL_RE.test(name);
   const isReadTool = !isWriteTool && READ_TOOL_RE.test(name);
   const isCommandTool = !isWriteTool && !isReadTool && COMMAND_TOOL_RE.test(name);
+
+  // 0. UNC fail-closed：网络共享既可能是他人机器，也无法参与本地前缀比较，任何档位都拒绝。
+  for (const target of targets) {
+    if (isUncPath(target)) {
+      return { decision: 'deny', reason: `UNC 路径 fail-closed（禁止作为权限目标）：${target}` };
+    }
+  }
 
   // 1. 硬黑名单：readWrite 读写双禁；writeOnly 仅禁写。任何档位（含 full）都拒绝。
   if (targets.length > 0) {

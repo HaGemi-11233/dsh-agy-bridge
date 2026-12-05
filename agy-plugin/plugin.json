@@ -1,7 +1,7 @@
 {
   "name": "dsh-agy-bridge",
   "displayName": "dsh-agy-bridge",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Peer-to-peer hybrid bridge between Google Antigravity (AGY) and DeepSeek Harness (DSH): bilateral MCP tools, PreInvocation steering hooks, ACP session continuity, and the CLI Sessions MCP App panel.",
   "author": {
     "name": "HaGemi-11233",

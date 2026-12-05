@@ -16,6 +16,8 @@ import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+import { sanitizeAgySpawnEnv } from './permission-policy.mjs';
+
 export const DEFAULT_USAGE_TTL_MS = 60_000;
 /** Five-hour 剩余配额低于该百分比时触发降档。 */
 export const DEFAULT_FIVE_HOUR_QUOTA_THRESHOLD = 35;
@@ -171,7 +173,7 @@ export function probeAgyUsage(customBin, options = {}) {
     runner(
       bin,
       ['-p', '/usage', '--output-format', 'text'],
-      { timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024, encoding: 'utf8' },
+      { timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024, encoding: 'utf8', env: sanitizeAgySpawnEnv() },
       (err, stdout, stderr) => {
         inflight.delete(key);
         if (err) {

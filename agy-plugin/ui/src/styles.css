@@ -1,5 +1,30 @@
 :root {
   color-scheme: light dark;
+  /* 配额三档色：亮/暗各一套，保证浅色主题下绿/琥珀/红的对比度仍然可辨。 */
+  --quota-ok: #22c55e;
+  --quota-warn: #f59e0b;
+  --quota-crit: #ef4444;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --quota-ok: #16a34a;
+    --quota-warn: #d97706;
+    --quota-crit: #dc2626;
+  }
+}
+
+/* 宿主显式下发的主题优先于系统偏好（applyDocumentTheme 写在 <html data-theme> 上）。 */
+[data-theme='light'] {
+  --quota-ok: #16a34a;
+  --quota-warn: #d97706;
+  --quota-crit: #dc2626;
+}
+
+[data-theme='dark'] {
+  --quota-ok: #22c55e;
+  --quota-warn: #f59e0b;
+  --quota-crit: #ef4444;
 }
 
 * {
@@ -54,6 +79,17 @@ select {
   font-weight: 600;
   font-size: 13px;
   min-width: 0;
+  /* 顶栏只排一行：配额条变窄可以，换行把标题挤成两行不行。 */
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+/* 操作按钮永不参与压缩：配额条可以缩，按钮不能被挤走。 */
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .status-dot {
@@ -97,6 +133,84 @@ select {
   background: rgba(245, 158, 11, 0.18);
   color: #fbbf24;
   border: 1px solid rgba(245, 158, 11, 0.45);
+}
+
+/* ---------------------------------------------------------------------------
+   双池配额进度条（5h 滚动池 + 7d 周池）
+   顶栏常驻元素：正常=主题绿，5h<35% / 7d<20%=琥珀，<15%=红（阈值与降档判定同源）。
+   窄屏（MCP App 侧边栏）靠收缩条宽 + 隐藏倒计时保持单行。
+--------------------------------------------------------------------------- */
+.quota-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.quota {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--color-text-secondary, #a7b0c0);
+}
+
+.quota-label {
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  opacity: 0.9;
+}
+
+.quota-track {
+  display: inline-block;
+  width: 44px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--color-background-tertiary, rgba(128, 134, 150, 0.2));
+  overflow: hidden;
+}
+
+.quota-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--quota-ok);
+  transition: width 0.25s ease, background-color 0.2s ease;
+}
+
+.quota-fill.warn {
+  background: var(--quota-warn);
+}
+
+.quota-fill.crit {
+  background: var(--quota-crit);
+}
+
+.quota-fill.unknown {
+  background: transparent;
+}
+
+.quota-pct {
+  min-width: 30px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.quota-pct.warn {
+  color: var(--quota-warn);
+}
+
+.quota-pct.crit {
+  color: var(--quota-crit);
+}
+
+.quota-reset {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.72;
+  white-space: nowrap;
 }
 
 .btn {
@@ -437,6 +551,19 @@ details.fold pre {
 }
 
 @media (max-width: 719px) {
+  /* 窄屏（DSH 侧边栏）：先让「会话数」和倒计时让位，配额条与操作按钮必须留在首屏。 */
+  .badge-sessions {
+    display: none;
+  }
+  .quota-pair {
+    gap: 8px;
+  }
+  .quota-track {
+    width: 32px;
+  }
+  .quota-reset {
+    display: none;
+  }
   .sidebar-pane {
     width: 100%;
     max-width: 100%;

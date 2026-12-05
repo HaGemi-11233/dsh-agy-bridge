@@ -21,6 +21,8 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { sanitizeAgySpawnEnv } from '../dsh-plugin/lib/permission-policy.mjs';
+
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 function parseArgs(argv) {
@@ -74,7 +76,7 @@ class AcpProbe {
   start() {
     this.child = spawn(this.bin, ['acp', '--process-per-session', '--add-dir', this.cwd], {
       cwd: this.cwd,
-      env: { ...process.env },
+      env: sanitizeAgySpawnEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });

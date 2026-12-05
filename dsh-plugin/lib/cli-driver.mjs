@@ -10,7 +10,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 import { getCachedAgyUsage } from './usage-probe.mjs';
-import { DEFAULT_PERMISSION_PROFILE, buildCliPermissionArgs } from './permission-policy.mjs';
+import { DEFAULT_PERMISSION_PROFILE, buildCliPermissionArgs, sanitizeAgySpawnEnv } from './permission-policy.mjs';
 import { getPinnedModel, rememberPinnedModel } from './model-pins.mjs';
 import {
   MODEL_CATALOG,
@@ -370,7 +370,7 @@ async function runViaCliOneShotAttempt({
       cwd: prep.cwd,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env },
+      env: sanitizeAgySpawnEnv(),
     });
     activeCliChildren.add(child);
 

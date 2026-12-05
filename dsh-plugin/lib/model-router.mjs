@@ -13,6 +13,7 @@ import {
 // 与 cli-driver 的循环引用是刻意的：cli-driver 需要 selectModelForTask，本文件需要
 // resolveAgyBinary。两边都只在函数体内取对方绑定，模块求值期不读取，故 ESM 循环安全。
 import { resolveAgyBinary } from './cli-driver.mjs';
+import { sanitizeAgySpawnEnv } from './permission-policy.mjs';
 
 /**
  * Verified model catalog.
@@ -563,6 +564,7 @@ export function probeCliModels(
       timeout: timeoutMs,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: sanitizeAgySpawnEnv(),
     });
     const models = parseAgyModelsOutput(out);
     const entry = { models, probedAt: Date.now(), error: '' };
@@ -603,7 +605,7 @@ export async function probeCliModelsAsync(
       execFile(
         bin,
         ['models'],
-        { encoding: 'utf8', timeout: timeoutMs, windowsHide: true },
+        { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, env: sanitizeAgySpawnEnv() },
         (err, stdout) => {
           if (err) {
             const entry = {

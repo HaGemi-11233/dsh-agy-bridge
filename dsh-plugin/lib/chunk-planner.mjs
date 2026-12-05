@@ -14,9 +14,13 @@
  * 这样 `Docs/A.md` 与 `docs\a.md` 才会被认成同一文件（大小写不敏感文件系统）。
  */
 
+import { isUncPath, windowsDriveLetter } from './permission-policy.mjs';
+
 export const DEFAULT_MAX_CONCURRENCY = 3;
 
-/** 校验结果里的错误/告警码（便于调用方与测试稳定断言）。 */
+/**
+ * 校验结果里的错误/告警码（便于调用方与测试稳定断言）。
+ */
 export const CHUNK_PLAN_CODES = Object.freeze({
   EMPTY_CHUNKS: 'EMPTY_CHUNKS',
   EMPTY_CHUNK_ID: 'EMPTY_CHUNK_ID',
@@ -27,6 +31,8 @@ export const CHUNK_PLAN_CODES = Object.freeze({
   UNKNOWN_DEPENDENCY: 'UNKNOWN_DEPENDENCY',
   DEPENDENCY_CYCLE: 'DEPENDENCY_CYCLE',
   IMPLICIT_READ_AFTER_WRITE_DEP: 'IMPLICIT_READ_AFTER_WRITE_DEP',
+  UNC_OWNED_FILE: 'UNC_OWNED_FILE',
+  CROSS_DRIVE_OWNED_FILES: 'CROSS_DRIVE_OWNED_FILES',
 });
 
 /**
@@ -138,7 +144,33 @@ export function planChunks(contract, { maxConcurrency = DEFAULT_MAX_CONCURRENCY 
     const label = `第 ${index + 1} 块`;
     const chunkId = String(raw?.chunkId ?? '').trim();
     const ownedFilesRaw = Array.isArray(raw?.ownedFiles) ? raw.ownedFiles.map(String) : [];
+    const readOnlyRefsRaw = Array.isArray(raw?.readOnlyRefs) ? raw.readOnlyRefs.map(String) : [];
     const verifyCmd = String(raw?.verifyCmd ?? '').trim();
+
+    // UNC / 跨盘符 fail-closed：归一化会剥掉盘符并把 `//server/share` 压成
+    // `/server/share`，若不先拦，跨盘符的两个同名相对路径会被误判为「同一文件」。
+    for (const [field, list] of [
+      ['ownedFiles', ownedFilesRaw],
+      ['readOnlyRefs', readOnlyRefsRaw],
+    ]) {
+      for (const file of list) {
+        if (!isUncPath(file)) continue;
+        errors.push({
+          code: CHUNK_PLAN_CODES.UNC_OWNED_FILE,
+          message: `${chunkId || label} 的 ${field} 命中 UNC 路径（fail-closed，不得作为并行块文件）：${file}`,
+          chunkId,
+          file,
+        });
+      }
+    }
+    const ownedDrives = [...new Set(ownedFilesRaw.map(windowsDriveLetter).filter(Boolean))];
+    if (ownedDrives.length > 1) {
+      errors.push({
+        code: CHUNK_PLAN_CODES.CROSS_DRIVE_OWNED_FILES,
+        message: `${chunkId || label} 的 ownedFiles 跨盘符（fail-closed）：${ownedDrives.join(' / ')}`,
+        chunkId,
+      });
+    }
 
     if (!chunkId) {
       errors.push({ code: CHUNK_PLAN_CODES.EMPTY_CHUNK_ID, message: `${label}缺少 chunkId`, index });
@@ -171,7 +203,7 @@ export function planChunks(contract, { maxConcurrency = DEFAULT_MAX_CONCURRENCY 
       chunkId,
       ownedFiles: ownedFilesRaw,
       ownedFilesNormalized: uniqueNormalized(ownedFilesRaw),
-      readOnlyRefs: Array.isArray(raw?.readOnlyRefs) ? raw.readOnlyRefs.map(String) : [],
+      readOnlyRefs: readOnlyRefsRaw,
       readOnlyRefsNormalized: uniqueNormalized(raw?.readOnlyRefs),
       verifyCmd,
       dependsOn: [

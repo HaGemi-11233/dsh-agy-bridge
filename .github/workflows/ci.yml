@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# 两个 job 都刻意区分「零运行时依赖」与「开发期依赖」两条路径：
+#   · test-and-scan 不跑 npm install —— 直接 npm test，真实验证运行时不依赖 node_modules；
+#   · verify-ui-build 才 npm ci —— esbuild 只在构建 UI 时需要。
+jobs:
+  test-and-scan:
+    name: test + risk scan (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node-version: [20]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      # 关键约束：本仓库是 0 运行时依赖，这里**故意不执行 npm install**。
+      # 一旦有人把依赖写进 import，这条会立刻红，而不是等到用户机器上才发现。
+      - name: Unit tests (no npm install — proves zero runtime deps)
+        run: npm test
+
+      - name: Risk-control scan
+        run: npm run risk:scan
+
+      - name: Release whitelist + version check (dry run)
+        run: node scripts/pack-release.mjs --dry-run --skip-tests
+
+  verify-ui-build:
+    name: verify UI build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dev dependencies
+        run: npm ci
+
+      - name: Build MCP App bundle
+        run: npm run build:ui
+
+      - name: Verify bundle (size > 5KB, exactly one closing script tag)
+        run: |
+          node -e '
+          const fs = require("node:fs");
+          const path = "agy-plugin/ui/cli-sessions.html";
+          const text = fs.readFileSync(path, "utf8");
+          const size = Buffer.byteLength(text, "utf8");
+          const closers = (text.match(/<\/script/gi) || []).length;
+          if (size <= 5120) {
+            console.error("UI bundle too small: " + size + " bytes (expected > 5120)");
+            process.exit(1);
+          }
+          if (closers !== 1) {
+            console.error("UI bundle has " + closers + " closing script tags (expected exactly 1)");
+            process.exit(1);
+          }
+          console.log("UI bundle OK: " + size + " bytes, closing script tags = " + closers);
+          '
