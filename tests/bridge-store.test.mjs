@@ -40,23 +40,30 @@ test('BridgeStore blocking ask & approve resolve and timeout', async () => {
   assert.equal(settledApr.status, 'allowed');
   assert.equal(settledApr.decision, 'allow');
 
-  // Timeout check (clamped minimum 1000ms) enters expired_wait with late-reply window
-  const askTimeout = store.createAsk({ question: 'Quick?', timeoutMs: 1000 });
-  const timedOut = await askTimeout.promise;
-  assert.equal(timedOut.status, 'expired_wait');
-  assert.equal(timedOut.timedOut, true);
-  assert.equal(timedOut.canLateReply, true);
+  // Timeout check (clamped minimum 1000ms) enters expired_wait with late-reply window.
+  // Node 20 的 node:test 在仅剩 unref() 定时器时会提前排空事件循环，这里保活等待超时落盘。
+  const keep = setInterval(() => {}, 1000);
+  let timedOut;
+  try {
+    const askTimeout = store.createAsk({ question: 'Quick?', timeoutMs: 1000 });
+    timedOut = await askTimeout.promise;
+    assert.equal(timedOut.status, 'expired_wait');
+    assert.equal(timedOut.timedOut, true);
+    assert.equal(timedOut.canLateReply, true);
 
-  // Late reply within window succeeds and can be collected via waitForAsk
-  const lateRes = store.replyAsk(askTimeout.id, { answer: 'Late answer', responder: 'dsh-late' });
-  assert.equal(lateRes.found, true);
-  assert.equal(lateRes.alreadySettled, false);
-  assert.equal(lateRes.lateReply, true);
+    // Late reply within window succeeds and can be collected via waitForAsk
+    const lateRes = store.replyAsk(askTimeout.id, { answer: 'Late answer', responder: 'dsh-late' });
+    assert.equal(lateRes.found, true);
+    assert.equal(lateRes.alreadySettled, false);
+    assert.equal(lateRes.lateReply, true);
 
-  const collected = await store.waitForAsk(askTimeout.id, { timeoutMs: 0 });
-  assert.equal(collected.status, 'answered');
-  assert.equal(collected.answer, 'Late answer');
-  assert.equal(collected.lateReply, true);
+    const collected = await store.waitForAsk(askTimeout.id, { timeoutMs: 0 });
+    assert.equal(collected.status, 'answered');
+    assert.equal(collected.answer, 'Late answer');
+    assert.equal(collected.lateReply, true);
+  } finally {
+    clearInterval(keep);
+  }
 });
 
 test('BridgeStore steer queue drains atomically including wildcard', () => {

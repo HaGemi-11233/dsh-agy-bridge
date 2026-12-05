@@ -6,62 +6,73 @@ import { join } from 'node:path';
 import { BridgeStore, sanitizeUntrustedText } from '../dsh-plugin/lib/bridge-store.mjs';
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-test('approval times out into expired_wait with an open late-reply window', async () => {
-  const store = new BridgeStore({ lateReplyWindowMs: 60_000 });
+// Node 20 的 node:test 在仅剩 unref() 定时器时会提前判定事件循环已排空；测试内保活避免误报。
+async function withKeepAlive(fn) {
+  const keep = setInterval(() => {}, 1000);
   try {
-    const { id, promise } = store.createApproval({ action: 'delete tmp', risk: 'high', timeoutMs: 50 });
-    const settled = await promise;
-    assert.equal(settled.status, 'expired_wait');
-    assert.equal(settled.timedOut, true);
-    assert.equal(settled.canLateReply, true);
-    assert.equal(settled.decision, null);
-    assert.ok(settled.lateReplyUntil > Date.now());
-
-    const pending = store.listPendingApprovals({ includeExpiredWait: true });
-    assert.equal(pending.length, 1);
-    assert.equal(pending[0].id, id);
-    assert.equal(pending[0].status, 'expired_wait');
-    assert.equal(pending[0].canLateReply, true);
-    assert.equal(pending[0].timedOut, true);
-    assert.equal(pending[0].prompted, false);
-
-    // Expired-wait approvals are hidden unless explicitly requested.
-    assert.equal(store.listPendingApprovals().length, 0);
+    return await fn();
   } finally {
-    store.dispose();
+    clearInterval(keep);
   }
-});
+}
 
-test('decideApproval accepts a late decision inside the window and marks lateReply', async () => {
-  const store = new BridgeStore({ lateReplyWindowMs: 60_000 });
-  try {
-    const { id, promise } = store.createApproval({ action: 'restart service', timeoutMs: 50 });
-    const timedOut = await promise;
-    assert.equal(timedOut.status, 'expired_wait');
+test('approval times out into expired_wait with an open late-reply window', () =>
+  withKeepAlive(async () => {
+    const store = new BridgeStore({ lateReplyWindowMs: 60_000 });
+    try {
+      const { id, promise } = store.createApproval({ action: 'delete tmp', risk: 'high', timeoutMs: 50 });
+      const settled = await promise;
+      assert.equal(settled.status, 'expired_wait');
+      assert.equal(settled.timedOut, true);
+      assert.equal(settled.canLateReply, true);
+      assert.equal(settled.decision, null);
+      assert.ok(settled.lateReplyUntil > Date.now());
 
-    const res = store.decideApproval(id, { decision: 'allow', reason: 'late ok', responder: 'dsh-late' });
-    assert.equal(res.found, true);
-    assert.equal(res.alreadySettled, false);
-    assert.equal(res.lateReply, true);
-    assert.equal(res.entry.status, 'allowed');
-    assert.equal(res.entry.decision, 'allow');
-    assert.equal(res.entry.lateReply, true);
+      const pending = store.listPendingApprovals({ includeExpiredWait: true });
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0].id, id);
+      assert.equal(pending[0].status, 'expired_wait');
+      assert.equal(pending[0].canLateReply, true);
+      assert.equal(pending[0].timedOut, true);
+      assert.equal(pending[0].prompted, false);
 
-    const collected = await store.waitForApproval(id, { timeoutMs: 100 });
-    assert.equal(collected.status, 'allowed');
-    assert.equal(collected.decision, 'allow');
-    assert.equal(collected.lateReply, true);
-    assert.equal(collected.timedOut, false);
+      // Expired-wait approvals are hidden unless explicitly requested.
+      assert.equal(store.listPendingApprovals().length, 0);
+    } finally {
+      store.dispose();
+    }
+  }));
 
-    const again = store.decideApproval(id, { decision: 'deny' });
-    assert.equal(again.found, true);
-    assert.equal(again.alreadySettled, true);
-    assert.equal(again.entry.status, 'allowed');
-  } finally {
-    store.dispose();
-  }
-});
+test('decideApproval accepts a late decision inside the window and marks lateReply', () =>
+  withKeepAlive(async () => {
+    const store = new BridgeStore({ lateReplyWindowMs: 60_000 });
+    try {
+      const { id, promise } = store.createApproval({ action: 'restart service', timeoutMs: 50 });
+      const timedOut = await promise;
+      assert.equal(timedOut.status, 'expired_wait');
+
+      const res = store.decideApproval(id, { decision: 'allow', reason: 'late ok', responder: 'dsh-late' });
+      assert.equal(res.found, true);
+      assert.equal(res.alreadySettled, false);
+      assert.equal(res.lateReply, true);
+      assert.equal(res.entry.status, 'allowed');
+      assert.equal(res.entry.decision, 'allow');
+      assert.equal(res.entry.lateReply, true);
+
+      const collected = await store.waitForApproval(id, { timeoutMs: 100 });
+      assert.equal(collected.status, 'allowed');
+      assert.equal(collected.decision, 'allow');
+      assert.equal(collected.lateReply, true);
+      assert.equal(collected.timedOut, false);
+
+      const again = store.decideApproval(id, { decision: 'deny' });
+      assert.equal(again.found, true);
+      assert.equal(again.alreadySettled, true);
+      assert.equal(again.entry.status, 'allowed');
+    } finally {
+      store.dispose();
+    }
+  }));
 
 test('markApprovalPrompted hides the item and resetApprovalTimer restarts the TTL', async () => {
   const store = new BridgeStore();

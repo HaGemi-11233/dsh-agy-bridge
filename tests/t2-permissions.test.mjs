@@ -19,11 +19,15 @@ const BRIDGE_CONFIG_DENY = `read_file(${toAgyPermissionPath(
   join(homedir(), '.dsh', 'dsh-agy-bridge.json'),
 )})`;
 
+const WIN = process.platform === 'win32';
+const SAMPLE_CWD = WIN ? 'D:/workspace/demo/x' : '/workspace/demo/x';
+const SAMPLE_ADD_DIR = WIN ? 'E:/other' : '/other';
+
 test('collab: 跨区只读 + 受控写入，且不含 write_file(*) / unsandboxed(*)', () => {
   const settings = parseSettings(
     buildCliPermissionArgs([], true, 'collab', {
-      cwd: 'D:/workspace/demo/x',
-      addDirs: ['E:/other'],
+      cwd: SAMPLE_CWD,
+      addDirs: [SAMPLE_ADD_DIR],
     }),
   );
 
@@ -57,7 +61,7 @@ test('collab: 跨区只读 + 受控写入，且不含 write_file(*) / unsandboxe
 
 test('full: 在 collab 基础上放行 write_file(*)，deny 仍保留', () => {
   const settings = parseSettings(
-    buildCliPermissionArgs([], true, 'full', { cwd: 'D:/workspace/demo/x' }),
+    buildCliPermissionArgs([], true, 'full', { cwd: SAMPLE_CWD }),
   );
 
   assert.equal(settings.allowNonWorkspaceAccess, true);
@@ -68,7 +72,7 @@ test('full: 在 collab 基础上放行 write_file(*)，deny 仍保留', () => {
 
 test('workspace: allowNonWorkspaceAccess === false，不放行全盘读写', () => {
   const settings = parseSettings(
-    buildCliPermissionArgs([], true, 'workspace', { cwd: 'D:/workspace/demo/x' }),
+    buildCliPermissionArgs([], true, 'workspace', { cwd: SAMPLE_CWD }),
   );
 
   assert.equal(settings.allowNonWorkspaceAccess, false);

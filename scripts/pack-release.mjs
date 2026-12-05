@@ -197,7 +197,7 @@ function runTests(repoRoot) {
   const stderr = res.stderr || '';
   if (res.error) return { ok: false, detail: `spawn 错误：${res.error.message}`, stdout, stderr };
   if (res.status !== 0) return { ok: false, detail: `node --test 退出码 ${res.status}`, stdout, stderr };
-  const match = /ℹ pass (\d+)/.exec(stdout);
+  const match = /(?:ℹ|#)\s+pass\s+(\d+)/.exec(stdout);
   return { ok: true, pass: match ? Number(match[1]) : null, files: rels.length, stdout, stderr };
 }
 
