@@ -5,11 +5,11 @@
 **Google Antigravity ↔ DeepSeek Harness 对等双主控混动桥**
 
 不搞多号池 · 不碰违规反代 · 不阉割原生工具链  
-让两个完整的原生 Agent 互相派活，只凭 **1 个正规订阅号** 跑满全天高强度重构。
+双端各自保留完整原生 Agent 循环，仅凭 **1 个正规订阅号** 支撑全天高强度重构。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Runtime Deps: 0](https://img.shields.io/badge/runtime_deps-0-blue.svg)](#系统架构)
-[![Tests: 279 passing](https://img.shields.io/badge/tests-279_passing-brightgreen.svg)](#安装细节与排障)
+[![Tests: 290 passing](https://img.shields.io/badge/tests-290_passing-brightgreen.svg)](#安装细节与排障)
 [![CI](https://github.com/HaGemi-11233/dsh-agy-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/HaGemi-11233/dsh-agy-bridge/actions/workflows/ci.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/HaGemi-11233/dsh-agy-bridge?label=release)](https://github.com/HaGemi-11233/dsh-agy-bridge/releases)
 [![ToS-Safe: Dual Native Loops](https://img.shields.io/badge/ToS--safe-dual_native_loops-informational.svg)](#合规与安全装甲)
@@ -20,17 +20,15 @@
 
 ---
 
-> **同名区分声明**：本仓库由 **[HaGemi-11233](https://github.com/HaGemi-11233)** 维护，定位是「**单账号对等双主控 + `dsh_exec` 零税卸载 + 433B 纯原文换仓**」。GitHub 上存在多个同名或近名的 DSH × AGY 项目（多为 Provider 接入、单向桥或多账号池），**它们与本项目不是同一实现**；认准仓库地址与作者即可。
+> **同名区分声明**：本仓库由 **[HaGemi-11233](https://github.com/HaGemi-11233)** 独立维护。GitHub 上存在多个同名或近名的 DSH × AGY 项目（多为 Provider 接入、单向桥或多账号池），**与本项目并非同一实现**，请以仓库地址与作者为准。
 
 ## 核心定位
 
-**不把 AGY 降级成 Provider，也不做单向拉起——让两个完整原生 Agent 互相派活，只用一个正规订阅号跑满全天高强度重构。**
-
-| 一句话 | 落地机制 |
+| 核心支柱 | 落地机制 |
 |:--|:--|
-| **单账号对等双主控** | DSH 与 AGY 互为 Lead：DSH 侧 `agy_run` 请 AGY 出蓝图；AGY 侧用 9 个原生 MCP 工具把苦力反手甩给 DSH，跑完 `@[Quote]` 一键吸回原文 |
-| **`dsh_exec` 零税卸载** | 把脚本指针交给本机解释器直跑（**0 次 AGY 模型调用**），绕开同类方案最贵的云端 Stage 2/3 风控审计税 |
-| **433B 纯原文换仓** | 满 4 轮自动落盘约 **433 字节纯原文快照**并授权新会话直读，**严禁模型摘要**——从架构上切断二次幻觉 |
+| **单账号对等双主控** | DSH 与 AGY 互为 Lead：DSH 侧用 `agy_run` 请 AGY 出架构与审校；AGY 侧通过 **10 个原生 MCP 工具** 将繁重执行甩给 DSH，完成后用 `@[Quote]` 一键吸回原文 |
+| **`dsh_exec` 零税卸载** | 将脚本指针交由本机解释器直跑（**0 次 AGY 模型调用**），绕开高频 Shell 触发的云端 Stage 2/3 风控审计税 |
+| **433B 纯原文换仓** | 每满 4 轮自动落盘约 **433 字节纯原文快照**并授权新会话直读，**严禁模型改写摘要**，从架构上切断二次幻觉 |
 
 ## 极速一行安装
 
@@ -61,7 +59,7 @@ git clone https://github.com/HaGemi-11233/dsh-agy-bridge.git && node dsh-agy-bri
 ┌──────────────────▼────────────────────────────────────────────────┴──────────────────┐
 │  原生桌面/IDE 循环（架构设计 · UI 审美 · 代码与安全终审）                            │
 │  插件 ~/.gemini/config/plugins/dsh-agy-bridge/                                       │
-│   ├─ MCP Server（9 工具：dsh_exec / dsh_create_session / dsh_ask / dsh_wait / …）    │
+│   ├─ MCP Server（10 工具：dsh_exec / dsh_create_session / dsh_cancel_turn / dsh_wait / …）│
 │   ├─ Rules & Hooks（超 3 文件/150 行自动分流后台；PreToolUse 自放行；PreInvocation 转向）│
 │   └─ 原生侧边栏面板「CLI 会话 (DSH)」（缓存率透视 · 5h/7d 双池进度条 · @[Quote] 一键直引）│
 └──────────────────────── 桌面侧：Google Antigravity (AGY) ────────────────────────────┘
@@ -103,9 +101,7 @@ Google AI 订阅中的 Antigravity 额度，是一个让人又爱又恨的东西
 
   - 随着 Google 更新用户协议、正式向外部 Harness 开放官方 `agy acp`（Agent Client Protocol）标准通道，合规大门彻底敞开。我们也在 v2 砍掉手搓的 `hub` 旧通道，全面切到了官方 **`agy acp` + 原生插件 MCP/Hook** 正门上。
 
-但真正决定插件生死的问题，恰恰从「大家都连上 ACP 之后」才开始：
-
-当各类多 AI 编排器都接上了 `agy acp`，**真正决定插件生死的问题才刚开始**：为什么高强度跑下来，单账号额度依然被迅速烧穿、跨端上下文依然失真、多文件并发依然互相踩踏？
+但当各类多 AI 编排器都接上 `agy acp` 之后，**真正拉开差距的工程问题才刚刚开始**：高强度跑下来，为什么单账号额度依然迅速见底、跨端上下文依然失真、多文件并发依然互相踩踏？
 
 </details>
 
@@ -126,7 +122,7 @@ Google AI 订阅中的 Antigravity 额度，是一个让人又爱又恨的东西
 
 多数外部编排器采用**单向主控**模型：由编排器拉起 AGY、拿完结果就走。当你人正坐在 Antigravity 桌面端（GUI/IDE）里看代码、调界面时，这类编排对你是割裂甚至不可见的。
 
-- **`dsh-agy-bridge` 是真正可逆的双工主控**：你在终端用 DSH 时能调 `agy_run` 请 AGY 出蓝图；**反过来，当你坐在 AGY 桌面端当主控时**，AGY 也能通过 9 个原生 MCP 工具把改 8 个文件、跑 200 条单测的苦力反手甩给后台 DSH，跑完直接在 AGY 右侧原生侧边栏点一下 **`@[Quote]`** 就把结果吸回当前对话做终审。
+- **`dsh-agy-bridge` 是真正可逆的双工主控**：你在终端用 DSH 时能调 `agy_run` 请 AGY 出蓝图；**反过来，当你坐在 AGY 桌面端当主控时**，AGY 也能通过 10 个原生 MCP 工具把改 8 个文件、跑 200 条单测的苦力反手甩给后台 DSH，跑完直接在 AGY 右侧原生侧边栏点一下 **`@[Quote]`** 就把结果吸回当前对话做终审。
 
 ### 3. 「用户需求模型转述（二次幻觉）」 vs 「原文指针直传（433B 零失真交接）」
 
@@ -167,7 +163,7 @@ Google AI 订阅中的 Antigravity 额度，是一个让人又爱又恨的东西
 
 1. **零联网自动路由**：`agy_route` 用 **11 条本地确定性规则**（0 延迟、0 API 开销）先做简单判断——常规改码、跑测试、免费联网检索留本地秒回；复杂规划、安全审计、前端审美才派往 AGY。
 2. **5 分钟内上下文自动续接**：`agy_run` 走常驻 `agy acp` 通道，5 分钟热窗口内追问只发增量（实测输入从冷启动 `24,250` 直降至 **`2,162` token，立省 91%**）。
-3. **静态锁并发施工**：跨十几个文件大改时（如果没有高能力模型规划，或者纯消耗顶配模型额度，简直是噩梦！），先让 AGY 出分块契约，本地调 **`bridge_plan_chunks`** 在动第一个字节前拦下路径冲突、排出串并行波次，再由 DSH 按波次并发落盘。
+3. **静态锁并发施工**：面对横跨十余个文件的重构（纯靠顶配模型逐行改码成本过高，缺少强规划直接并发又极易改乱），先让 AGY 产出分块契约，本地调 **`bridge_plan_chunks`** 在动第一个字节前拦下路径冲突、排出串并行波次，再由 DSH 按波次并发落盘。
 
 ---
 
@@ -182,7 +178,7 @@ Google AI 订阅中的 Antigravity 额度，是一个让人又爱又恨的东西
 | **AGY 内连敲 Shell 命令又卡又费钱**——频繁触发云端 Stage 2/3 审查等待，非 0 退出易吞日志、超时易留孤儿进程 | **`dsh_exec` 零模型调用直跑**：脚本指针直交本机解释器（0 风控税），完整保留报错输出并整树清理超时子孙进程            |
 | **长会话滚雪球 vs 切新会话瞬间失忆**——聊长了每轮重付十万旧 Token；让小模型总结切仓又必出二次幻觉          | **满 4 轮自动纯原文换仓**：落盘 433B 纯原文快照并自动挂载读取权限，斩断上下文膨胀，0 模型摘要失真                    |
 | **多文件并发修改互相覆盖踩踏**——派多个云端子代理既昂贵，又常因路径大小写或先后依赖把仓库改坏              | **`bridge_plan_chunks` 静态防撞锁**：写盘前拦死同名/大小写/斜杠/父子目录重叠与隐式写后读冲突，自动排波次             |
-| **跨端同步提问超时即作废 / 跑偏只能强杀**——阻塞等待一超时答案就丢；长任务偏航只能掐掉重跑白烧几万 Token   | **10 分钟晚到回复无损回收 + `agy_steer` 半途转向**：超时补答同回合照常接回；运行中随时无感注入方向修正               |
+| **跨端同步提问超时即作废 / 跑偏卡死只能干等**——阻塞等待一超时答案就丢；后台长任务偏航或停滞只能硬等满 4 分钟 | **10 分钟晚到回复回收 + 双向中断转向 + 卡死早退**：超时补答同回合接回；`agy_steer` / `dsh_cancel_turn` / `interrupt` 随时改向或中止，`dsh_wait` 检测停滞自动早退 |
 | **全自动怕删库泄密，半自动弹窗点到手软**——新建后台会话总掉进「未分组」列表，改一行代码弹一次审批框        | **三级路径自动归组 + 工作区内免审 + 凭据硬黑名单**：区内零弹窗，跨区沙箱拦，`.ssh / .aws / .dsh` 全档位读写双禁      |
 
 ---
@@ -291,7 +287,7 @@ npm run build:ui
 
 ```bash
 node scripts/doctor.mjs         # 检查环境、软链、回环握手与插件健康度
-npm test                        # 跑全量离线自动化单测（279 项全绿，含 T24 隐私零泄漏门禁）
+npm test                        # 跑全量离线自动化单测（290 项全绿，含 T24 隐私零泄漏门禁）
 node scripts/gate-and-sync.mjs  # 一键执行：单测 → 风控扫描 → 增量同步已安装插件
 ```
 
@@ -311,7 +307,7 @@ node scripts/gate-and-sync.mjs  # 一键执行：单测 → 风控扫描 → 增
 | **低水位自动降档阈值**             | `5h < 35%` 或 `7d < 20%` → 降档 + 琥珀告警            | `ROUTING_QUOTA_THRESHOLDS`，`tests/t11-routing.test.mjs` |
 | **异步晚到回复回收窗口**           | **10 分钟**（实测 5s 超时、8s 作答同回合接回）        | `DEFAULT_LATE_REPLY_WINDOW_MS`，`tests/t9` / `tests/t22` |
 | **核心包第三方运行时依赖**         | **0 个**                                              | `dsh-plugin/package.json`                                |
-| **自动化单测覆盖**                 | **279 项全绿**                                        | `npm test`（含 `t24` 隐私零泄漏门禁）                    |
+| **自动化单测覆盖**                 | **290 项全绿**                                        | `npm test`（含 `t24` 隐私零泄漏门禁）                    |
 | **网络监听暴露面**                 | **仅本机回环 `127.0.0.1`**（带 `Host`/`Origin` 校验） | `dsh-plugin/lib/bridge-server.mjs`                       |
 
 ---
@@ -330,16 +326,17 @@ node scripts/gate-and-sync.mjs  # 一键执行：单测 → 风控扫描 → 增
 | `agy_bridge_status`  | 查看桥健康度、在线通道、进程 PID、实时配额，以及 ESM 代码修改未重启告警。                                         |
 | `bridge_plan_chunks` | 静态校验多文件分块契约，拦截路径冲突与隐式写后读依赖，输出并发波次计划。                                          |
 
-### AGY → DSH（9 个 MCP 工具 + 2 个原生 Hook）
+### AGY → DSH（10 个 MCP 工具 + 2 个原生 Hook）
 
 | 工具 / Hook                    | 作用说明                                                                                                             |
 |:------------------------------ |:-------------------------------------------------------------------------------------------------------------------- |
 | `dsh_exec`                     | **零税执行器**：将脚本文件（`.mjs`/`.ps1`/`.sh`）交由本机解释器直跑，0 次 AGY 模型调用，带进程树回收与完整错误诊断。 |
 | `dsh_create_session`           | 创建并绑定 DSH 会话：三级路径自动归组（告别「未分组」），默认施加工作区内免审（`workspace-write` + `never`）。       |
-| `dsh_send_message`             | 向指定 DSH 会话发送后续指令（支持 `auto` / `steer` / `queue` 模式）。                                                |
+| `dsh_send_message`             | 向指定 DSH 会话发送后续指令（支持 `auto` / `steer` / `queue`）；传 `interrupt: true` 先中止运行中回合再投递（不支持取消时优雅降级为 `steer`）。 |
+| `dsh_cancel_turn`              | 主动中止指定 DSH 会话当前运行中的回合（能力探测宿主 `sessionController.cancel`，不支持时返回 `501 / CANCEL_UNSUPPORTED`）。 |
 | `dsh_context`                  | 按需增量读取 DSH 会话上下文（支持 `sinceSeq` 游标与角色过滤，避免全量拉取撑爆窗口）。                                |
 | `dsh_ask` / `dsh_approve`      | 向 DSH 发起阻塞式追问或敏感操作审批（可唤醒空闲会话，超时自动转入 10 分钟晚到回收窗）。                              |
-| `dsh_wait`                     | 等待 DSH 回合完成并直接取回新增回复，或凭 `ask_*` / `apr_*` 回收超时晚到的答复。                                     |
+| `dsh_wait`                     | 等待 DSH 回合完成并取回新增回复，或凭 `ask_*` / `apr_*` 回收晚到答复；内置 `stallTimeoutSec`（默认 90s，`0` 禁用）卡死早退检测，停滞超阈值返回 `status: "stalled"`。 |
 | `dsh_notify`                   | 向 DSH 非阻塞推送里程碑进度或产物路径。                                                                              |
 | `dsh_cli_sessions`             | 驱动 Antigravity 侧边栏「CLI 会话 (DSH)」原生面板，浏览历史、经济性指标与一键引用。                                  |
 | `PreToolUse` / `PreInvocation` | 原生插件 Hook：仅自动放行桥自身 MCP 工具调用，并在回合间隙无感注入 DSH 转向指令。                                    |
