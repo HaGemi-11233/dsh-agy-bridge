@@ -779,6 +779,122 @@ details.fold pre {
   font-size: 11px;
 }
 
+/* ---------------------------------------------------------------------------
+   P1 侧栏清爽化：只读回放标 / DSH 后台执行标 / 轮次过程折叠 / 轻量 markdown。
+   一律走主题 CSS 变量，深色与浅色主题下不再单独覆盖。
+--------------------------------------------------------------------------- */
+.badge.readonly-badge {
+  background: var(--color-background-tertiary, rgba(128, 134, 150, 0.16));
+  color: var(--color-text-secondary, #a7b0c0);
+  border: 1px dashed var(--color-border-primary, rgba(128, 134, 150, 0.4));
+  font-weight: 400;
+}
+
+.badge.dsh-offload-badge {
+  background: rgba(45, 212, 191, 0.14);
+  color: #2dd4bf;
+  border: 1px solid rgba(45, 212, 191, 0.4);
+}
+
+/* 轮次内所有过程步骤收拢成一条折叠条，默认收起，只留一行摘要。 */
+details.process-fold {
+  padding: 4px 8px;
+}
+
+details.process-fold > summary {
+  color: var(--color-text-secondary, #9aa3b2);
+  font-size: 11.5px;
+}
+
+details.process-fold > .process-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 0 2px;
+}
+
+.process-fold .process-note {
+  white-space: normal;
+  font-size: 11.5px;
+  padding: 4px 8px;
+}
+
+/* 轻量 markdown 正文：改为块排版，覆盖 .msg-block 的 pre-wrap。 */
+.md-body {
+  white-space: normal;
+}
+
+.md-body > *:first-child {
+  margin-top: 0;
+}
+
+.md-body > *:last-child {
+  margin-bottom: 0;
+}
+
+.md-body p {
+  margin: 0 0 6px;
+}
+
+.md-body h3,
+.md-body h4,
+.md-body h5,
+.md-body h6 {
+  margin: 10px 0 6px;
+  font-size: 12.5px;
+  line-height: 1.35;
+  font-weight: 650;
+}
+
+.md-body h3 {
+  font-size: 13.5px;
+}
+
+.md-body ul,
+.md-body ol {
+  margin: 0 0 6px;
+  padding-left: 20px;
+}
+
+.md-body li {
+  margin: 0;
+}
+
+.md-body li + li {
+  margin-top: 3px;
+}
+
+.md-body strong {
+  font-weight: 650;
+}
+
+.md-body .md-code {
+  margin: 6px 0;
+  padding: 8px;
+  border-radius: 6px;
+  overflow-x: auto;
+  background: var(--color-background-tertiary, rgba(128, 134, 150, 0.14));
+  border: 1px solid var(--color-border-primary, rgba(128, 134, 150, 0.22));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre;
+}
+
+.md-body .md-code code {
+  padding: 0;
+  background: none;
+  font-size: inherit;
+}
+
+.md-body .md-inline {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--color-background-tertiary, rgba(128, 134, 150, 0.18));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+}
+
 .composer {
   border-top: 1px solid var(--color-border-primary, rgba(128, 134, 150, 0.25));
   padding: 8px 12px;

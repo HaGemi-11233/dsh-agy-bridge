@@ -1268,18 +1268,26 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
   async function buildContext({
     sessionId = '',
-    limit = 8,
+    limit,
     sinceSeq,
     roles,
     includeSystem = false,
     includeMeta,
     includeSubagents = false,
-    maxTextChars = 4000,
+    maxTextChars,
+    compact,
   } = {}) {
     const trimmedSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
     const wantMeta = parseBoolParam(includeMeta, !trimmedSessionId);
     const wantSubagents = parseBoolParam(includeSubagents, false);
     const wantSystem = parseBoolParam(includeSystem, false);
+    // P0: discovery mode (no sessionId) returns a compact payload by default; incremental mode or an
+    // explicit compact=false keeps the legacy payload and defaults (limit 8, maxTextChars 4000).
+    const compactDiscovery = !trimmedSessionId && parseBoolParam(compact, true);
+    const hasExplicitLimit = limit !== undefined && limit !== null && limit !== '';
+    const hasExplicitMaxTextChars = maxTextChars !== undefined && maxTextChars !== null && maxTextChars !== '';
+    const effectiveLimit = hasExplicitLimit ? limit : compactDiscovery ? 3 : 8;
+    const effectiveMaxTextChars = hasExplicitMaxTextChars ? maxTextChars : compactDiscovery ? 600 : 4000;
     const workspaceRegistry = getService(ctx, 'workspaceRegistry');
     const sessionQuery = getService(ctx, 'sessionQuery');
     const agents = getService(ctx, 'agents');
@@ -1287,9 +1295,12 @@ export async function startBridgeServer(ctx, store, config = {}) {
     let workspaces = [];
     let sessions = [];
     let liveAgents = [];
+    let totalSessions;
 
     if (wantMeta || !trimmedSessionId) {
-      sessions = await listSessionsRaw({ includeSubagents: wantSubagents });
+      const allSessions = await listSessionsRaw({ includeSubagents: wantSubagents });
+      sessions = compactDiscovery ? allSessions.slice(0, 8) : allSessions;
+      if (compactDiscovery) totalSessions = allSessions.length;
     }
 
     if (wantMeta) {
@@ -1328,11 +1339,11 @@ export async function startBridgeServer(ctx, store, config = {}) {
       try {
         const data = await sessionQuery.readSession(targetSessionId);
         const summarized = summarizeSessionEvents(data?.events, {
-          limit,
+          limit: effectiveLimit,
           sinceSeq,
           roles,
           includeSystem: wantSystem,
-          maxTextChars,
+          maxTextChars: effectiveMaxTextChars,
         });
         recentMessages = summarized.messages;
         lastSeq = summarized.lastSeq;
@@ -1354,10 +1365,11 @@ export async function startBridgeServer(ctx, store, config = {}) {
         ...base,
         workspaces,
         sessions,
+        ...(totalSessions !== undefined ? { totalSessions } : {}),
         liveAgents,
         pendingAsks: store.listPendingAsks({ includeExpiredWait: true }),
         pendingApprovals: store.listPendingApprovals(),
-        recentNotifications: store.listNotifications({ limit: 10 }),
+        recentNotifications: store.listNotifications({ limit: compactDiscovery ? 5 : 10 }),
       };
     }
 
@@ -1433,6 +1445,27 @@ export async function startBridgeServer(ctx, store, config = {}) {
     const wantSystem = parseBoolParam(includeSystem, false);
     const startedAt = Date.now();
 
+    // ── 等待收口 ──
+    // 正向委派（AGY → DSH）的经济性入账：只记聚合/元数据，**严禁落任何消息原文**。
+    // 审计属于旁路，写失败绝不影响等待结果；返回体结构与旧版 100% 一致。
+    const finishWait = (payload) => {
+      try {
+        const waited = Array.isArray(payload?.messages) ? payload.messages : [];
+        store.recordAudit({
+          type: 'dsh_wait',
+          sessionId: targetId,
+          status: String(payload?.status || ''),
+          elapsedSec: Number(payload?.elapsedSec || 0),
+          messageCount: waited.length,
+          omittedIntermediateCount: Number(payload?.omittedIntermediateCount || 0),
+          returnedChars: waited.reduce((sum, msg) => sum + String(msg?.text || '').length, 0),
+        });
+      } catch {
+        /* 审计是旁路，失败不打断等待 */
+      }
+      return payload;
+    };
+
     // ── 卡死早退（stall early-exit）──
     // 语义：会话仍在 running、但「没有任何活动迹象」持续 stallTimeoutSec 就提前返回，
     // 免得 AGY 侧被一个假死回合拖到 timeoutSec 才拿到结果。
@@ -1495,7 +1528,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
     const initialDelta = await readLatest(baselineSeq);
     if (!initialRunning && initialDelta.messages.length > 0) {
-      return {
+      return finishWait({
         ok: true,
         status: 'completed',
         sessionId: targetId,
@@ -1503,7 +1536,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
         lastSeq: initialDelta.lastSeq,
         elapsedSec: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
         ...withMessagesMode(initialDelta.messages),
-      };
+      });
     }
 
     return await new Promise((resolve) => {
@@ -1521,7 +1554,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
         clearInterval(seqTimer);
         clearTimeout(timeoutTimer);
         unsub();
-        resolve(payload);
+        resolve(finishWait(payload));
       };
 
       const checkNow = async (hintRunning) => {
@@ -1955,6 +1988,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
           includeMeta: args.includeMeta,
           includeSubagents: args.includeSubagents,
           maxTextChars: args.maxTextChars,
+          compact: args.compact,
         });
       case 'dsh_notify': {
         const title = String(args.title || '').trim();
@@ -2291,6 +2325,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
         const includeMeta = url.searchParams.get('includeMeta');
         const includeSubagents = url.searchParams.get('includeSubagents');
         const maxTextChars = url.searchParams.get('maxTextChars');
+        const compact = url.searchParams.get('compact');
         return sendJson(
           res,
           200,
@@ -2303,6 +2338,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
             includeMeta: includeMeta !== null ? includeMeta : undefined,
             includeSubagents: includeSubagents !== null ? includeSubagents : undefined,
             maxTextChars: maxTextChars !== null && maxTextChars !== '' ? Number(maxTextChars) : undefined,
+            compact,
           }),
         );
       }

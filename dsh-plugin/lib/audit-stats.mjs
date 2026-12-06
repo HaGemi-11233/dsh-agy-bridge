@@ -210,6 +210,26 @@ export function summarizeBridgeAudit({
     (event) => String(event.code || '') === 'EXEC_TIMEOUT',
   ).length;
 
+  // ---- forward delegation (AGY → DSH：create_dsh_session / dsh_wait) ----
+  // 与 agy_run 同口径：只做聚合数字。dsh_wait 事件本身不含消息原文，这里也只按数字求和。
+  const createSessions = events.filter((event) => event.type === 'create_dsh_session');
+  const dshWaits = events.filter((event) => event.type === 'dsh_wait');
+  const completedCount = dshWaits.filter(
+    (event) => String(event.status || '') === 'completed',
+  ).length;
+  const stillRunningCount = dshWaits.filter(
+    (event) => String(event.status || '') === 'still_running',
+  ).length;
+  const stalledCount = dshWaits.filter((event) => String(event.status || '') === 'stalled').length;
+  const totalElapsedSec = round4(
+    dshWaits.reduce((sum, event) => sum + toNumber(event.elapsedSec), 0),
+  );
+  const omittedIntermediateCount = dshWaits.reduce(
+    (sum, event) => sum + toNumber(event.omittedIntermediateCount),
+    0,
+  );
+  const totalReturnedChars = dshWaits.reduce((sum, event) => sum + toNumber(event.returnedChars), 0);
+
   return {
     windowMs: window,
     windowStart,
@@ -253,6 +273,17 @@ export function summarizeBridgeAudit({
       dshExecTimeoutCount: execTimeoutCount,
       execToAgyRatio: ratio(execRuns.length, agyRuns.length),
     },
+    forwardDelegation: {
+      dshSessionCount: createSessions.length,
+      dshWaitCount: dshWaits.length,
+      completedCount,
+      stillRunningCount,
+      stalledCount,
+      totalElapsedSec,
+      avgElapsedSec: ratio(totalElapsedSec, dshWaits.length),
+      omittedIntermediateCount,
+      totalReturnedChars,
+    },
   };
 }
 
@@ -261,11 +292,18 @@ export function formatBridgeStatsLine(stats) {
   if (!stats || !stats.agyRun) return '';
   const { agyRun, tokens, delegation } = stats;
   const pct = (value) => `${Math.round((Number(value) || 0) * 100)}%`;
-  return [
+  const fd = stats.forwardDelegation;
+  const parts = [
     `近窗 agy_run ${agyRun.total} 次（失败 ${pct(agyRun.failureRate)}）`,
     `续接 ${pct(agyRun.resumeRate)}`,
     `缓存命中 ${pct(tokens.cacheHitRate)}`,
     `重试挽回 ${agyRun.retryRecoveredCount}`,
     `dsh_exec/agy_run ${delegation.execToAgyRatio}`,
-  ].join(' · ');
+  ];
+  if (fd && (fd.dshSessionCount > 0 || fd.dshWaitCount > 0)) {
+    parts.push(
+      `正向委派 ${fd.dshSessionCount} 会话/${fd.dshWaitCount} 等待（完工 ${fd.completedCount}）`,
+    );
+  }
+  return parts.join(' · ');
 }

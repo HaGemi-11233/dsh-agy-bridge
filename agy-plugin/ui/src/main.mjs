@@ -270,6 +270,146 @@ function escHtml(s) {
     .replace(/'/g, '&#39;');
 }
 
+// 二次轻量标签清理：旧缓存里的 userText 可能还带着系统信封，直出前再剥一遍。
+function stripUiEnvelopeText(raw) {
+  return String(raw ?? '')
+    .replace(/The following is a\s*<SYSTEM_MESSAGE>[\s\S]*?pay attention to\./gi, '')
+    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, '')
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '')
+    .replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/gi, '')
+    .replace(/<EPHEMERAL_MESSAGE>[\s\S]*?<\/EPHEMERAL_MESSAGE>/gi, '')
+    .replace(
+      /<\/?(?:USER_REQUEST|SYSTEM_MESSAGE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT_SUMMARY|EPHEMERAL_MESSAGE)>/gi,
+      '',
+    )
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+// 行内 markdown：先整体转义，再插入我们自己的标签，因此不会把正文里的 HTML 当结构渲染。
+function inlineMarkdown(s) {
+  return escHtml(s)
+    .replace(/`([^`]+)`/g, '<code class="md-inline">$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+}
+
+function renderMarkdownProse(prose) {
+  const lines = String(prose ?? '').split('\n');
+  const blocks = [];
+  let para = [];
+  let list = null;
+  const flushPara = () => {
+    if (para.length) {
+      blocks.push(`<p>${para.map(inlineMarkdown).join('<br>')}</p>`);
+      para = [];
+    }
+  };
+  const flushList = () => {
+    if (list) {
+      blocks.push(`<${list.tag}>${list.items.map((t) => `<li>${inlineMarkdown(t)}</li>`).join('')}</${list.tag}>`);
+      list = null;
+    }
+  };
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\s+$/, '');
+    if (!line.trim()) {
+      flushPara();
+      flushList();
+      continue;
+    }
+    const heading = /^(#{1,3})\s+(.*)$/.exec(line);
+    if (heading) {
+      flushPara();
+      flushList();
+      // 页面标题已占 h1/h2，正文标题整体下沉两级，避免层级倒挂。
+      const lvl = Math.min(6, heading[1].length + 2);
+      blocks.push(`<h${lvl}>${inlineMarkdown(heading[2])}</h${lvl}>`);
+      continue;
+    }
+    const ul = /^\s*[-*+]\s+(.*)$/.exec(line);
+    if (ul) {
+      flushPara();
+      if (!list || list.tag !== 'ul') {
+        flushList();
+        list = { tag: 'ul', items: [] };
+      }
+      list.items.push(ul[1]);
+      continue;
+    }
+    const ol = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+    if (ol) {
+      flushPara();
+      if (!list || list.tag !== 'ol') {
+        flushList();
+        list = { tag: 'ol', items: [] };
+      }
+      list.items.push(ol[1]);
+      continue;
+    }
+    if (list) {
+      list.items[list.items.length - 1] += ` ${line.trim()}`;
+      continue;
+    }
+    para.push(line);
+  }
+  flushPara();
+  flushList();
+  return blocks.join('');
+}
+
+// 轻量安全 markdown：只支持围栏代码块 / 行内代码 / 加粗 / 标题 / 列表 / 段落换行。
+function renderSimpleMarkdown(raw) {
+  const src = String(raw ?? '').replace(/\r\n/g, '\n');
+  if (!src.trim()) return '';
+  const fenceRe = /```([^\n`]*)\n?([\s\S]*?)```/g;
+  let html = '';
+  let last = 0;
+  let m;
+  while ((m = fenceRe.exec(src)) !== null) {
+    html += renderMarkdownProse(src.slice(last, m.index));
+    html += `<pre class="md-code"><code>${escHtml(m[2].replace(/\n$/, ''))}</code></pre>`;
+    last = m.index + m[0].length;
+  }
+  const tail = src.slice(last);
+  const openFence = tail.indexOf('```');
+  if (openFence >= 0) {
+    // 未闭合围栏：剩下的整段当代码，避免正文里漏出反引号。
+    html += renderMarkdownProse(tail.slice(0, openFence));
+    html += `<pre class="md-code"><code>${escHtml(tail.slice(openFence + 3).replace(/^[^\n]*\n/, ''))}</code></pre>`;
+  } else {
+    html += renderMarkdownProse(tail);
+  }
+  return html;
+}
+
+const DSH_OFFLOAD_HINT_RE = /dsh_create_session|dsh_exec|dsh_wait|dsh_send_message/;
+
+function shortToolName(name) {
+  const raw = String(name || 'tool');
+  const tail = raw.split('/').pop();
+  return tail || raw;
+}
+
+function formatToolBreakdown(toolCalls) {
+  const order = [];
+  const counts = new Map();
+  for (const tc of Array.isArray(toolCalls) ? toolCalls : []) {
+    const name = shortToolName((tc && (tc.displayName || tc.name)) || 'tool');
+    if (!counts.has(name)) {
+      counts.set(name, 0);
+      order.push(name);
+    }
+    counts.set(name, counts.get(name) + 1);
+  }
+  return order.map((n) => `${escHtml(n)} ×${counts.get(n)}`).join(', ');
+}
+
+function shortText(text, max) {
+  const s = String(text ?? '');
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
 function formatTime(iso) {
   if (!iso) return '';
   try {
@@ -978,7 +1118,7 @@ function renderDetail() {
     const turns = Array.isArray(sess.turns) ? sess.turns : [];
     const lastElapsed = turns.length ? Number(turns[turns.length - 1]?.elapsedMs) : NaN;
     const usageLine = `<div class="session-card-meta" style="margin-top:2px;">
-              <span>Token: in ${inp} / out ${outp} / cache ${cr}</span>
+              <span>AGY 历史消耗: in ${inp} / out ${outp} / cache ${cr}</span>
               <span>缓存命中 ${hitPct}</span>
               ${Number.isFinite(lastElapsed) ? `<span>本轮 ${(lastElapsed / 1000).toFixed(1)}s</span>` : ''}
             </div>`;
@@ -987,7 +1127,8 @@ function renderDetail() {
           <div style="min-width:0;">
             <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(sess.title)}</div>
             <div class="session-card-meta">
-              ${sess.model ? `<span class="badge accent">${escHtml(sess.model)}</span>` : ''}
+              ${sess.model ? `<span class="badge accent">AGY 回放 · ${escHtml(sess.model)}</span>` : ''}
+              <span class="badge readonly-badge" title="本地 transcript.jsonl 只读回放，打开与刷新不消耗任何模型额度">只读 · 不计费</span>
               ${channelBadgeHtml(sess)}
               ${downgradedBadgeHtml(sess)}
               ${sess.workspace ? `<span>${escHtml(sess.workspace)}</span>` : ''}
@@ -1096,47 +1237,103 @@ function buildTurnBlocks(sess) {
 
   return buckets
     .map((b) => {
-      const inner = b.items
-        .map((it) => {
-          if (it.kind === 'user') {
-            return `<div class="msg-block msg-user">${escHtml(it.text)}</div>`;
-          }
-          if (it.kind === 'error') {
-            return `<div class="msg-block msg-error">${escHtml(it.text)}</div>`;
-          }
-          if (it.kind === 'tool_output') {
-            return `<details class="fold"><summary>📄 工具输出 (step ${it.stepIndex})</summary><pre>${escHtml(it.text)}</pre></details>`;
-          }
-          if (it.kind === 'assistant') {
-            const blocks = [];
-            if (it.thinking) {
-              blocks.push(
-                `<details class="fold"><summary>💭 Thinking</summary><pre>${escHtml(it.thinking)}</pre></details>`,
-              );
-            }
-            if (Array.isArray(it.toolCalls) && it.toolCalls.length > 0) {
-              const summary = it.toolCalls.map((t) => t.displayName).join(', ');
-              const body = JSON.stringify(it.toolCalls, null, 2);
-              blocks.push(
-                `<details class="fold"><summary>🔧 调用工具: ${escHtml(summary)}</summary><pre>${escHtml(body)}</pre></details>`,
-              );
-            }
-            if (it.text) {
-              blocks.push(`<div class="msg-block msg-assistant">${escHtml(it.text)}</div>`);
-            }
-            return blocks.join('');
-          }
-          return '';
-        })
-        .join('');
+      const turn = b.turn || {};
+      const toolCallsFlat = [];
+      for (const it of b.items) {
+        if (it.kind === 'assistant' && Array.isArray(it.toolCalls)) toolCallsFlat.push(...it.toolCalls);
+      }
+
+      // 本轮最终回答 = 最后一条带正文的助手消息；更早的助手正文算过程说明。
+      let finalIdx = -1;
+      b.items.forEach((it, i) => {
+        if (it.kind === 'assistant' && it.text) finalIdx = i;
+      });
+
+      const hitDshOffload =
+        Boolean(turn.hasDshOffload) ||
+        toolCallsFlat.some((tc) =>
+          DSH_OFFLOAD_HINT_RE.test(String((tc && (tc.displayName || tc.name)) || '')),
+        );
+
+      const userParts = [];
+      const errorParts = [];
+      const finalParts = [];
+      const processParts = [];
+      let thinkingBlocks = 0;
+
+      b.items.forEach((it, i) => {
+        if (it.kind === 'user') {
+          userParts.push(`<div class="msg-block msg-user">${escHtml(stripUiEnvelopeText(it.text))}</div>`);
+          return;
+        }
+        if (it.kind === 'error') {
+          errorParts.push(`<div class="msg-block msg-error">${escHtml(it.text)}</div>`);
+          return;
+        }
+        if (it.kind === 'tool_output') {
+          processParts.push(
+            `<details class="fold"><summary>📄 工具输出 (step ${it.stepIndex})</summary><pre>${escHtml(shortText(it.text, 1200))}</pre></details>`,
+          );
+          return;
+        }
+        if (it.kind !== 'assistant') return;
+        if (i === finalIdx) {
+          finalParts.push(`<div class="msg-block msg-assistant md-body">${renderSimpleMarkdown(it.text)}</div>`);
+          return;
+        }
+        if (it.thinking) {
+          thinkingBlocks += 1;
+          processParts.push(
+            `<details class="fold"><summary>💭 思考过程 (step ${it.stepIndex})</summary><pre>${escHtml(it.thinking)}</pre></details>`,
+          );
+        }
+        if (Array.isArray(it.toolCalls) && it.toolCalls.length > 0) {
+          const summary = it.toolCalls.map((t) => shortToolName(t.displayName || t.name)).join(', ');
+          processParts.push(
+            `<details class="fold"><summary>🔧 调用工具: ${escHtml(summary)} (step ${it.stepIndex})</summary><pre>${escHtml(JSON.stringify(it.toolCalls, null, 2))}</pre></details>`,
+          );
+        }
+        if (it.text) {
+          processParts.push(
+            `<div class="msg-block msg-assistant md-body process-note">${renderSimpleMarkdown(it.text)}</div>`,
+          );
+        }
+      });
+
+      const toolCount = toolCallsFlat.length;
+      const tokenDelta = Number(turn.inputTokens || 0);
+      const tokenSuffix =
+        Number.isFinite(tokenDelta) && tokenDelta > 0
+          ? ` · +${tokenDelta >= 1000 ? `${(tokenDelta / 1000).toFixed(1)}k` : String(tokenDelta)} tok`
+          : '';
+      let foldSummary;
+      if (toolCount > 0) {
+        foldSummary = `🔧 ${toolCount} 次工具调用（${formatToolBreakdown(toolCallsFlat)}）${tokenSuffix}`;
+      } else if (thinkingBlocks > 0) {
+        foldSummary = `💭 思考过程${tokenSuffix}`;
+      } else {
+        foldSummary = `⚙ 过程明细${tokenSuffix}`;
+      }
+
+      const processFold = processParts.length
+        ? `<details class="fold process-fold"><summary>${foldSummary}</summary><div class="process-body">${processParts.join('')}</div></details>`
+        : '';
 
       return `
         <div class="turn-card">
           <div class="turn-header">
-            <span>第 ${b.turn.index} 轮 · ${formatTime(b.turn.createdAt)}</span>
-            <button type="button" class="btn btn-sm" data-quote-turn="${b.turn.index}">+ @[Quote] 此轮</button>
+            <span>第 ${turn.index} 轮 · ${formatTime(turn.createdAt)}</span>
+            ${
+              hitDshOffload
+                ? '<span class="badge dsh-offload-badge" title="该轮把执行交给了 DSH 本机后台（dsh_exec / dsh_wait / dsh_create_session），不消耗 Gemini 额度">DSH 后台执行 · 免 Gemini 额度</span>'
+                : ''
+            }
+            <button type="button" class="btn btn-sm" data-quote-turn="${turn.index}">+ @[Quote] 此轮</button>
           </div>
-          ${inner}
+          ${userParts.join('')}
+          ${processFold}
+          ${errorParts.join('')}
+          ${finalParts.join('')}
         </div>
       `;
     })

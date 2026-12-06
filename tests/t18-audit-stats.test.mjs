@@ -189,3 +189,74 @@ test('t18-6 formatBridgeStatsLine 只出聚合数字', () => {
     assert.doesNotMatch(line, /\.jsonl/, '摘要不得泄露路径');
   });
 });
+
+test('t18-7 正向委派 create_dsh_session 与 dsh_wait 聚合统计', () => {
+  const SECRET = 'LEAK_这段原文不得出现在聚合结果里';
+  return withAuditFile(
+    [
+      // 两次 DSH 会话创建（正向委派入口）
+      at(-1 * HOUR, { type: 'create_dsh_session', sessionId: 'sess-1', title: SECRET }),
+      at(-2 * HOUR, { type: 'create_dsh_session', sessionId: 'sess-2', title: '第二会话' }),
+      // 三次等待：完工 / 续等 / 卡死
+      at(-1 * HOUR, {
+        type: 'dsh_wait',
+        sessionId: 'sess-1',
+        status: 'completed',
+        elapsedSec: 1.5,
+        messageCount: 1,
+        omittedIntermediateCount: 2,
+        returnedChars: 40,
+        textPreview: SECRET,
+      }),
+      at(-1 * HOUR, {
+        type: 'dsh_wait',
+        sessionId: 'sess-1',
+        status: 'still_running',
+        elapsedSec: 2.25,
+        messageCount: 2,
+        omittedIntermediateCount: 0,
+        returnedChars: 10,
+      }),
+      at(-1 * HOUR, {
+        type: 'dsh_wait',
+        sessionId: 'sess-2',
+        status: 'stalled',
+        elapsedSec: 0.5,
+        messageCount: 1,
+        omittedIntermediateCount: 1,
+        returnedChars: 30,
+      }),
+      // 窗口外：不得计入
+      at(-30 * HOUR, { type: 'dsh_wait', status: 'completed', elapsedSec: 100, returnedChars: 999 }),
+      at(-30 * HOUR, { type: 'create_dsh_session', sessionId: 'sess-old' }),
+      // 无关事件不得污染统计
+      at(-1 * HOUR, { type: 'prompt_dsh', mode: 'steer' }),
+    ],
+    ({ auditFile }) => {
+      const stats = summarizeBridgeAudit({ auditFile, windowMs: 24 * HOUR, now: NOW });
+      const fd = stats.forwardDelegation;
+
+      assert.equal(fd.dshSessionCount, 2);
+      assert.equal(fd.dshWaitCount, 3, '窗口外那次等待不算');
+      assert.equal(fd.completedCount, 1);
+      assert.equal(fd.stillRunningCount, 1);
+      assert.equal(fd.stalledCount, 1);
+      assert.equal(fd.totalElapsedSec, 4.25, '1.5 + 2.25 + 0.5');
+      assert.equal(fd.avgElapsedSec, 1.4167, '4.25 / 3');
+      assert.equal(fd.omittedIntermediateCount, 3, '2 + 0 + 1');
+      assert.equal(fd.totalReturnedChars, 80, '40 + 10 + 30');
+
+      // 原有口径必须保持不变
+      assert.equal(stats.agyRun.total, 0);
+      assert.equal(stats.delegation.dshExecCount, 0);
+
+      const line = formatBridgeStatsLine(stats);
+      assert.match(line, /正向委派 2 会话\/3 等待（完工 1）/);
+      assert.match(line, /agy_run 0 次/, '原有片段必须保留');
+
+      // 聚合结果与摘要行都不得回吐任何原文
+      assert.doesNotMatch(line, /LEAK/, '摘要不得泄露原文');
+      assert.ok(!JSON.stringify(stats).includes('LEAK'), '统计结果不得含原文');
+    },
+  );
+});

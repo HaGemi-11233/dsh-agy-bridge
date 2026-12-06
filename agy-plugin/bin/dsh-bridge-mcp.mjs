@@ -39,38 +39,34 @@ function readAppHtml() {
 const TOOLS = [
   {
     name: 'dsh_context',
-    description:
-      'Read DSH context. Without sessionId (discovery mode), returns workspaces, main sessions, and recent messages; with sessionId (incremental mode), omits static metadata by default and supports sinceSeq/roles filtering.',
+    description: 'Read DSH context. No sessionId: discovery; else incremental.',
     inputSchema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string', description: 'Optional DSH session ID.' },
-        limit: { type: 'number', description: 'Max recent messages (default 8, max 50).' },
-        sinceSeq: { type: 'number', description: 'Only return messages with seq > sinceSeq.' },
+        sessionId: { type: 'string' },
+        limit: { type: 'number', description: 'Max recent msgs (def 8, max 50; compact 3).' },
+        sinceSeq: { type: 'number' },
         roles: {
           type: 'array',
           items: { type: 'string', enum: ['user', 'assistant'] },
-          description: 'Optional role filter, e.g. ["assistant"].',
         },
-        includeSystem: { type: 'boolean', description: 'Include DSH framework system-reminder/discipline noise (default false).' },
-        includeMeta: {
-          type: 'boolean',
-          description: 'Include workspaces/sessions/liveAgents/notifications (default true without sessionId, false with sessionId).',
-        },
-        includeSubagents: { type: 'boolean', description: 'Include subagent sessions in sessions list (default false).' },
-        maxTextChars: { type: 'number', description: 'Max chars per message text (200-50000, default 4000).' },
+        includeSystem: { type: 'boolean', description: 'Include system noise (def false).' },
+        includeMeta: { type: 'boolean', description: 'Include meta (def true without sessionId).' },
+        includeSubagents: { type: 'boolean', description: 'Include subagents (def false).' },
+        maxTextChars: { type: 'number', description: 'Max chars/msg (200-50000; def 4000, compact 600).' },
+        compact: { type: 'boolean', description: 'Compact discovery payload (default true when no sessionId).' },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'dsh_notify',
-    description: 'Send a non-blocking progress notification or artifact update to DSH.',
+    description: 'Non-blocking progress/artifact notification.',
     inputSchema: {
       type: 'object',
       properties: {
-        title: { type: 'string', description: 'Short notification title.' },
-        message: { type: 'string', description: 'Notification message.' },
+        title: { type: 'string' },
+        message: { type: 'string' },
         kind: { type: 'string', description: 'info | progress | done | error | artifact' },
         conversationId: { type: 'string' },
         sessionId: { type: 'string' },
@@ -82,18 +78,18 @@ const TOOLS = [
   },
   {
     name: 'dsh_ask',
-    description: 'Ask DSH a question and wait for DSH to reply via agy_bridge_reply.',
+    description: 'Ask DSH; reply via agy_bridge_reply.',
     inputSchema: {
       type: 'object',
       properties: {
-        question: { type: 'string', description: 'Question for DSH.' },
+        question: { type: 'string' },
         options: { type: 'array', items: { type: 'string' } },
         context: { type: 'string' },
         conversationId: { type: 'string' },
         sessionId: { type: 'string' },
-        promptSession: { type: 'boolean', description: 'Also nudge DSH session via sessionController.prompt.' },
-        wait: { type: 'boolean', description: 'Block until answered or timed out (default true).' },
-        timeoutSec: { type: 'number', description: 'Timeout in seconds (1-300, default 240).' },
+        promptSession: { type: 'boolean', description: 'Nudge DSH (controller.prompt).' },
+        wait: { type: 'boolean', description: 'Block until answered (def true).' },
+        timeoutSec: { type: 'number', description: 'Seconds (1-300, def 240).' },
       },
       required: ['question'],
       additionalProperties: false,
@@ -101,21 +97,18 @@ const TOOLS = [
   },
   {
     name: 'dsh_approve',
-    description: 'Request an approval decision (allow/deny) from DSH before a sensitive action.',
+    description: 'Request allow/deny before sensitive action.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', description: 'Action requiring approval.' },
+        action: { type: 'string' },
         detail: { type: 'string' },
         risk: { type: 'string', description: 'low | medium | high' },
         conversationId: { type: 'string' },
         sessionId: { type: 'string' },
-        promptSession: {
-          type: 'boolean',
-          description: 'Wake the target DSH session via sessionController.prompt (default true).',
-        },
-        wait: { type: 'boolean', description: 'Block until decided (default true); false returns immediately.' },
-        timeoutSec: { type: 'number', description: 'Timeout in seconds (1-300, default 240).' },
+        promptSession: { type: 'boolean', description: 'Wake via sessionController.prompt (def true).' },
+        wait: { type: 'boolean', description: 'Block until decided (def true).' },
+        timeoutSec: { type: 'number', description: 'Seconds (1-300, def 240).' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -123,55 +116,30 @@ const TOOLS = [
   },
   {
     name: 'dsh_create_session',
-    description:
-      'Create a new DSH session (optionally in a workspace or cwd), set its title, bind the current AGY conversation, and optionally prompt + wait for the first turn.',
+    description: 'Create DSH session (optional workspace/cwd), title, bind AGY conversation, optionally prompt + wait.',
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceId: {
-          type: 'string',
-          description:
-            'Optional DSH workspace ID (from dsh_context.workspaces). Exclusive with cwd; if omitted and cwd matches a registered workspace, auto-attaches to that workspace.',
-        },
-        cwd: { type: 'string', description: 'Optional working directory path for the new DSH session.' },
-        title: { type: 'string', description: 'Optional session title applied via sessionController.rename.' },
-        agentPreset: { type: 'string', description: 'Optional DSH agent preset name.' },
-        permissionMode: {
-          type: 'string',
-          description:
-            "Optional permission preset applied after creation (e.g. 'workspace-write', 'danger-full-access'). 'inherit' keeps the current preset; omitted falls back to the bridge config defaultSessionPermissionMode (workspace-write).",
-        },
+        workspaceId: { type: 'string', description: 'Exclusive with cwd.' },
+        cwd: { type: 'string' },
+        title: { type: 'string' },
+        agentPreset: { type: 'string' },
+        permissionMode: { type: 'string', description: "'inherit' keeps; def workspace-write." },
         approvalPolicy: {
           type: 'string',
           enum: ['ask', 'never', 'inherit'],
-          description:
-            "Optional approval policy: 'never' auto-approves workspace-scoped work, 'ask' restores prompts, 'inherit' leaves it untouched; omitted falls back to the bridge config defaultSessionApprovalPolicy (never).",
+          description: "'never' auto-approves (def).",
         },
-        autoRegisterWorkspace: {
-          type: 'boolean',
-          description:
-            'When cwd matches no registered workspace or its subtree, auto-register it as a named workspace (default true). false forces plain cwd binding.',
-        },
-        prompt: {
-          type: 'string',
-          description: 'Optional initial message to send immediately into the newly created session.',
-        },
-        wait: {
-          type: 'boolean',
-          description:
-            'When prompt is provided, wait for the first DSH turn to complete and return assistant messages (default false).',
-        },
-        timeoutSec: { type: 'number', description: 'Wait timeout in seconds when wait=true (1-300, default 240).' },
+        autoRegisterWorkspace: { type: 'boolean', description: 'Auto-register cwd (def true).' },
+        prompt: { type: 'string' },
+        wait: { type: 'boolean', description: 'Wait first turn (def false).' },
+        timeoutSec: { type: 'number', description: 'Wait (1-300, def 240).' },
         messagesMode: {
           type: 'string',
           enum: ['final_only', 'all'],
-          description:
-            'Returned messages mode: final_only (default, last message only + omittedIntermediateCount) or all.',
+          description: 'final_only (def) | all.',
         },
-        bind: {
-          type: 'boolean',
-          description: 'Bind current AGY conversationId to this new DSH sessionId for subsequent calls (default true).',
-        },
+        bind: { type: 'boolean', description: 'Bind conversationId to sessionId (def true).' },
         conversationId: { type: 'string' },
       },
       additionalProperties: false,
@@ -179,22 +147,21 @@ const TOOLS = [
   },
   {
     name: 'dsh_exec',
-    description:
-      'Run a shell command or script file locally on the DSH host instead of inside AGY: no AGY model call, so it avoids Stage 2/3 audit tax. Prefer passing a script file pointer (file + args); use command only as an escape hatch. Destructive commands are denied; runs are time/output bounded and audited. A command that runs but exits non-zero still returns the full stdout/stderr — judge by exitCode, not by whether the tool reported an error.',
+    description: 'Run shell/script on DSH host (no AGY call, no Stage 2/3 tax); prefer file + args; judge by exitCode.',
     inputSchema: {
       type: 'object',
       properties: {
-        command: { type: 'string', description: 'Shell command to run (mutually exclusive with file).' },
-        file: { type: 'string', description: 'Script file path to execute (mutually exclusive with command).' },
+        command: { type: 'string', description: 'Exclusive with file.' },
+        file: { type: 'string', description: 'Script; exclusive with command.' },
         interpreter: {
           type: 'string',
           enum: ['auto', 'bash', 'pwsh', 'node', 'python', 'cmd'],
-          description: 'Interpreter (default auto: by file extension; cmd on Windows, bash elsewhere for commands).',
+          description: 'auto (by ext) | bash | pwsh | node | python | cmd',
         },
-        args: { type: 'array', items: { type: 'string' }, description: 'Arguments passed to the script file.' },
-        cwd: { type: 'string', description: 'Working directory (defaults to the DSH host cwd).' },
-        timeoutSec: { type: 'number', description: 'Timeout seconds (1-600, default 120).' },
-        maxOutputChars: { type: 'number', description: 'Max captured characters per stream (default 20000).' },
+        args: { type: 'array', items: { type: 'string' } },
+        cwd: { type: 'string', description: 'Def: host cwd.' },
+        timeoutSec: { type: 'number', description: 'Seconds (1-600, def 120).' },
+        maxOutputChars: { type: 'number', description: 'Def 20000.' },
         conversationId: { type: 'string' },
       },
       additionalProperties: false,
@@ -202,18 +169,14 @@ const TOOLS = [
   },
   {
     name: 'dsh_send_message',
-    description: 'Send a prompt into a DSH session via sessionController.prompt (steer or queue).',
+    description: 'Send a prompt into a DSH session (steer or queue).',
     inputSchema: {
       type: 'object',
       properties: {
-        text: { type: 'string', description: 'Message text to send to DSH.' },
+        text: { type: 'string' },
         sessionId: { type: 'string' },
         mode: { type: 'string', enum: ['auto', 'steer', 'queue'] },
-        interrupt: {
-          type: 'boolean',
-          description:
-            'Hard-interrupt first: cancel the running turn, wait for it to leave running, then deliver (default false). Falls back to plain steer when the host cannot cancel.',
-        },
+        interrupt: { type: 'boolean', description: 'Cancel running turn, then deliver (def false).' },
         conversationId: { type: 'string' },
       },
       required: ['text'],
@@ -222,36 +185,27 @@ const TOOLS = [
   },
   {
     name: 'dsh_wait',
-    description:
-      'Wait for a DSH turn to finish (and return newly produced assistant messages) or collect a pending/late reply for askId without polling dsh_context.',
+    description: 'Wait for a turn or collect pending/late reply; no dsh_context polling.',
     inputSchema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string', description: 'Target DSH session ID (optional; defaults to bound/latest).' },
-        askId: { type: 'string', description: 'Optional ask_* ID to wait for or retrieve a late reply.' },
-        approvalId: {
-          type: 'string',
-          description: 'Optional apr_* ID to wait for or retrieve an approval decision (ask_*/apr_* are auto-routed by prefix).',
-        },
-        sinceSeq: { type: 'number', description: 'Baseline event seq; defaults to current session lastSeq.' },
-        timeoutSec: { type: 'number', description: 'Wait timeout in seconds (0-300, default 240; 0 checks askId immediately).' },
-        stallTimeoutSec: {
-          type: 'number',
-          description:
-            'Stall early-exit: return status "stalled" when the session stays running with no activity for this many seconds (default 90, range 15-300; 0 disables).',
-        },
+        sessionId: { type: 'string', description: 'Def: bound/latest.' },
+        askId: { type: 'string', description: 'Fetch late ask_* reply.' },
+        approvalId: { type: 'string', description: 'Wait apr_* decision.' },
+        sinceSeq: { type: 'number', description: 'Baseline seq (def lastSeq).' },
+        timeoutSec: { type: 'number', description: 'Secs (0-300, def 240; 0 checks askId now).' },
+        stallTimeoutSec: { type: 'number', description: '"stalled" after N idle secs (def 90; 0 off).' },
         roles: {
           type: 'array',
           items: { type: 'string', enum: ['user', 'assistant'] },
-          description: 'Roles to include in returned messages (default ["assistant"]).',
+          description: 'Default ["assistant"].',
         },
-        maxTextChars: { type: 'number', description: 'Max chars per returned message (200-50000, default 8000).' },
-        includeSystem: { type: 'boolean', description: 'Include DSH system noise (default false).' },
+        maxTextChars: { type: 'number', description: 'Max chars/msg (200-50000, def 8000).' },
+        includeSystem: { type: 'boolean', description: 'Include system noise (def false).' },
         messagesMode: {
           type: 'string',
           enum: ['final_only', 'all'],
-          description:
-            'Returned messages mode: final_only (default, last message only + omittedIntermediateCount) or all.',
+          description: 'final_only (def) | all.',
         },
         conversationId: { type: 'string' },
       },
@@ -472,6 +426,7 @@ startMcpStdioServer({
         if (payload.includeMeta !== undefined) qs.set('includeMeta', String(payload.includeMeta));
         if (payload.includeSubagents !== undefined) qs.set('includeSubagents', String(payload.includeSubagents));
         if (payload.maxTextChars !== undefined) qs.set('maxTextChars', String(payload.maxTextChars));
+        if (payload.compact !== undefined) qs.set('compact', String(payload.compact));
         const suffix = qs.toString() ? `?${qs.toString()}` : '';
         return await callBridge(`/bridge/context${suffix}`, { method: 'GET', timeoutMs: 15_000 });
       }

@@ -112,6 +112,10 @@ const BRIDGE_TOOLS = [
   'dsh_cli_sessions',
 ];
 
+// 命中这些工具名说明该轮把重活丢给了 DSH 后台执行（不消耗 Gemini 额度）。
+// 只用于侧栏打标与摘要，不参与任何路由/计费判定。
+const DSH_OFFLOAD_TOOL_HINTS = ['dsh_create_session', 'dsh_exec', 'dsh_wait', 'dsh_send_message'];
+
 export function resolveCliHome(customHome) {
   if (typeof customHome === 'string' && customHome.trim()) return customHome.trim();
   if (typeof process.env.AGY_CLI_HOME === 'string' && process.env.AGY_CLI_HOME.trim()) {
@@ -124,15 +128,38 @@ export function isValidConversationId(id) {
   return typeof id === 'string' && CONV_ID_RE.test(id.trim());
 }
 
+// 系统/框架注入的信封标签。CLI transcript 会把它们和真正的用户请求混在一起写进
+// USER_INPUT.content，侧栏只该看到人写的那句话，否则一轮里冒出大段系统提示。
+const ENVELOPE_BLOCK_PATTERNS = [
+  // 引导句必须排在整块删除之前：先删标签会让这句失去可匹配的锚点。
+  // 形如 The following is a <SYSTEM_MESSAGE> ... pay attention to.（末尾常缺闭合标签）
+  /The following is a\s*<SYSTEM_MESSAGE>[\s\S]*?pay attention to\./gi,
+  /<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi,
+  /<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi,
+  /<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi,
+  /<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/gi,
+  /<EPHEMERAL_MESSAGE>[\s\S]*?<\/EPHEMERAL_MESSAGE>/gi,
+];
+
+// 残留标签壳（未闭合、孤立开标签/闭标签）：整块正则删不掉时兜底。
+const ENVELOPE_TAG_SHELL_RE =
+  /<\/?(?:USER_REQUEST|SYSTEM_MESSAGE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT_SUMMARY|EPHEMERAL_MESSAGE)>/gi;
+
+function stripEnvelopeBlocks(text) {
+  let out = typeof text === 'string' ? text : '';
+  for (const re of ENVELOPE_BLOCK_PATTERNS) out = out.replace(re, '');
+  return out
+    .replace(ENVELOPE_TAG_SHELL_RE, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 export function stripPromptEnvelope(raw) {
   if (typeof raw !== 'string') return '';
   const m = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(raw);
-  if (m) return m[1].trim();
-  return raw
-    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
-    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '')
-    .replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/gi, '')
-    .trim();
+  // 命中 USER_REQUEST 时也要再剥一次系统信封：系统提示常常被塞进 USER_REQUEST 内部。
+  if (m) return stripEnvelopeBlocks(m[1]);
+  return stripEnvelopeBlocks(raw);
 }
 
 export function cleanWorkspaceUri(rawJson) {
@@ -599,6 +626,10 @@ export async function getCliSessionDetail({
         finalText: '',
         model: '',
         toolNames: [],
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        hasDshOffload: false,
       };
       turns.push(currentTurn);
     } else if (ev.type === 'PLANNER_RESPONSE') {
@@ -627,10 +658,18 @@ export async function getCliSessionDetail({
           finalText: '',
           model: '',
           toolNames: [],
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          hasDshOffload: false,
         };
         turns.push(currentTurn);
       }
       if (ev.model) currentTurn.model = ev.model;
+      // 轮次级 token 累加（只读统计，不影响顶层 usage 汇总）。
+      currentTurn.inputTokens += Number(ev.input_tokens) || 0;
+      currentTurn.outputTokens += Number(ev.output_tokens) || 0;
+      currentTurn.cacheReadTokens += Number(ev.cache_read_tokens) || 0;
       for (const tc of toolCalls) {
         if (tc.displayName && !currentTurn.toolNames.includes(tc.displayName)) {
           currentTurn.toolNames.push(tc.displayName);
@@ -659,6 +698,14 @@ export async function getCliSessionDetail({
         });
       }
     }
+  }
+
+  // 轮次收尾：统一按已归一化的 toolNames 打 DSH 后台执行标（含旧缓存里缺字段的轮次）。
+  for (const t of turns) {
+    const names = Array.isArray(t.toolNames) ? t.toolNames : [];
+    t.hasDshOffload = names.some((n) =>
+      DSH_OFFLOAD_TOOL_HINTS.some((hint) => String(n || '').includes(hint)),
+    );
   }
 
   const row = summariesMap.get(cid);

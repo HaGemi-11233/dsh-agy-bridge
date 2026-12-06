@@ -4,16 +4,16 @@
 
 ## 工具速查表
 
-| 工具 | 用途与关键默认 |
-| :--- | :--- |
-| `dsh_context` | 无 `sessionId` 发现工作区/主会话；带 `sessionId` + `sinceSeq` 增量读 |
-| `dsh_create_session` | 新建并绑定 DSH 会话（默认 `workspace-write` + `approvalPolicy:"never"`）；支持 `prompt`+`wait`；默认 `messagesMode:"final_only"` |
-| `dsh_send_message` | 追发提示（`auto`/`steer`/`queue`）；`interrupt:true` 硬打断当前回合 |
-| `dsh_wait` | 等回合结束或收取 `ask_*`/`apr_*` 延迟回复；默认 `timeoutSec:240`、`stallTimeoutSec:90`、`messagesMode:"final_only"` |
-| `dsh_cancel_turn` | 取消 DSH 当前运行回合 |
-| `dsh_exec` | 在 DSH 宿主执行脚本/命令（**优先 `{file, args, cwd}`**，避开 AGY Stage 2/3 审查）；按 `exitCode` 判成败（超时时为 `null`，看 `timedOut`/`code`） |
-| `dsh_ask` / `dsh_approve` | 阻塞提问 / 敏感操作审批（超时后仍可用 `dsh_wait` 收 10 分钟内延迟回复） |
-| `dsh_notify` | 非阻塞推送进度、里程碑或产物路径 |
+| 工具 | 用途与关键默认 | 核心签名（免去再读 schema 一轮） |
+| :--- | :--- | :--- |
+| `dsh_context` | 无 `sessionId` 发现工作区/主会话（默认 `compact` 精简：`sessions≤8` + `totalSessions`）；带 `sessionId` + `sinceSeq` 增量读 | `dsh_context({ sessionId?, sinceSeq?, compact? })` |
+| `dsh_create_session` | 新建并绑定 DSH 会话（默认 `workspace-write` + `approvalPolicy:"never"`）；支持 `prompt`+`wait`；默认 `messagesMode:"final_only"` | `dsh_create_session({ cwd, title?, prompt?, wait?, timeoutSec?, messagesMode? })` |
+| `dsh_send_message` | 追发提示（`auto`/`steer`/`queue`）；`interrupt:true` 硬打断当前回合 | |
+| `dsh_wait` | 等回合结束或收取 `ask_*`/`apr_*` 延迟回复；默认 `timeoutSec:240`、`stallTimeoutSec:90`、`messagesMode:"final_only"` | `dsh_wait({ sessionId?, sinceSeq?, timeoutSec?, stallTimeoutSec? })` |
+| `dsh_cancel_turn` | 取消 DSH 当前运行回合 | |
+| `dsh_exec` | 在 DSH 宿主执行脚本/命令（**优先 `{file, args, cwd}`**，避开 AGY Stage 2/3 审查）；按 `exitCode` 判成败（超时时为 `null`，看 `timedOut`/`code`） | `dsh_exec({ file, args?, cwd?, timeoutSec? })` |
+| `dsh_ask` / `dsh_approve` | 阻塞提问 / 敏感操作审批（超时后仍可用 `dsh_wait` 收 10 分钟内延迟回复） | |
+| `dsh_notify` | 非阻塞推送进度、里程碑或产物路径 | |
 
 - 收到 `[DSH 转向指令]` / `[DSH 协作指令]`（PreInvocation 注入）必须立即遵从。
 - 桌面端查看 CLI 会话使用 **“CLI 会话 (DSH)” MCP App 面板**（v2 已移除 hub 通道）。
@@ -36,3 +36,5 @@
    - 收口验收：`dsh_exec({ file: "<repo绝对路径>/scripts/gate-and-sync.mjs", cwd: "<repo>" })`（单测 → 风控 → 同步 AGY 插件）。
    - 经济性体检：`dsh_exec({ file: "<repo绝对路径>/scripts/report-economics.mjs", args: ["--window", "24h"] })`。
    - 上游错误：`RATE_LIMITED`（429）永不重试；`UPSTREAM_ERROR`（502/503/504/重置）仅零输出时重试 1 次；半流中断绝不重试。
+10. **发现开销**：已知目标 `cwd` 时直接 `dsh_create_session({ cwd })`（自动匹配或注册工作区），不要先无参 `dsh_context()` 做发现。
+11. **验收与缓存**：验收优先在宿主 `dsh_exec` 末尾附带 `git diff --stat` / 关键 diff，避免整文件重读；单会话写码尽量控制在 <4 分钟，以保 5 分钟 KV 缓存。

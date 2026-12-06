@@ -59,15 +59,20 @@ function parseArgs(argv) {
 
 function printHuman(stats, windowLabel) {
   const { agyRun, tokens, delegation } = stats;
+  const fd = stats.forwardDelegation || {};
   const pct = (value) => `${Math.round((Number(value) || 0) * 100)}%`;
+  // 只有正向委派、没有 agy_run 时也算「有数据」，否则会把纯 DSH 委派窗口误报成空。
+  const hasData =
+    agyRun.total + delegation.dshExecCount + (fd.dshSessionCount || 0) + (fd.dshWaitCount || 0) > 0;
   const lines = [
-    `[桥接经济性] 窗口 ${windowLabel}（${stats.agyRun.total + 0 === 0 ? '无数据' : '有数据'}，读 ${stats.filesRead.length} 个文件 / ${stats.linesRead} 行）`,
+    `[桥接经济性] 窗口 ${windowLabel}（${hasData ? '有数据' : '无数据'}，读 ${stats.filesRead.length} 个文件 / ${stats.linesRead} 行）`,
     `  agy_run     ${agyRun.total} 次 · 失败 ${agyRun.failCount}（${pct(agyRun.failureRate)}）· 续接 ${agyRun.resumeCount}（${pct(agyRun.resumeRate)}）· 自动续接 ${agyRun.autoResumeCount}`,
     `  重试        ${agyRun.retriedCount} 次 · 挽回 ${agyRun.retryRecoveredCount} 次 · ACP→CLI 回退 ${agyRun.acpFallbackCount} 次`,
     `  配额降档    ${agyRun.quotaDowngradedCount} 次 · 预算提示触发 ${agyRun.budgetHintFiredCount} 次`,
     `  token       输入 ${tokens.inputTokens} · 缓存读 ${tokens.cachedReadTokens} · 输出 ${tokens.outputTokens} · 缓存命中 ${pct(tokens.cacheHitRate)}`,
     `  失败行 usage ${tokens.partialUsageSavedRows} 行保住`,
     `  dsh_exec    ${delegation.dshExecCount} 次（成功 ${delegation.dshExecOkCount} / 拒绝 ${delegation.dshExecDeniedCount} / 超时 ${delegation.dshExecTimeoutCount}）· dsh_exec:agy_run = ${delegation.execToAgyRatio}`,
+    `  正向委派    DSH 会话 ${fd.dshSessionCount ?? 0} 次 · 等待 ${fd.dshWaitCount ?? 0} 次（完工 ${fd.completedCount ?? 0} / 续等 ${fd.stillRunningCount ?? 0} / 卡死 ${fd.stalledCount ?? 0}）· 均耗 ${Number(fd.avgElapsedSec || 0).toFixed(1)}s · 省略中间消息 ${fd.omittedIntermediateCount ?? 0} 条 · 回传 ${fd.totalReturnedChars ?? 0} chars`,
   ];
   if (agyRun.topErrorCodes.length > 0) {
     lines.push(`  主要错误    ${agyRun.topErrorCodes.map((item) => `${item.code}×${item.count}`).join(' · ')}`);

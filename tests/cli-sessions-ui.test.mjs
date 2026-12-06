@@ -94,6 +94,21 @@ test('cli-sessions reader parses transcript, strips envelopes, and blocks path t
     'Hello CLI',
   );
 
+  // 系统信封必须彻底剥离：命中 USER_REQUEST 时内部夹带的 SYSTEM_MESSAGE 也要清掉。
+  assert.equal(
+    stripPromptEnvelope(
+      '<USER_REQUEST>Fix the flaky test<SYSTEM_MESSAGE>be terse</SYSTEM_MESSAGE></USER_REQUEST>',
+    ),
+    'Fix the flaky test',
+  );
+  // 回退路径：没有 USER_REQUEST 时，引导句 + 孤立信封同样不得泄露到正文。
+  assert.equal(
+    stripPromptEnvelope(
+      'The following is a <SYSTEM_MESSAGE>session context</SYSTEM_MESSAGE> please pay attention to.<EPHEMERAL_MESSAGE>tmp</EPHEMERAL_MESSAGE>Real ask: explain the retry logic',
+    ),
+    'Real ask: explain the retry logic',
+  );
+
   const tmpHome = mkdtempSync(join(tmpdir(), 'agy-cli-home-'));
   const cid = 'conv-unit-0001';
   const logsDir = join(tmpHome, 'brain', cid, '.system_generated', 'logs');
@@ -159,11 +174,55 @@ test('cli-sessions reader parses transcript, strips envelopes, and blocks path t
     assert.equal(detail.turns.length, 1);
     assert.equal(detail.turns[0].finalText, 'Auth module looks solid.');
     assert.deepEqual(detail.turns[0].toolNames, ['dsh-bridge_dsh/dsh_notify']);
+    // P1：轮次级只读统计 = 该轮所有 PLANNER_RESPONSE 累加（100/20/50 + 50/15/0）。
+    assert.equal(detail.turns[0].inputTokens, 150);
+    assert.equal(detail.turns[0].outputTokens, 35);
+    assert.equal(detail.turns[0].cacheReadTokens, 50);
+    // 本轮只调了 dsh_notify，不属于 DSH 后台执行。
+    assert.equal(detail.turns[0].hasDshOffload, false);
     assert.match(detail.quoteSummaryMarkdown, /@\[Quote\]/);
 
     const md = formatCliSessionMarkdown(detail);
     assert.match(md, /Check auth module/);
     assert.match(md, /Auth module looks solid\./);
+
+    // 正例：轮内调用 dsh_exec 时必须标成 DSH 后台执行（折叠条徽章依赖此字段）。
+    const offloadCid = 'conv-unit-0002';
+    const offloadLogs = join(tmpHome, 'brain', offloadCid, '.system_generated', 'logs');
+    mkdirSync(offloadLogs, { recursive: true });
+    writeFileSync(
+      join(offloadLogs, 'transcript.jsonl'),
+      `${JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-11-28T11:00:00Z',
+        content: '<USER_REQUEST>Run the migration</USER_REQUEST>',
+      })}${EOL}${JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-11-28T11:00:02Z',
+        model: 'gemini-4-hydrogen-low',
+        input_tokens: 900,
+        output_tokens: 40,
+        cache_read_tokens: 0,
+        tool_calls: [
+          {
+            name: 'call_mcp_tool',
+            args: {
+              ServerName: '"dsh-bridge_dsh"',
+              ToolName: '"dsh_exec"',
+              Arguments: '{"cmd":"node verify.mjs"}',
+            },
+          },
+        ],
+      })}${EOL}`,
+      'utf8',
+    );
+
+    const offloadDetail = await getCliSessionDetail({ conversationId: offloadCid, cliHome: tmpHome });
+    assert.equal(offloadDetail.turns[0].hasDshOffload, true);
+    assert.equal(offloadDetail.turns[0].inputTokens, 900);
+    assert.equal(offloadDetail.turns[0].outputTokens, 40);
 
     const bad = await getCliSessionDetail({ conversationId: '../bad', cliHome: tmpHome });
     assert.equal(bad.ok, false);

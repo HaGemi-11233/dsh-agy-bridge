@@ -2,7 +2,7 @@
   "name": "dsh-agy-bridge-workspace",
   "private": true,
   "type": "module",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "scripts": {
     "build:ui": "node scripts/build-mcp-app.mjs",
     "sync:agy": "node scripts/sync-installed-agy-plugin.mjs",
