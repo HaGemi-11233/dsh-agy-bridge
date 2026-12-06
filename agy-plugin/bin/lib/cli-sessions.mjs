@@ -413,7 +413,7 @@ function collectRootSessions({ path: rootPath, sourceApp, summariesMap, warmStat
     let raw = '';
     let mtimeMs = 0;
     try {
-      mtimeMs = statSync(txPath).mtimeMs;
+      mtimeMs = Math.round(statSync(txPath).mtimeMs);
       raw = readFileSync(txPath, 'utf8');
     } catch {
       continue;

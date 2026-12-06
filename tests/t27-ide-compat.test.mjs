@@ -108,7 +108,7 @@ test('listCliSessions: roots 多根扫描、sourceApp 标注、去重保留最�
   const ideRoot = join(base, 'antigravity-ide');
   const cliRoot = join(base, 'antigravity-cli');
   const desktopRoot = join(base, 'antigravity');
-  const now = Date.now();
+  const now = Math.floor(Date.now() / 1000) * 1000;
 
   try {
     // 同一个 conversationId 同时出现在 IDE 与 CLI 根：CLI 的 mtime 更新 -> 保留 CLI 版本。
