@@ -8,10 +8,45 @@
  *      官方通道，这里用 `postMessage` + `requestId` Promise 匹配做 RPC，并把宿主主动推送的
  *      `radar_update` 事件分发成 `onRadarUpdate(cb)` 回调。
  *
- * 设计约束：本模块顶层不触碰 `window` / `document`，因此可以在 Node 单测里注入假 window 直接验证；
+ * 设计约束：本模块顶层不触碰 `window` / `document`，也不静态依赖 `node_modules`（`AppClass`
+ * 由打包入口 `main.mjs` 注入），因此可在无 `npm install` 的零依赖 Node 单测里直接导入验证；
  * 也不做任何「模板 / 弹窗」式 UI 决策，只负责协议搬运。
  */
-import { App } from '@modelcontextprotocol/ext-apps';
+
+/** 无外部依赖（如零依赖单测）时的轻量兜底实现，仅保留与 ext-apps `App` 对齐的最小接口。 */
+class FallbackMcpApp {
+  constructor(info = {}, options = {}) {
+    this.info = info;
+    this.options = options;
+    this.ontoolinput = null;
+    this.ontoolresult = null;
+    this.onhostcontextchanged = null;
+  }
+
+  connect() {
+    return Promise.resolve();
+  }
+
+  getHostCapabilities() {
+    return {};
+  }
+
+  getHostContext() {
+    return {};
+  }
+
+  callServerTool() {
+    return Promise.reject(new Error('MCP App host is not connected'));
+  }
+
+  sendMessage() {
+    return Promise.reject(new Error('MCP App host is not connected'));
+  }
+
+  updateModelContext() {
+    return Promise.reject(new Error('MCP App host is not connected'));
+  }
+}
 
 /** Webview -> 扩展宿主：一次 RPC 请求。 */
 export const RPC_REQUEST_TYPE = 'dsh-bridge/rpc';
@@ -254,11 +289,12 @@ export class VsCodeHostAdapter {
 
 /** 原生 MCP App 宿主适配器：逐字转发到 ext-apps 的 `App`，行为与改造前一致。 */
 export class McpAppHostAdapter {
-  constructor({ name = '', version = '' } = {}) {
+  constructor({ name = '', version = '', AppClass = FallbackMcpApp } = {}) {
     this.isVsCode = false;
     this.name = String(name || '');
     this.version = String(version || '');
-    this.app = new App({ name: this.name, version: this.version }, {});
+    const Ctor = typeof AppClass === 'function' ? AppClass : FallbackMcpApp;
+    this.app = new Ctor({ name: this.name, version: this.version }, {});
     this.raw = this.app;
     this._radarListeners = new Set();
   }
@@ -336,10 +372,12 @@ export class McpAppHostAdapter {
 
 /**
  * 创建宿主适配器：有 VS Code API 就是 Webview 宿主，否则保持原生 MCP App 行为。
- * @param {{ name?: string, version?: string }} [options]
+ * @param {{ name?: string, version?: string, AppClass?: any }} [options]
  * @returns {VsCodeHostAdapter | McpAppHostAdapter}
  */
-export function createHostAdapter({ name = 'CLI 会话 (DSH)', version = '0.2.3' } = {}) {
+export function createHostAdapter({ name = 'CLI 会话 (DSH)', version = '0.2.3', AppClass } = {}) {
   const hasVsCodeApi = typeof window !== 'undefined' && typeof window.acquireVsCodeApi === 'function';
-  return hasVsCodeApi ? new VsCodeHostAdapter({ name, version }) : new McpAppHostAdapter({ name, version });
+  return hasVsCodeApi
+    ? new VsCodeHostAdapter({ name, version })
+    : new McpAppHostAdapter({ name, version, AppClass });
 }

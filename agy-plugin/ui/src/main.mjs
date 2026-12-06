@@ -1,10 +1,11 @@
 import {
+  App,
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { createHostAdapter } from './host-adapter.mjs';
 
-const app = createHostAdapter({ name: 'CLI 会话 (DSH)', version: '0.2.3' });
+const app = createHostAdapter({ name: 'CLI 会话 (DSH)', version: '0.2.3', AppClass: App });
 
 // Keep in sync with agy-plugin/bin/lib/cli-sessions.mjs CLI_MODEL_OPTIONS.
 // Inlined on purpose: the MCP App bundle must not import server-side files.
