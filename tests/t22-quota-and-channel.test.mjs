@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import { BridgeStore } from '../dsh-plugin/lib/bridge-store.mjs';
-import { buildQuotaView, startBridgeServer } from '../dsh-plugin/lib/bridge-server.mjs';
+import { buildQuotaView, kickQuotaRefreshIfCold, startBridgeServer } from '../dsh-plugin/lib/bridge-server.mjs';
 
 function withTmpDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), 't22-quota-'));
@@ -118,6 +118,77 @@ test('t22-3 buildQuotaView: 与 model-router 同源的降档判定（5h<35 / 7d<
   const unavailable = buildQuotaView(null);
   assert.equal(unavailable.downgradeActive, false);
   assert.equal(unavailable.stale, true);
+});
+
+test('t22-3b 冷启动无缓存：补一次非阻塞后台刷新 + 60s 冷却，热缓存不刷', () => {
+  const kicks = [];
+  // stub prober：不 spawn 任何进程，只记录「后台刷新是否真的被发起」。
+  const prober = () => {
+    kicks.push(1);
+    return Promise.resolve({ ok: true });
+  };
+  const cold = { ok: false, error: 'no cached usage yet' };
+
+  assert.equal(kickQuotaRefreshIfCold(cold, { prober, now: 1_000_000 }), true, '冷启动应发起一次刷新');
+  assert.equal(kicks.length, 1);
+  // 冷却窗口内（59s）重复轮询不得再发起。
+  assert.equal(kickQuotaRefreshIfCold(cold, { prober, now: 1_059_000 }), false);
+  assert.equal(kicks.length, 1);
+  // 冷却到期（>60s）后可再刷。
+  assert.equal(kickQuotaRefreshIfCold(cold, { prober, now: 1_061_000 }), true);
+  assert.equal(kicks.length, 2);
+  // 热缓存 / 正常快照一律不刷。
+  assert.equal(kickQuotaRefreshIfCold({ ok: true }, { prober, now: 1_200_000 }), false);
+  assert.equal(kicks.length, 2);
+});
+
+test('t22-3c 额度实时性：probedAt 过期的 { ok:true } 也补刷，未过期不刷', () => {
+  const kicks = [];
+  const prober = () => {
+    kicks.push(1);
+    return Promise.resolve({ ok: true });
+  };
+  const now = 3_000_000;
+
+  // 过期（120s 前探测）→ 必须发起一次非阻塞刷新。
+  assert.equal(
+    kickQuotaRefreshIfCold({ ok: true, probedAt: new Date(now - 120_000).toISOString() }, { prober, now }),
+    true,
+    '过期快照应补刷',
+  );
+  assert.equal(kicks.length, 1);
+
+  // 未过期（刚探测过）→ 不刷，也不占用冷却窗口。
+  assert.equal(
+    kickQuotaRefreshIfCold({ ok: true, probedAt: new Date(now + 10_000).toISOString() }, { prober, now: now + 10_000 }),
+    false,
+    '新鲜快照不得补刷',
+  );
+  assert.equal(kicks.length, 1);
+
+  // 老形状 { ok:true } 没有 probedAt → 保持既有行为：不刷。
+  assert.equal(kickQuotaRefreshIfCold({ ok: true }, { prober, now: now + 30_000 }), false);
+  assert.equal(kicks.length, 1);
+
+  // maxAgeMs 覆盖：30s 前的快照在默认 60s 阈值下不算过期，缩短阈值后才算过期。
+  assert.equal(
+    kickQuotaRefreshIfCold(
+      { ok: true, probedAt: new Date(now + 10_000 - 30_000).toISOString() },
+      { prober, now: now + 10_000, maxAgeMs: 10_000 },
+    ),
+    false,
+    '冷却窗口内不得重复触发',
+  );
+  assert.equal(kicks.length, 1);
+  assert.equal(
+    kickQuotaRefreshIfCold(
+      { ok: true, probedAt: new Date(now + 80_000 - 30_000).toISOString() },
+      { prober, now: now + 80_000, maxAgeMs: 10_000 },
+    ),
+    true,
+    'maxAgeMs 覆盖后 30s 前的快照视为过期',
+  );
+  assert.equal(kicks.length, 2);
 });
 
 test('t22-4 /bridge/cli/warm 带回会话通道映射（0 额外往返）', async () => {

@@ -7,6 +7,7 @@ import { renderExecResult } from './lib/exec-render.mjs';
 import * as cliSessionsModule from './lib/cli-sessions.mjs';
 import {
   continueCliSession,
+  discoverDefaultRoots,
   formatCliSessionMarkdown,
   getCliSessionDetail,
   listCliSessions,
@@ -161,6 +162,12 @@ const TOOLS = [
             'When prompt is provided, wait for the first DSH turn to complete and return assistant messages (default false).',
         },
         timeoutSec: { type: 'number', description: 'Wait timeout in seconds when wait=true (1-300, default 240).' },
+        messagesMode: {
+          type: 'string',
+          enum: ['final_only', 'all'],
+          description:
+            'Returned messages mode: final_only (default, last message only + omittedIntermediateCount) or all.',
+        },
         bind: {
           type: 'boolean',
           description: 'Bind current AGY conversationId to this new DSH sessionId for subsequent calls (default true).',
@@ -240,6 +247,12 @@ const TOOLS = [
         },
         maxTextChars: { type: 'number', description: 'Max chars per returned message (200-50000, default 8000).' },
         includeSystem: { type: 'boolean', description: 'Include DSH system noise (default false).' },
+        messagesMode: {
+          type: 'string',
+          enum: ['final_only', 'all'],
+          description:
+            'Returned messages mode: final_only (default, last message only + omittedIntermediateCount) or all.',
+        },
         conversationId: { type: 'string' },
       },
       additionalProperties: false,
@@ -398,7 +411,7 @@ startMcpStdioServer({
       },
     ];
     try {
-      const list = await listCliSessions({ limit: 20 });
+      const list = await listCliSessions({ limit: 20, roots: discoverDefaultRoots() });
       for (const s of list.sessions || []) {
         base.push({
           uri: s.resourceUri,
@@ -428,7 +441,7 @@ startMcpStdioServer({
     }
     if (uri.startsWith('cli-session://')) {
       const cid = uri.slice('cli-session://'.length).trim();
-      const detail = await getCliSessionDetail({ conversationId: cid });
+      const detail = await getCliSessionDetail({ conversationId: cid, roots: discoverDefaultRoots() });
       if (!detail.ok) return null;
       return {
         contents: [
@@ -482,7 +495,11 @@ startMcpStdioServer({
           payload.prompt && payload.wait === true
             ? Math.min(315_000, waitSec * 1000 + 15_000)
             : 25_000;
-        return await callBridge('/bridge/create-session', { method: 'POST', body: payload, timeoutMs });
+        return await callBridge('/bridge/create-session', {
+          method: 'POST',
+          body: { ...payload, messagesMode: payload.messagesMode || 'final_only' },
+          timeoutMs,
+        });
       }
       case 'dsh_exec': {
         const timeoutSec = Math.max(1, Math.min(600, Number(payload.timeoutSec) || 120));
@@ -502,16 +519,24 @@ startMcpStdioServer({
         const rawSec = Number(payload.timeoutSec);
         const waitSec = Number.isFinite(rawSec) ? (rawSec <= 0 ? 0 : Math.min(300, Math.max(1, rawSec))) : 240;
         const timeoutMs = waitSec <= 0 ? 10_000 : Math.min(315_000, waitSec * 1000 + 10_000);
-        return await callBridge('/bridge/wait-turn', { method: 'POST', body: payload, timeoutMs });
+        return await callBridge('/bridge/wait-turn', {
+          method: 'POST',
+          body: { ...payload, messagesMode: payload.messagesMode || 'final_only' },
+          timeoutMs,
+        });
       }
       case 'dsh_cli_sessions': {
-        const listRes = await listCliSessions({ query: args.query, limit: args.limit ?? 40 });
+        const listRes = await listCliSessions({
+          query: args.query,
+          limit: args.limit ?? 40,
+          roots: discoverDefaultRoots(),
+        });
         const targetCid =
           (typeof args.conversationId === 'string' && args.conversationId.trim()) ||
           listRes.sessions?.[0]?.conversationId ||
           '';
         const selectedSession = targetCid
-          ? await getCliSessionDetail({ conversationId: targetCid })
+          ? await getCliSessionDetail({ conversationId: targetCid, roots: discoverDefaultRoots() })
           : null;
         const summaryLines = [
           `共找到 ${listRes.totalCount} 个 Antigravity CLI 会话（DSH 桥状态: ${
@@ -546,14 +571,21 @@ startMcpStdioServer({
         });
       }
       case 'cli_app_list': {
-        const listRes = await listCliSessions({ query: args.query, limit: args.limit ?? 40 });
+        const listRes = await listCliSessions({
+          query: args.query,
+          limit: args.limit ?? 40,
+          roots: discoverDefaultRoots(),
+        });
         return {
           content: [{ type: 'text', text: `Listed ${listRes.sessions.length} CLI sessions.` }],
           structuredContent: { ...listRes, modelOptions: CLI_MODEL_OPTIONS },
         };
       }
       case 'cli_app_get': {
-        const detail = await getCliSessionDetail({ conversationId: args.conversationId });
+        const detail = await getCliSessionDetail({
+          conversationId: args.conversationId,
+          roots: discoverDefaultRoots(),
+        });
         return {
           content: [
             {

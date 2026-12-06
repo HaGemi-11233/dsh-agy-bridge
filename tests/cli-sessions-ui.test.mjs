@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { EOL, homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import {
+  discoverDefaultRoots,
   formatCliSessionMarkdown,
   getCliSessionDetail,
   isValidConversationId,
@@ -259,4 +260,130 @@ test('smoke test against real ~/.gemini/antigravity-cli directory when present',
   const res = await listCliSessions({ cliHome: realHome, limit: 10 });
   assert.equal(res.ok, true);
   assert.ok(res.sessions.length >= 1, 'should find at least one real CLI session');
+});
+
+/** 在指定根下写一份 transcript，并把 mtime 钉到给定时刻（用于验证多根选最新的规则）。 */
+function writeTranscript(root, cid, events, mtime) {
+  const logsDir = join(root, 'brain', cid, '.system_generated', 'logs');
+  mkdirSync(logsDir, { recursive: true });
+  const file = join(logsDir, 'transcript.jsonl');
+  writeFileSync(file, events.map((ev) => JSON.stringify(ev)).join(EOL) + EOL, 'utf8');
+  if (mtime) utimesSync(file, mtime, mtime);
+  return file;
+}
+
+test('multi-root list merges desktop/ide/cli and detail picks the newest transcript', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'agy-cli-roots-'));
+  const desktopRoot = join(base, 'desktop-root');
+  const ideRoot = join(base, 'ide-root');
+  const cliRoot = join(base, 'cli-root');
+  const sharedCid = 'conv-multi-root-shared';
+  const cliOnlyCid = 'conv-multi-root-cli';
+  const roots = [
+    { path: desktopRoot, sourceApp: 'desktop' },
+    { path: ideRoot, sourceApp: 'ide' },
+    { path: cliRoot, sourceApp: 'cli' },
+  ];
+  // 测试接缝：不真的去探测桥端，避免单测网络等待。
+  const warmProvider = async () => ({
+    bridgeOnline: false,
+    warmIds: new Set(),
+    warmPool: null,
+    channels: {},
+  });
+
+  try {
+    writeTranscript(
+      desktopRoot,
+      sharedCid,
+      [
+        {
+          step_index: 0,
+          type: 'USER_INPUT',
+          created_at: '2026-11-01T00:00:00Z',
+          content: 'Desktop copy of shared session',
+        },
+        { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-01T00:00:01Z', content: 'Desktop reply.' },
+      ],
+      new Date('2026-11-01T00:00:00Z'),
+    );
+    writeTranscript(
+      ideRoot,
+      sharedCid,
+      [
+        {
+          step_index: 0,
+          type: 'USER_INPUT',
+          created_at: '2026-11-05T00:00:00Z',
+          content: 'IDE copy of shared session',
+        },
+        { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-05T00:00:01Z', content: 'IDE reply.' },
+      ],
+      new Date('2026-11-05T00:00:00Z'),
+    );
+    writeTranscript(
+      cliRoot,
+      cliOnlyCid,
+      [
+        { step_index: 0, type: 'USER_INPUT', created_at: '2026-11-06T00:00:00Z', content: 'CLI only session' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-11-06T00:00:01Z', content: 'CLI reply.' },
+      ],
+      new Date('2026-11-06T00:00:00Z'),
+    );
+
+    const listRes = await listCliSessions({ roots, warmProvider, limit: 10 });
+    assert.equal(listRes.ok, true);
+    assert.equal(listRes.totalCount, 2, 'the same cid across roots must merge into one session');
+    const byId = new Map(listRes.sessions.map((s) => [s.conversationId, s]));
+    const shared = byId.get(sharedCid);
+    assert.ok(shared, 'shared cid must be listed');
+    assert.equal(shared.sourceApp, 'ide', 'the newest transcript root wins the merge');
+    assert.equal(shared.title, 'IDE copy of shared session');
+    assert.equal(byId.get(cliOnlyCid).sourceApp, 'cli');
+
+    const detail = await getCliSessionDetail({ conversationId: sharedCid, roots, warmProvider });
+    assert.equal(detail.ok, true);
+    assert.equal(detail.sourceApp, 'ide');
+    assert.equal(detail.turns[0].userText, 'IDE copy of shared session');
+    assert.ok(detail.updatedAt.startsWith('2026-11-05'), 'detail must read the newest root');
+
+    const cliDetail = await getCliSessionDetail({ conversationId: cliOnlyCid, roots, warmProvider });
+    assert.equal(cliDetail.ok, true);
+    assert.equal(cliDetail.sourceApp, 'cli');
+    assert.equal(cliDetail.turns[0].finalText, 'CLI reply.');
+
+    const missing = await getCliSessionDetail({
+      conversationId: 'conv-multi-root-missing',
+      roots,
+      warmProvider,
+    });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.code, 'NOT_FOUND');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('discoverDefaultRoots isolates a custom CLI home and otherwise returns the three default roots', () => {
+  const savedEnv = process.env.AGY_CLI_HOME;
+  try {
+    const envHome = join(tmpdir(), 'agy-cli-env-home');
+    process.env.AGY_CLI_HOME = envHome;
+    assert.deepEqual(discoverDefaultRoots(), [{ path: envHome, sourceApp: 'cli' }]);
+
+    const explicitHome = join(tmpdir(), 'agy-cli-explicit-home');
+    process.env.AGY_CLI_HOME = join(tmpdir(), 'agy-cli-env-ignored');
+    assert.deepEqual(discoverDefaultRoots(explicitHome), [{ path: explicitHome, sourceApp: 'cli' }]);
+
+    delete process.env.AGY_CLI_HOME;
+    assert.deepEqual(discoverDefaultRoots(), [
+      { path: join(homedir(), '.gemini', 'antigravity'), sourceApp: 'desktop' },
+      { path: join(homedir(), '.gemini', 'antigravity-ide'), sourceApp: 'ide' },
+      { path: join(homedir(), '.gemini', 'antigravity-cli'), sourceApp: 'cli' },
+    ]);
+    assert.equal(discoverDefaultRoots('   ').length, 3, 'blank customHome must fall back to the defaults');
+  } finally {
+    if (savedEnv === undefined) delete process.env.AGY_CLI_HOME;
+    else process.env.AGY_CLI_HOME = savedEnv;
+  }
 });

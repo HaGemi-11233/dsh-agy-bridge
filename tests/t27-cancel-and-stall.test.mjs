@@ -356,3 +356,45 @@ test('BridgeStore 活跃快照：noteSessionActivity 维护 lastEventAt 且查�
   assert.equal(before, null);
   assert.equal(store.getSessionActivity('never-seen'), null);
 });
+
+// ── 8. messagesMode：默认 final_only 只回最后一条，all 回全量 ─────────────────
+test('dsh_wait messagesMode：默认 final_only 裁剪中间消息并回报 omittedIntermediateCount', async () => {
+  const host = makeHost({
+    running: false,
+    events: [
+      { seq: 1, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'intermediate-1' }] } }, time: 1 },
+      { seq: 2, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'intermediate-2' }] } }, time: 2 },
+      { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'final-answer' }] } }, time: 3 },
+    ],
+  });
+
+  await withServer({ ctx: host.ctx, config: FAST_CONFIG }, async ({ base, headers }) => {
+    const def = await postJson(base, headers, '/bridge/wait-turn', {
+      sessionId: SESSION_ID,
+      sinceSeq: 0,
+      timeoutSec: 5,
+    });
+
+    assert.equal(def.status, 200);
+    assert.equal(def.json.ok, true);
+    assert.equal(def.json.status, 'completed');
+    assert.equal(def.json.messages.length, 1, '默认 final_only 必须只回最后 1 条');
+    assert.equal(def.json.messages[0].text, 'final-answer');
+    assert.equal(def.json.omittedIntermediateCount, 2, '必须回报被裁掉的中间消息数');
+
+    const all = await postJson(base, headers, '/bridge/wait-turn', {
+      sessionId: SESSION_ID,
+      sinceSeq: 0,
+      timeoutSec: 5,
+      messagesMode: 'all',
+    });
+
+    assert.equal(all.status, 200);
+    assert.equal(all.json.messages.length, 3, 'messagesMode=all 必须返回全量消息');
+    assert.deepEqual(
+      all.json.messages.map((m) => m.text),
+      ['intermediate-1', 'intermediate-2', 'final-answer'],
+    );
+    assert.equal(all.json.omittedIntermediateCount, undefined, 'all 模式不得带裁剪计数');
+  });
+});

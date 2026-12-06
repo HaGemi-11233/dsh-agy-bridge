@@ -7,6 +7,7 @@
  *   [DSH Profile]  注册项（依赖 / bundle）与 node_modules 链接是否指向当前仓库
  *   [Bridge]       状态文件 + 回环 /bridge/stats 握手（2s 超时），区分「DSH 未启动」与「在线」
  *   [AGY Plugin]   插件安装状态、UI 产物体积合法性、阴影备份目录冲突
+ *   [IDE Companion] 可选的 Antigravity IDE 伴生扩展探测（只读，不阻断主桥）
  *   [Freshness]    源码 / UI 产物 / 已安装副本 / 运行中代码 是否彼此落后
  *
  * 用法：
@@ -18,6 +19,7 @@
 import { spawnSync } from 'node:child_process';
 import http from 'node:http';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import {
@@ -434,6 +436,70 @@ function checkAgyPlugin(checks, ctx) {
   }
 }
 
+/**
+ * [IDE Companion] 可选的 Antigravity IDE 伴生扩展体检（只读，绝不阻断主桥）。
+ *
+ * 探测三件事：
+ *   1. `~/.gemini/antigravity-ide`（IDE）与 `~/.gemini/antigravity`（桌面）数据目录是否存在；
+ *   2. 平级仓库 `../dsh-agy-bridge-ide` 是否存在；
+ *   3. 该目录下是否已有可安装的 `.vsix` 产物。
+ *
+ * 只写 ok / warn：没装 Antigravity IDE 是纯 CLI 用户的正常形态，因此不产生 fail，
+ * 也不影响 doctor 的退出码（退出码只由 fail 决定）。
+ */
+function checkIdeCompanion(checks) {
+  const geminiRoot = join(homedir(), '.gemini');
+  const ideHome = join(geminiRoot, 'antigravity-ide');
+  const desktopHome = join(geminiRoot, 'antigravity');
+  const companionRoot = resolve(REPO_ROOT, '..', 'dsh-agy-bridge-ide');
+
+  const idePresent = existsSync(ideHome);
+  const desktopPresent = existsSync(desktopHome);
+
+  let companionPresent = false;
+  let vsixFiles = [];
+  if (existsSync(companionRoot)) {
+    companionPresent = true;
+    try {
+      vsixFiles = readdirSync(companionRoot).filter((name) => String(name).toLowerCase().endsWith('.vsix'));
+    } catch {
+      vsixFiles = [];
+    }
+  }
+
+  const hosts = [idePresent ? 'IDE' : '', desktopPresent ? '桌面' : ''].filter(Boolean).join(' / ');
+  if (!hosts) {
+    checks.push({
+      id: 'ide-companion',
+      label: 'IDE Companion',
+      status: 'ok',
+      detail: '未检测到 Antigravity IDE / 桌面数据目录（纯 CLI 形态，可选项未启用）',
+    });
+    return;
+  }
+
+  const notes = [`检测到 Antigravity ${hosts} 数据目录`];
+  const hints = [];
+  if (!companionPresent) {
+    notes.push(`平级目录 dsh-agy-bridge-ide 不存在（${toPosix(companionRoot)}）`);
+    hints.push('如需 IDE 内嵌会话面板：把 dsh-agy-bridge-ide 放到本仓库平级目录');
+  } else if (!vsixFiles.length) {
+    notes.push('平级目录存在，但还没有 .vsix 产物');
+    hints.push('在 dsh-agy-bridge-ide 里打包扩展（vsce package）后再安装');
+  } else {
+    notes.push(`伴生扩展产物就绪：${vsixFiles.slice(0, 3).join(', ')}`);
+  }
+
+  const ready = companionPresent && vsixFiles.length > 0;
+  checks.push({
+    id: 'ide-companion',
+    label: 'IDE Companion',
+    status: ready ? 'ok' : 'warn',
+    detail: notes.join('；'),
+    ...(ready ? {} : { hint: hints.join('  ·  ') }),
+  });
+}
+
 function checkFreshness(checks, ctx) {
   const pluginFiles = collectFiles(PLUGIN_SOURCE, {
     predicate: (rel) => rel === 'index.js' || (rel.startsWith('lib/') && rel.endsWith('.mjs')),
@@ -526,6 +592,7 @@ async function main() {
   checkDshProfile(checks, ctx);
   await checkBridge(checks, ctx);
   checkAgyPlugin(checks, ctx);
+  checkIdeCompanion(checks);
   checkFreshness(checks, ctx);
 
   const summary = summarize(checks);

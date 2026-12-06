@@ -1,10 +1,10 @@
 import {
-  App,
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import { createHostAdapter } from './host-adapter.mjs';
 
-const app = new App({ name: 'CLI 会话 (DSH)', version: '0.2.2' }, {});
+const app = createHostAdapter({ name: 'CLI 会话 (DSH)', version: '0.2.3' });
 
 // Keep in sync with agy-plugin/bin/lib/cli-sessions.mjs CLI_MODEL_OPTIONS.
 // Inlined on purpose: the MCP App bundle must not import server-side files.
@@ -37,6 +37,14 @@ const state = {
   modelOptions: DEFAULT_MODEL_OPTIONS,
   quota: null, // { fiveHourPct, fiveHourResetAt, sevenDayPct, sevenDayResetAt, stale }
   stats: null, // 近 24h 经济性摘要：{ summary, stats: { agyRun, tokens, delegation } }
+  // IDE 伴生扩展推送的常驻预警快照：{ severity: 'ok'|'warn'|'crit', title, message, detail, at }
+  radar: null,
+  // 侧边栏视图偏好：只影响渲染，不影响取数。
+  sourceFilter: 'all', // 'all' | 'desktop' | 'cli' | 'ide'
+  groupBy: 'time', // 'time' | 'workspace'
+  collapsedGroups: new Set(), // 用户手动切换过的分组键（与 groupToggleState 同步维护）
+  // groupKey -> boolean（true=展开）；只记录用户真正点过的分组，未记录的走默认规则。
+  groupToggleState: new Map(),
 };
 
 let toastTimer = null;
@@ -46,6 +54,15 @@ let detailSessionKey = '';
 let detailLive = false;
 let detailScrollTop = 0;
 let detailExpanded = [];
+
+// DOM 签名缓存：内容没变就绝不重写 innerHTML（避免轮询把列表/详情刷成白屏闪烁）。
+let lastTopbarTitleHtml = '';
+let lastTopbarMetaHtml = '';
+let lastSidebarHtml = '';
+let lastRadarHtml = '';
+let lastQuoteTrayHtml = '';
+let lastDetailHeaderHtml = '';
+let lastDetailScrollHtml = '';
 
 // Show a transient message by touching ONLY #toast-slot.
 // Never call render() here: a whole-page repaint would wipe the draft / scroll.
@@ -116,6 +133,12 @@ function quotaBarHtml({ label, pct, warnPct, resetAt, title }) {
 }
 
 let pollTimer = null;
+let pollMode = ''; // '' | 'active' | 'idle'：只有模式变化时才重建定时器
+// 双速静默轮询：有会话在跑就快刷，全空闲就慢刷，页面隐藏则完全停表。
+const POLL_ACTIVE_MS = 2000;
+const POLL_IDLE_MS = 10000;
+const FOCUS_REFRESH_COOLDOWN_MS = 3000;
+let lastResumeRefreshAt = 0;
 let statsFetchedAt = 0;
 const STATS_TTL_MS = 60_000;
 
@@ -157,31 +180,64 @@ async function refreshStats() {
 
 function hasRunningSession() {
   if (state.selectedSession?.running) return true;
-  return Array.isArray(state.sessions) && state.sessions.some((item) => item && item.running);
+  if (!Array.isArray(state.sessions)) return false;
+  // hasLock 也算活跃：CLI 会话持有 presence 锁时正在跑，列表里的 running 标记可能还没跟上。
+  return state.sessions.some((item) => item && (item.running || Boolean(item.hasLock)));
 }
 
-// 只在存在运行中会话时轮询；空闲/页面隐藏时立即停表，避免后台空转。
+// 双速轮询：有会话在跑走 2s，全空闲走 10s，页面隐藏则完全停表（后台空转没有收益）。
 function updatePolling() {
-  const shouldPoll = hasRunningSession() && !document.hidden;
-  if (shouldPoll && !pollTimer) {
-    pollTimer = setInterval(() => {
-      void pollTick();
-    }, 2000);
-  } else if (!shouldPoll && pollTimer) {
+  if (document.hidden) {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    pollMode = '';
+    return;
+  }
+  const nextMode = hasRunningSession() ? 'active' : 'idle';
+  // 间隔没变就不重建：重建会把计时清零，长间隔下反而永远等不到下一跳。
+  if (pollTimer && pollMode === nextMode) return;
+  if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
   }
+  pollMode = nextMode;
+  pollTimer = setInterval(
+    () => {
+      void pollTick();
+    },
+    nextMode === 'active' ? POLL_ACTIVE_MS : POLL_IDLE_MS,
+  );
 }
 
 async function pollTick() {
-  if (document.hidden || !hasRunningSession()) {
+  if (document.hidden) {
     updatePolling();
     return;
   }
+  const active = hasRunningSession();
   await refreshQuota();
-  await refreshList();
-  if (state.selectedId) await openSession(state.selectedId);
+  // 静默轮询：不进入 loading 态、不提前 render，数据回来后再按签名增量刷新。
+  await refreshList({ silent: true });
+  // 只有活跃态才重刷详情：空闲时用户在看历史会话，没必要每轮把详情重取一遍。
+  if (active && state.selectedId) await openSession(state.selectedId, { silent: true });
   updatePolling();
+}
+
+/**
+ * 切回窗口/标签页时立即补一次静默刷新。
+ *
+ * 空闲态间隔长达 10s，不补这一次用户会看到「切回来还是旧数据」；外部新开的会话
+ * 也正是在这个时机才被发现。3s 冷却避免 focus 与 visibilitychange 连发双请求。
+ */
+function refreshOnResume() {
+  if (document.hidden) return;
+  const now = Date.now();
+  if (now - lastResumeRefreshAt < FOCUS_REFRESH_COOLDOWN_MS) return;
+  lastResumeRefreshAt = now;
+  void refreshQuota();
+  void refreshList({ silent: true });
 }
 
 function modelOptionsSignature(options) {
@@ -332,10 +388,13 @@ async function sendQuotedMessage(newConversation = false) {
   }
 }
 
-async function refreshList() {
+async function refreshList(opts = {}) {
   if (!state.caps?.serverTools) return;
-  state.loadingList = true;
-  render();
+  const silent = Boolean(opts?.silent);
+  if (!silent) {
+    state.loadingList = true;
+    render();
+  }
   try {
     const res = await app.callServerTool({
       name: 'cli_app_list',
@@ -357,8 +416,9 @@ async function refreshList() {
   }
 }
 
-async function openSession(conversationId) {
+async function openSession(conversationId, opts = {}) {
   if (!conversationId) return;
+  const silent = Boolean(opts?.silent);
   state.selectedId = conversationId;
   state.creatingNew = false;
   state.narrowView = 'detail';
@@ -370,8 +430,14 @@ async function openSession(conversationId) {
     render();
     return;
   }
-  state.loadingDetail = true;
-  render();
+  // 已经在展示同一会话时，不要闪白成「正在刷新会话...」：直接等新数据覆盖。
+  const alreadyShown = Boolean(
+    state.selectedSession?.conversationId === conversationId && state.selectedSession?.ok,
+  );
+  if (!silent && !alreadyShown) {
+    state.loadingDetail = true;
+    render();
+  }
   try {
     const res = await app.callServerTool({
       name: 'cli_app_get',
@@ -511,25 +577,218 @@ function downgradedBadgeHtml(s) {
     : '';
 }
 
+const SOURCE_APP_LABELS = { desktop: 'Desktop', cli: 'CLI', ide: 'IDE' };
+const SOURCE_FILTERS = [
+  { value: 'all', label: '全部' },
+  { value: 'desktop', label: 'Desktop' },
+  { value: 'cli', label: 'CLI' },
+  { value: 'ide', label: 'IDE' },
+];
+const TIME_GROUP_ORDER = ['today', 'yesterday', 'week', 'older'];
+const TIME_GROUP_LABELS = { today: '今天', yesterday: '昨天', week: '近 7 天', older: '更早' };
+/** 按项目分组时默认展开的最近活跃组数：再往后就是「很久没碰」的项目，折叠起来更清爽。 */
+const WORKSPACE_DEFAULT_OPEN = 3;
+
+function sourceAppOf(s) {
+  const app = String(s?.sourceApp || '');
+  return SOURCE_APP_LABELS[app] ? app : '';
+}
+
+/** 会话时间戳：优先桥端算好的 updatedAtMs，回落到 ISO 字符串。 */
+function sessionTimeMs(s) {
+  const ms = Number(s?.updatedAtMs);
+  if (Number.isFinite(ms) && ms > 0) return ms;
+  const parsed = Date.parse(s?.updatedAt || '');
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function startOfLocalDay(ms) {
+  const d = new Date(ms);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+/** 侧栏紧凑时间：今天只给 HH:mm，非今天给 MM-DD（年份对最近的会话没有信息量）。 */
+function compactTimeLabel(s, nowMs = Date.now()) {
+  const ms = sessionTimeMs(s);
+  if (!ms) return '';
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '';
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  if (ms >= startOfLocalDay(nowMs)) return `${hh}:${mi}`;
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${mm}-${dd}`;
+}
+
+function timeGroupKeyOf(ms, nowMs = Date.now()) {
+  if (!ms) return 'older';
+  const todayStart = startOfLocalDay(nowMs);
+  const dayMs = 86_400_000;
+  if (ms >= todayStart) return 'today';
+  if (ms >= todayStart - dayMs) return 'yesterday';
+  if (ms >= todayStart - 7 * dayMs) return 'week';
+  return 'older';
+}
+
+/** 当前数据里真实存在的来源；决定工具条上要出现哪几个胶囊。 */
+function availableSources() {
+  const set = new Set();
+  for (const s of Array.isArray(state.sessions) ? state.sessions : []) {
+    const app = sourceAppOf(s);
+    if (app) set.add(app);
+  }
+  return set;
+}
+
+function visibleSessions() {
+  const list = Array.isArray(state.sessions) ? state.sessions : [];
+  if (state.sourceFilter === 'all') return list;
+  return list.filter((s) => sourceAppOf(s) === state.sourceFilter);
+}
+
+function sourceBadgeHtml(s) {
+  const app = sourceAppOf(s);
+  if (!app) return '';
+  const label = SOURCE_APP_LABELS[app];
+  return `<span class="badge source-${app}" title="来源应用: ${label}">${label}</span>`;
+}
+
 function sessionCardHtml(s) {
   const active = s.conversationId === state.selectedId ? 'active' : '';
+  // 紧凑卡片不再单开 preview 行：完整标题、短 id、最后回复都收进 tooltip。
+  const tip = [s.title, s.shortId, s.lastReplyPreview ? `最后回复: ${s.lastReplyPreview}` : '']
+    .map((part) => String(part || '').trim())
+    .filter(Boolean)
+    .join(' · ');
+  const showSource = state.sourceFilter === 'all' && Boolean(sourceAppOf(s));
+  const showWorkspace = state.groupBy !== 'workspace' && Boolean(s.workspaceName);
   return `
         <div class="session-card ${active}" data-open-id="${escHtml(s.conversationId)}">
           <div class="session-card-head">
-            <div class="session-card-title">${escHtml(s.title)}</div>
-            <button type="button" class="btn btn-sm" data-quote-card="${escHtml(s.conversationId)}" title="引用此 CLI 会话">@Quote</button>
+            <div class="session-card-title" title="${escHtml(tip)}">${escHtml(s.title)}</div>
+            <button type="button" class="btn btn-sm btn-quote" data-quote-card="${escHtml(s.conversationId)}" title="引用此 CLI 会话">@Quote</button>
           </div>
           <div class="session-card-meta">
-            ${s.workspaceName ? `<span class="badge">${escHtml(s.workspaceName)}</span>` : ''}
+            ${showSource ? sourceBadgeHtml(s) : ''}
+            ${showWorkspace ? `<span class="badge">${escHtml(s.workspaceName)}</span>` : ''}
             ${channelBadgeHtml(s)}
             ${downgradedBadgeHtml(s)}
-            <span>${escHtml(s.shortId)}</span>
             <span>${s.turnCount || 0} 轮</span>
-            <span>${formatTime(s.updatedAt)}</span>
+            <span>${compactTimeLabel(s)}</span>
           </div>
-          ${s.lastReplyPreview ? `<div class="session-card-preview">${escHtml(s.lastReplyPreview)}</div>` : ''}
         </div>
       `;
+}
+
+function groupHasSelected(list) {
+  if (!state.selectedId) return false;
+  return list.some((s) => s && s.conversationId === state.selectedId);
+}
+
+/** 用户点过的分组以 groupToggleState 为准；没点过的按默认规则（搜索时一律展开）。 */
+function finalizeGroup(group, defaultOpen) {
+  const explicit = state.groupToggleState.get(group.key);
+  const open = explicit === undefined ? Boolean(defaultOpen) || groupHasSelected(group.sessions) : explicit;
+  return { ...group, collapsed: !open };
+}
+
+function defaultTimeGroupOpen(key, searching, todayCount, yesterdayCount) {
+  if (searching) return true;
+  if (key === 'today' || key === 'yesterday') return true;
+  // 今天/昨天已经有会话时，「近 7 天」只是补充信息，默认收起。
+  if (key === 'week') return todayCount + yesterdayCount === 0;
+  return false; // older
+}
+
+function buildTimeGroups(rows, searching, nowMs) {
+  const buckets = new Map(TIME_GROUP_ORDER.map((key) => [key, []]));
+  for (const s of rows) buckets.get(timeGroupKeyOf(sessionTimeMs(s), nowMs)).push(s);
+  const todayCount = buckets.get('today').length;
+  const yesterdayCount = buckets.get('yesterday').length;
+  return TIME_GROUP_ORDER.filter((key) => buckets.get(key).length > 0).map((key) => {
+    const list = buckets
+      .get(key)
+      .slice()
+      .sort((a, b) => sessionTimeMs(b) - sessionTimeMs(a));
+    return finalizeGroup(
+      { key: `time:${key}`, label: TIME_GROUP_LABELS[key], sessions: list },
+      defaultTimeGroupOpen(key, searching, todayCount, yesterdayCount),
+    );
+  });
+}
+
+function buildWorkspaceGroups(rows, searching) {
+  const buckets = new Map();
+  for (const s of rows) {
+    const name = String(s?.workspaceName || '').trim() || '未归类';
+    if (!buckets.has(name)) buckets.set(name, []);
+    buckets.get(name).push(s);
+  }
+  return [...buckets.entries()]
+    .map(([name, list]) => ({
+      key: `ws:${name}`,
+      label: name,
+      sessions: list.slice().sort((a, b) => sessionTimeMs(b) - sessionTimeMs(a)),
+      latest: Math.max(0, ...list.map(sessionTimeMs)),
+    }))
+    // 组内按时间倒序、组间按组内最新会话倒序：最该被看的那组永远在最上面。
+    .sort((a, b) => b.latest - a.latest)
+    .map((group, index) => finalizeGroup(group, searching || index < WORKSPACE_DEFAULT_OPEN));
+}
+
+function buildSessionGroups() {
+  const rows = visibleSessions();
+  if (rows.length === 0) return [];
+  const searching = Boolean(state.query.trim());
+  const nowMs = Date.now();
+  return state.groupBy === 'workspace'
+    ? buildWorkspaceGroups(rows, searching)
+    : buildTimeGroups(rows, searching, nowMs);
+}
+
+function sessionGroupHtml(group) {
+  return `
+        <div class="session-group${group.collapsed ? ' collapsed' : ''}">
+          <button type="button" class="session-group-header" data-toggle-group="${escHtml(group.key)}">
+            <span class="session-group-chevron">${group.collapsed ? '▸' : '▾'}</span>
+            <span class="session-group-label">${escHtml(group.label)}</span>
+            <span class="session-group-count">${group.sessions.length}</span>
+          </button>
+          ${
+            group.collapsed
+              ? ''
+              : `<div class="session-group-body">${group.sessions.map(sessionCardHtml).join('')}</div>`
+          }
+        </div>
+      `;
+}
+
+let lastFilterPillsHtml = '';
+
+/** 只重写真正变了的片段：胶囊集合偶尔才变，class 切换用 classList 就够了。 */
+function renderSidebarControls() {
+  const slot = document.getElementById('sidebar-slot');
+  if (!slot) return;
+  const present = availableSources();
+  if (state.sourceFilter !== 'all' && !present.has(state.sourceFilter)) state.sourceFilter = 'all';
+  const pills = slot.querySelector('.filter-pills');
+  if (pills) {
+    const html = SOURCE_FILTERS.filter((f) => f.value === 'all' || present.has(f.value))
+      .map(
+        (f) =>
+          `<button type="button" class="filter-pill${state.sourceFilter === f.value ? ' active' : ''}" data-source-filter="${f.value}">${f.label}</button>`,
+      )
+      .join('');
+    if (html !== lastFilterPillsHtml) {
+      lastFilterPillsHtml = html;
+      pills.innerHTML = html;
+    }
+  }
+  slot.querySelectorAll('[data-group-by]').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-group-by') === state.groupBy);
+  });
 }
 
 function renderSidebar() {
@@ -541,8 +800,17 @@ function renderSidebar() {
         <input id="search-input" class="search-input" type="search" placeholder="搜索 CLI 会话 / 目录 / 模型..." />
         <button type="button" class="btn btn-sm" id="btn-refresh">刷新</button>
       </div>
+      <div class="sidebar-controls">
+        <div class="filter-pills"></div>
+        <div class="group-switch">
+          <button type="button" class="group-btn" data-group-by="time" title="按本机日历日分组">按时间</button>
+          <button type="button" class="group-btn" data-group-by="workspace" title="按项目目录分组">按项目</button>
+        </div>
+      </div>
       <div class="session-list"></div>
     `;
+    lastSidebarHtml = ''; // 外层骨架刚重建过，列表必须重新落盘
+    lastFilterPillsHtml = '';
     bindSidebarEvents();
   }
 
@@ -551,12 +819,22 @@ function renderSidebar() {
   const refresh = document.getElementById('btn-refresh');
   if (refresh) refresh.disabled = state.loadingList;
 
+  renderSidebarControls();
+
   const list = slot.querySelector('.session-list');
   if (!list) return;
-  list.innerHTML =
-    state.sessions.length > 0
-      ? state.sessions.map(sessionCardHtml).join('')
-      : '<div class="empty-state">暂无 CLI 会话记录<br/><small>点击右上角“+ 新建 CLI”或在 DSH 运行 agy_run</small></div>';
+  const groups = buildSessionGroups();
+  const listHtml =
+    groups.length > 0
+      ? groups.map(sessionGroupHtml).join('')
+      : state.sessions.length > 0
+        ? '<div class="empty-state">当前筛选下没有会话<br/><small>点「全部」可显示所有来源</small></div>'
+        : '<div class="empty-state">暂无 CLI 会话记录<br/><small>点击右上角“+ 新建 CLI”或在 DSH 运行 agy_run</small></div>';
+  // 签名无变化就一个字都不重写：这是消除左侧栏闪烁的关键。
+  if (listHtml !== lastSidebarHtml) {
+    lastSidebarHtml = listHtml;
+    list.innerHTML = listHtml;
+  }
 }
 
 function bindSidebarEvents() {
@@ -571,10 +849,48 @@ function bindSidebarEvents() {
   }
   document.getElementById('btn-refresh')?.addEventListener('click', () => void refreshList());
 
+  // 工具条：来源筛选 / 分组切换。骨架重建时才会重新绑定，一次点击只改偏好再重绘。
+  const controls = document.querySelector('#sidebar-slot .sidebar-controls');
+  if (controls) {
+    controls.addEventListener('click', (e) => {
+      const pill = e.target.closest('[data-source-filter]');
+      if (pill) {
+        const next = pill.getAttribute('data-source-filter') || 'all';
+        if (next !== state.sourceFilter) {
+          state.sourceFilter = next;
+          renderSidebar();
+        }
+        return;
+      }
+      const groupBtn = e.target.closest('[data-group-by]');
+      if (groupBtn) {
+        const next = groupBtn.getAttribute('data-group-by') === 'workspace' ? 'workspace' : 'time';
+        if (next !== state.groupBy) {
+          state.groupBy = next;
+          renderSidebar();
+        }
+      }
+    });
+  }
+
   const list = document.querySelector('#sidebar-slot .session-list');
   if (!list) return;
   // Delegated once on the stable list container; cards are rebuilt freely.
   list.addEventListener('click', (e) => {
+    // 分组折叠：折叠态不渲染子卡片，DOM 因此更轻。
+    const groupHeader = e.target.closest('[data-toggle-group]');
+    if (groupHeader) {
+      e.stopPropagation();
+      const key = groupHeader.getAttribute('data-toggle-group') || '';
+      if (!key) return;
+      const groupEl = groupHeader.closest('.session-group');
+      const collapsedNow = Boolean(groupEl?.classList.contains('collapsed'));
+      state.groupToggleState.set(key, collapsedNow); // 现在折叠 -> 展开
+      if (collapsedNow) state.collapsedGroups.delete(key);
+      else state.collapsedGroups.add(key);
+      renderSidebar();
+      return;
+    }
     const quoteBtn = e.target.closest('[data-quote-card]');
     if (quoteBtn) {
       e.stopPropagation();
@@ -630,20 +946,23 @@ function renderDetail() {
   }
   detailSessionKey = key;
 
+  let headerHtml = '';
+  let bodyHtml = '';
+
   if (state.creatingNew) {
-    headerSlot.innerHTML = `<div style="display:flex;align-items:center;gap:8px;">
+    headerHtml = `<div style="display:flex;align-items:center;gap:8px;">
             <button type="button" class="btn btn-sm back-btn" id="btn-back">← 列表</button>
             <strong>新建后台 CLI 会话</strong>
           </div>`;
-    scroll.innerHTML = `<div class="empty-state">在下方输入任务，将通过 ${
+    bodyHtml = `<div class="empty-state">在下方输入任务，将通过 ${
       state.bridgeOnline ? 'DSH 桥（ACP 后台）' : '本地 agy CLI'
     } 启动新会话。</div>`;
     composerSlot.hidden = false;
     renderComposer(true);
   } else if (!sess || !sess.ok) {
-    headerSlot.innerHTML = `<button type="button" class="btn btn-sm back-btn" id="btn-back">← 列表</button>
+    headerHtml = `<button type="button" class="btn btn-sm back-btn" id="btn-back">← 列表</button>
           <span>请选择一个 CLI 会话</span>`;
-    scroll.innerHTML = `<div class="empty-state">${
+    bodyHtml = `<div class="empty-state">${
       state.loadingDetail ? '正在加载会话轨迹...' : '从左侧选择一个 CLI 会话以查看详情并 @[Quote] 引用'
     }</div>`;
     composerSlot.hidden = true;
@@ -662,7 +981,7 @@ function renderDetail() {
               <span>缓存命中 ${hitPct}</span>
               ${Number.isFinite(lastElapsed) ? `<span>本轮 ${(lastElapsed / 1000).toFixed(1)}s</span>` : ''}
             </div>`;
-    headerSlot.innerHTML = `<div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+    headerHtml = `<div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
           <button type="button" class="btn btn-sm back-btn" id="btn-back">← 列表</button>
           <div style="min-width:0;">
             <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(sess.title)}</div>
@@ -677,21 +996,41 @@ function renderDetail() {
           </div>
         </div>
         <div style="display:flex;gap:6px;">
+          ${
+            app.isVsCode
+              ? `<button type="button" class="btn btn-sm" id="btn-ide-open-diff">打开 Diff</button>
+                 <button type="button" class="btn btn-sm" id="btn-ide-export-ledger">导出 Token 账单</button>`
+              : ''
+          }
           <button type="button" class="btn btn-sm btn-primary" id="btn-quote-summary">
             ${canQuoteContext() ? '@[Quote] 引用摘要' : '复制 @[Quote]'}
           </button>
         </div>`;
-    scroll.innerHTML = state.loadingDetail
+    bodyHtml = state.loadingDetail
       ? '<div class="empty-state">正在刷新会话...</div>'
       : buildTurnBlocks(sess);
     composerSlot.hidden = false;
     renderComposer(false);
   }
 
+  // 分别比对 header / body：只有真正变化的槽位才重写，滚动位置也只在 body 重写后恢复。
+  const headerChanged = headerHtml !== lastDetailHeaderHtml;
+  if (headerChanged) {
+    lastDetailHeaderHtml = headerHtml;
+    headerSlot.innerHTML = headerHtml;
+  }
+  const scrollChanged = bodyHtml !== lastDetailScrollHtml;
+  if (scrollChanged) {
+    lastDetailScrollHtml = bodyHtml;
+    scroll.innerHTML = bodyHtml;
+  }
+
   detailLive = !state.loadingDetail;
-  bindDetailHeaderEvents();
-  if (sameSession) restoreDetailState();
-  else scroll.scrollTop = 0;
+  if (headerChanged || !scroll.dataset.bound) bindDetailHeaderEvents();
+  if (scrollChanged) {
+    if (sameSession) restoreDetailState();
+    else scroll.scrollTop = 0;
+  }
 }
 
 function bindDetailHeaderEvents() {
@@ -701,6 +1040,18 @@ function bindDetailHeaderEvents() {
   });
   document.getElementById('btn-quote-summary')?.addEventListener('click', () => {
     quoteSessionSummary(state.selectedSession);
+  });
+  // IDE 宿主专属动作：只向扩展发单向通知，不改变本页渲染状态。
+  document.getElementById('btn-ide-open-diff')?.addEventListener('click', () => {
+    void app.postAction('ide_open_diff', {
+      conversationId: state.selectedSession?.conversationId || state.selectedId || '',
+    });
+  });
+  document.getElementById('btn-ide-export-ledger')?.addEventListener('click', () => {
+    void app.postAction('ide_export_ledger', {
+      conversationId: state.selectedSession?.conversationId || state.selectedId || '',
+      usage: state.selectedSession?.usage || null,
+    });
   });
 
   const scroll = document.getElementById('detail-scroll');
@@ -883,10 +1234,12 @@ function mountSkeleton() {
     <div class="app-shell">
       <header class="topbar">
         <div class="topbar-title" id="topbar-title"></div>
+        <div class="topbar-meta" id="topbar-meta"></div>
         <div class="topbar-actions">
           <button type="button" class="btn btn-sm" id="btn-new-cli">+ 新建 CLI</button>
         </div>
       </header>
+      <div id="radar-banner-slot" hidden></div>
       <div id="quote-tray-slot"></div>
       <main class="main-split narrow-list" id="main-split">
         <aside class="sidebar-pane" id="sidebar-slot"></aside>
@@ -904,6 +1257,14 @@ function mountSkeleton() {
   composerSignature = '';
   detailSessionKey = '';
   detailLive = false;
+  // DOM 已被整体重建：签名全部作废，保证下一帧各槽位重新落盘。
+  lastTopbarTitleHtml = '';
+  lastTopbarMetaHtml = '';
+  lastSidebarHtml = '';
+  lastRadarHtml = '';
+  lastQuoteTrayHtml = '';
+  lastDetailHeaderHtml = '';
+  lastDetailScrollHtml = '';
   bindShellEvents();
   return true;
 }
@@ -919,6 +1280,7 @@ function bindShellEvents() {
 function renderTopbar() {
   const el = document.getElementById('topbar-title');
   if (!el) return;
+  const metaEl = document.getElementById('topbar-meta');
   const q = state.quota;
   const fiveWarn = q && Number.isFinite(q.fiveHourPct) && q.fiveHourPct < QUOTA_WARN_FIVE_PCT;
   const weekWarn = q && Number.isFinite(q.sevenDayPct) && q.sevenDayPct < QUOTA_WARN_WEEK_PCT;
@@ -957,26 +1319,89 @@ function renderTopbar() {
         const tok = s.stats.tokens || {};
         const pct = (value) => `${Math.round((Number(value) || 0) * 100)}%`;
         const failing = Number(run.failureRate) >= 0.3;
-        return `<span class="badge ${failing ? 'accent' : ''}" title="近 24h 桥接经济性（仅聚合数字，不含对话原文）">24h 续接 ${pct(
+        return `<span class="badge badge-stats ${failing ? 'accent' : ''}" title="近 24h 桥接经济性（仅聚合数字，不含对话原文）">24h 续接 ${pct(
           run.resumeRate,
         )} · 缓存 ${pct(tok.cacheHitRate)} · 失败 ${pct(run.failureRate)}</span>`;
       })()
     : '';
-  el.innerHTML = `
+  const titleHtml = `
     <span class="status-dot ${state.bridgeOnline ? 'online' : ''}" title="${
       state.bridgeOnline ? 'DSH 桥在线（ACP 后台 + 按需 CLI）' : '独立本地模式（DSH 未运行）'
     }"></span>
-    <span>CLI 会话 (DSH)</span>
+    <span class="topbar-brand">CLI 会话 (DSH)</span>
     <span class="badge badge-sessions">${state.sessions.length} 个会话</span>
-    ${quotaBars}
-    ${statsBadge}
   `;
+  if (titleHtml !== lastTopbarTitleHtml) {
+    lastTopbarTitleHtml = titleHtml;
+    el.innerHTML = titleHtml;
+  }
+  const metaHtml = `${quotaBars}${statsBadge}`;
+  if (metaEl && metaHtml !== lastTopbarMetaHtml) {
+    lastTopbarMetaHtml = metaHtml;
+    metaEl.innerHTML = metaHtml;
+  }
+}
+
+/**
+ * 归一化 IDE 伴生扩展推来的预警快照。
+ * 容忍 level/severity、detail/message/summary 等同义字段；无法识别时降级为 ok（不显示）。
+ */
+function normalizeRadarSnapshot(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const level = String(raw.severity || raw.level || '').trim().toLowerCase();
+  const severity =
+    level === 'crit' || level === 'critical' || level === 'error'
+      ? 'crit'
+      : level === 'warn' || level === 'warning'
+        ? 'warn'
+        : 'ok';
+  return {
+    severity,
+    title: String(raw.title || '').trim(),
+    message: String(raw.message || raw.detail || raw.summary || '').trim(),
+    at: Number(raw.at || raw.updatedAt || 0) || 0,
+  };
+}
+
+/**
+ * 安静常驻预警横幅：单行、不弹模态、不抢焦点；ok 或空快照时整块隐藏（不占高度）。
+ * 两个动作都走 `app.postAction` 通知 IDE 宿主，UI 侧不等待、不阻塞。
+ */
+function renderRadarBanner() {
+  const slot = document.getElementById('radar-banner-slot');
+  if (!slot) return;
+  const radar = state.radar;
+  const hidden = !radar || radar.severity === 'ok' || !(radar.title || radar.message);
+  slot.hidden = hidden;
+  const html = hidden
+    ? ''
+    : `<div class="radar-banner ${radar.severity}" role="status" aria-live="polite">
+      <span class="radar-tag">${radar.severity === 'crit' ? '严重' : '预警'}</span>
+      <span class="radar-text" title="${escHtml([radar.title, radar.message].filter(Boolean).join(' · '))}">${escHtml([radar.title, radar.message].filter(Boolean).join(' · '))}</span>
+      <span class="radar-actions">
+        <button type="button" class="btn btn-sm" id="btn-radar-dispatch">派给 DSH 修复</button>
+        <button type="button" class="btn btn-sm" id="btn-radar-snapshot">生成 433B 快照</button>
+      </span>
+    </div>`;
+  if (html === lastRadarHtml) return;
+  lastRadarHtml = html;
+  slot.innerHTML = html;
+  if (hidden) return;
+  document.getElementById('btn-radar-dispatch')?.addEventListener('click', () => {
+    void app.postAction('ide_dispatch_fix', { radar });
+  });
+  document.getElementById('btn-radar-snapshot')?.addEventListener('click', () => {
+    void app.postAction('ide_snapshot_433b', { radar });
+  });
 }
 
 function renderQuoteTraySlot() {
   const slot = document.getElementById('quote-tray-slot');
   if (!slot) return;
-  slot.innerHTML = renderQuoteTray();
+  const html = renderQuoteTray();
+  if (html === lastQuoteTrayHtml) return;
+  lastQuoteTrayHtml = html;
+  slot.innerHTML = html;
   document.getElementById('btn-clear-quotes')?.addEventListener('click', () => void clearQuotes());
   document.getElementById('btn-send-quote')?.addEventListener('click', () => {
     void sendQuotedMessage(!canQuoteContext());
@@ -1007,6 +1432,7 @@ function renderToast() {
 function render() {
   if (!mountSkeleton()) return;
   renderTopbar();
+  renderRadarBanner();
   renderQuoteTraySlot();
   renderMainSplitClass();
   renderSidebar();
@@ -1047,9 +1473,22 @@ app.onhostcontextchanged = (ctx) => {
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
 
+// IDE 伴生扩展的常驻预警：必须在 connect() 之前订阅，避免错过首帧推送。
+// 原生 MCP App 宿主没有该事件，适配层保证这里是安全的空订阅。
+app.onRadarUpdate?.((snapshot) => {
+  state.radar = normalizeRadarSnapshot(snapshot);
+  renderRadarBanner();
+});
+
 render();
 
-document.addEventListener('visibilitychange', () => updatePolling());
+// 隐藏即停表；切回标签页立刻补一次（不等长间隔跳完）。
+document.addEventListener('visibilitychange', () => {
+  updatePolling();
+  if (!document.hidden) refreshOnResume();
+});
+// 窗口获得焦点也补一次：切回窗口时标签页可能一直可见，visibilitychange 不会触发。
+window.addEventListener('focus', () => refreshOnResume());
 
 await app.connect();
 state.caps = app.getHostCapabilities() || {};
@@ -1058,3 +1497,6 @@ if (hostCtx?.theme) applyDocumentTheme(hostCtx.theme);
 if (hostCtx?.styles?.variables) applyHostStyleVariables(hostCtx.styles.variables);
 render();
 void refreshQuota();
+updatePolling();
+// 首屏列表可能还空着（render() 只画骨架）：不靠轮询等 10s，立即拉一次。
+if (state.sessions.length === 0) void refreshList({ silent: true });

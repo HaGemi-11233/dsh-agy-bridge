@@ -11,6 +11,7 @@ import {
   DEFAULT_FIVE_HOUR_QUOTA_THRESHOLD,
   DEFAULT_WEEKLY_QUOTA_THRESHOLD,
   getCachedAgyUsage,
+  probeAgyUsage,
 } from './usage-probe.mjs';
 import { getAcpStats } from './acp-driver.mjs';
 import { formatBridgeStatsLine, parseWindowMs, summarizeBridgeAudit } from './audit-stats.mjs';
@@ -99,6 +100,42 @@ export function buildQuotaView(snapshot) {
     error: typeof q.error === 'string' ? q.error : '',
     sampledAt: Date.now(),
   };
+}
+
+/**
+ * 冷启动兜底：`/bridge/cli/quota` 读的是 usage-probe 的同步缓存（热路径零延迟），
+ * 进程刚起且无人探测过时缓存为空（`no cached usage yet`）。这里在返回陈旧视图的同时
+ * 放一次非阻塞后台刷新（60s 冷却 + usage-probe 自身的 inflight 合并与失败退避），
+ * 下一次轮询即可拿到真实水位；本函数绝不 await，绝不改变本次响应。
+ * 返回是否真的发起了刷新（供测试断言冷却是否生效）。
+ */
+const QUOTA_REFRESH_COOLDOWN_MS = 60 * 1000;
+let lastQuotaRefreshKickAt = 0;
+
+export function kickQuotaRefreshIfCold(snapshot, options = {}) {
+  // 冷启动（无快照 / 快照失败）→ 补刷；带有效 probedAt 且已过期的正常快照 → 也补刷，
+  // 否则额度面板会一直停在进程启动后第一次探测的水位（右下角额度不实时更新的根因）。
+  // 新鲜快照、以及没有 probedAt 的旧形状 { ok:true } 一律不动。
+  const now = Number.isFinite(Number(options.now)) ? Number(options.now) : Date.now();
+  const isCold = !snapshot || snapshot.ok !== true;
+  if (!isCold) {
+    const probedAtMs = typeof snapshot.probedAt === 'string' ? Date.parse(snapshot.probedAt) : NaN;
+    if (!Number.isFinite(probedAtMs)) return false;
+    const rawMaxAge = Number(options.maxAgeMs);
+    const maxAgeMs =
+      Number.isFinite(rawMaxAge) && rawMaxAge >= 0 ? rawMaxAge : QUOTA_REFRESH_COOLDOWN_MS;
+    if (now - probedAtMs < maxAgeMs) return false;
+  }
+  const prober = typeof options.prober === 'function' ? options.prober : probeAgyUsage;
+  if (now - lastQuotaRefreshKickAt < QUOTA_REFRESH_COOLDOWN_MS) return false;
+  lastQuotaRefreshKickAt = now;
+  try {
+    const task = prober();
+    if (task && typeof task.catch === 'function') task.catch(() => {});
+  } catch {
+    /* 后台刷新失败不影响本次响应 */
+  }
+  return true;
 }
 
 function sendJson(res, status, body, extraHeaders = {}) {
@@ -232,10 +269,49 @@ function findWorkspaceByPath(workspaceRegistry, targetPath) {
   return findWorkspaceByPathDetailed(workspaceRegistry, targetPath).matched;
 }
 
-// T7 第三级：未命中时把 cwd 自动登记为命名工作区（title 取目录名）。
+// 并发自动登记去重（根治「同一新目录并发建会话 → 重复 create → 降级 cwd → 未分组」）：
+// WeakMap 按 workspaceRegistry 实例隔离，避免不同单测/不同注册表之间串台；
+// 内层 Map 以 normalizePathKey 归一化路径为键，缓存「正在登记中」的 Promise。
+const inFlightWorkspaceRegistrations = new WeakMap();
+
+function inFlightMapFor(workspaceRegistry) {
+  let map = inFlightWorkspaceRegistrations.get(workspaceRegistry);
+  if (!map) {
+    map = new Map();
+    inFlightWorkspaceRegistrations.set(workspaceRegistry, map);
+  }
+  return map;
+}
+
+// 同一归一化路径的并发请求共享同一次 create：首个请求真正登记，其余 await 同一个 Promise，
+// 保证 N 个并发 create-session 只产生 1 个工作区、且全部拿到同一个 workspaceId。
+async function autoRegisterWorkspaceForPath(workspaceRegistry, targetPath) {
+  if (!workspaceRegistry || typeof workspaceRegistry.create !== 'function') return '';
+  const trimmedTarget = trimStr(targetPath);
+  // 非对象 registry 无法作为 WeakMap 键；空路径不可能登记成功：两者都直接走单次登记。
+  if (!trimmedTarget || (typeof workspaceRegistry !== 'object' && typeof workspaceRegistry !== 'function')) {
+    return await performWorkspaceRegistration(workspaceRegistry, targetPath);
+  }
+  // 与 findWorkspaceByPathDetailed 同口径：先 resolve 再归一，同一目录的不同写法合并到同一个键。
+  const key = normalizePathKey(resolve(trimmedTarget));
+  const inFlight = inFlightMapFor(workspaceRegistry);
+  const pending = inFlight.get(key);
+  if (pending) return await pending;
+
+  const task = performWorkspaceRegistration(workspaceRegistry, targetPath);
+  inFlight.set(key, task);
+  try {
+    return await task;
+  } finally {
+    // 只清理自己写入的那一条，避免与后续同键登记互相覆盖。
+    if (inFlight.get(key) === task) inFlight.delete(key);
+  }
+}
+
+// T7 第三级（去重后的实际登记动作）：未命中时把 cwd 自动登记为命名工作区（title 取目录名）。
 // registry.create(path, title) 的 title 是字符串第二参；返回体缺 id 时按路径重新解析一次；
 // 两次尝试都失败则返回 ''，由调用方降级为 resolvedCwd。
-async function autoRegisterWorkspaceForPath(workspaceRegistry, targetPath) {
+async function performWorkspaceRegistration(workspaceRegistry, targetPath) {
   if (!workspaceRegistry || typeof workspaceRegistry.create !== 'function') return '';
   const parts = String(targetPath || '').split(/[\\/]+/).filter(Boolean);
   const title = parts.length ? parts[parts.length - 1] : '';
@@ -410,6 +486,33 @@ function summarizeSessionEvents(events = [], options = {}) {
     });
   }
   return { messages: out.slice(-limit), lastSeq };
+}
+
+function normalizeMessagesMode(mode) {
+  return typeof mode === 'string' && mode.trim().toLowerCase() === 'all' ? 'all' : 'final_only';
+}
+
+/**
+ * messagesMode 收敛：final_only（默认）只留最后 1 条，避免 AGY 侧被整段中间消息灌满上下文；
+ * all 原样返回。恒返回 { messages, omittedIntermediateCount }。
+ */
+export function applyMessagesMode(messages, mode = 'final_only') {
+  const list = Array.isArray(messages) ? messages : [];
+  if (normalizeMessagesMode(mode) === 'all' || list.length <= 1) {
+    return { messages: list, omittedIntermediateCount: 0 };
+  }
+  return { messages: list.slice(-1), omittedIntermediateCount: list.length - 1 };
+}
+
+/** 把 messages + omittedIntermediateCount 折进响应体；未裁剪时不写该字段，保持旧响应形状。 */
+function shapeMessagesPayload(messages, mode) {
+  const shaped = applyMessagesMode(messages, mode);
+  return {
+    messages: shaped.messages,
+    ...(shaped.omittedIntermediateCount > 0
+      ? { omittedIntermediateCount: shaped.omittedIntermediateCount }
+      : {}),
+  };
 }
 
 const MCP_TOOLS = [
@@ -664,7 +767,11 @@ async function promptNewSession(ctx, { sessionId = '', conversationId = '', text
 }
 
 // 层内最简 wait 兜底（deps 未注入时使用）：轮询 sessionQuery 直到出现 assistant 消息或超时。
-async function basicWaitForTurn(ctx, { sessionId = '', sinceSeq = 0, timeoutSec = 240 } = {}) {
+async function basicWaitForTurn(
+  ctx,
+  { sessionId = '', sinceSeq = 0, timeoutSec = 240, messagesMode = 'final_only' } = {},
+) {
+  const effectiveMessagesMode = normalizeMessagesMode(messagesMode);
   const startedAt = Date.now();
   const baseline = Number.isFinite(Number(sinceSeq)) ? Number(sinceSeq) : 0;
   const sessionQuery = getService(ctx, 'sessionQuery');
@@ -679,7 +786,7 @@ async function basicWaitForTurn(ctx, { sessionId = '', sinceSeq = 0, timeoutSec 
       sessionRunning: false,
       lastSeq: baseline,
       elapsedSec: 0,
-      messages: [],
+      ...shapeMessagesPayload([], effectiveMessagesMode),
     };
   }
   let lastSeq = baseline;
@@ -700,10 +807,26 @@ async function basicWaitForTurn(ctx, { sessionId = '', sinceSeq = 0, timeoutSec 
     }
     const elapsedSec = Number(((Date.now() - startedAt) / 1000).toFixed(2));
     if (messages.length > 0) {
-      return { ok: true, status: 'completed', sessionId, sessionRunning: false, lastSeq, elapsedSec, messages };
+      return {
+        ok: true,
+        status: 'completed',
+        sessionId,
+        sessionRunning: false,
+        lastSeq,
+        elapsedSec,
+        ...shapeMessagesPayload(messages, effectiveMessagesMode),
+      };
     }
     if (Date.now() >= deadline) {
-      return { ok: true, status: 'timeout', sessionId, sessionRunning: false, lastSeq, elapsedSec, messages };
+      return {
+        ok: true,
+        status: 'timeout',
+        sessionId,
+        sessionRunning: false,
+        lastSeq,
+        elapsedSec,
+        ...shapeMessagesPayload(messages, effectiveMessagesMode),
+      };
     }
     await new Promise((r) => setTimeout(r, 500));
   }
@@ -1004,12 +1127,19 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
     if (prompted && opts.wait === true) {
       const rawSec = Number(opts.timeoutSec);
       const waitSec = Number.isFinite(rawSec) && rawSec > 0 ? Math.min(300, Math.max(1, rawSec)) : 240;
+      const effectiveMessagesMode = normalizeMessagesMode(opts.messagesMode);
       const waitFn =
         typeof deps.waitForTurn === 'function'
           ? deps.waitForTurn
           : (payload) => basicWaitForTurn(ctx, payload);
       turnResult = await Promise.resolve(
-        waitFn({ sessionId: newSessionId, conversationId, sinceSeq: 0, timeoutSec: waitSec }),
+        waitFn({
+          sessionId: newSessionId,
+          conversationId,
+          sinceSeq: 0,
+          timeoutSec: waitSec,
+          messagesMode: effectiveMessagesMode,
+        }),
       ).catch((err) => ({
         ok: false,
         status: 'error',
@@ -1018,6 +1148,10 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
         lastSeq: 0,
         messages: [],
       }));
+      // 注入的 waitForTurn 未必认识 messagesMode，这里兜底再收敛一次（对 final_only 幂等）。
+      if (turnResult && typeof turnResult === 'object') {
+        turnResult = { ...turnResult, ...shapeMessagesPayload(turnResult.messages, effectiveMessagesMode) };
+      }
     }
   }
 
@@ -1247,7 +1381,10 @@ export async function startBridgeServer(ctx, store, config = {}) {
     maxTextChars = 8000,
     includeSystem = false,
     stallTimeoutSec,
+    messagesMode = 'final_only',
   } = {}) {
+    const effectiveMessagesMode = normalizeMessagesMode(messagesMode);
+    const withMessagesMode = (list) => shapeMessagesPayload(list, effectiveMessagesMode);
     // ask_/apr_ 前缀自动分流（MCP 与 REST 共用，契约 §3.3）。
     const rawAskId = typeof askId === 'string' ? askId.trim() : '';
     const rawApprovalId = typeof approvalId === 'string' ? approvalId.trim() : '';
@@ -1365,7 +1502,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
         sessionRunning: false,
         lastSeq: initialDelta.lastSeq,
         elapsedSec: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
-        messages: initialDelta.messages,
+        ...withMessagesMode(initialDelta.messages),
       };
     }
 
@@ -1413,7 +1550,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
                 stalledForSec: Number(((Date.now() - lastActivityAt) / 1000).toFixed(2)),
                 stallTimeoutSec: effectiveStallSec,
                 elapsedSec: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
-                messages: delta.messages,
+                ...withMessagesMode(delta.messages),
               });
             }
             return;
@@ -1427,7 +1564,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
               sessionRunning: false,
               lastSeq: delta.lastSeq,
               elapsedSec: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
-              messages: delta.messages,
+              ...withMessagesMode(delta.messages),
             });
           }
         } finally {
@@ -1481,7 +1618,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
           sessionRunning: running,
           lastSeq: delta.lastSeq,
           elapsedSec: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
-          messages: delta.messages,
+          ...withMessagesMode(delta.messages),
         });
       }, waitMs);
       timeoutTimer.unref?.();
@@ -1917,7 +2054,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
         return await promise;
       }
       case 'dsh_create_session':
-        return await createSession(args);
+        return await createSession({ ...args, messagesMode: normalizeMessagesMode(args.messagesMode) });
       case 'dsh_exec': {
         const result = await runDelegatedExec({
           command: args.command,
@@ -1976,6 +2113,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
           maxTextChars: args.maxTextChars,
           includeSystem: args.includeSystem,
           stallTimeoutSec: args.stallTimeoutSec,
+          messagesMode: normalizeMessagesMode(args.messagesMode),
         });
       default:
         return { isError: true, error: `Unknown tool: ${toolName}`, code: -32602 };
@@ -2171,7 +2309,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
       if (url.pathname === '/bridge/wait-turn' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        const out = await waitForTurn(body);
+        const out = await waitForTurn({ ...body, messagesMode: normalizeMessagesMode(body.messagesMode) });
         return sendJson(res, out?.status && typeof out.status === 'number' ? out.status : out?.ok === false ? 404 : 200, out);
       }
 
@@ -2201,7 +2339,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
       if (url.pathname === '/bridge/create-session' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        const out = await createSession(body);
+        const out = await createSession({ ...body, messagesMode: normalizeMessagesMode(body.messagesMode) });
         return sendJson(res, typeof out?.status === 'number' ? out.status : out?.ok === false ? 400 : 200, out);
       }
 
@@ -2299,6 +2437,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
         } catch {
           snapshot = null;
         }
+        // 冷启动（无缓存）时补一次非阻塞后台刷新；响应仍用当前陈旧视图，绝不阻塞。
+        // 仅当走生产默认的缓存读取器时才补刷：注入的 getQuotaSnapshot（测试接缝）一律不动。
+        if (getQuotaSnapshot === getCachedAgyUsage) kickQuotaRefreshIfCold(snapshot);
         return sendJson(res, 200, buildQuotaView(snapshot));
       }
 

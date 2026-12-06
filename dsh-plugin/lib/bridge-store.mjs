@@ -106,6 +106,20 @@ export function normalizeCwdForCompare(value) {
 }
 
 /**
+ * 绑定键专用归一化：统一 `/`、去尾斜杠、Windows 下小写。
+ * 与 `normalizeCwdForCompare` 刻意分开：后者会剥盘符并始终小写（只用于「是否同一工作区」比较），
+ * 绑定键需要保留可读路径形态，只在大小写不敏感的平台折叠大小写。
+ */
+function normalizeBindingCwd(value) {
+  let s = String(value || '').trim();
+  if (!s) return '';
+  s = s.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!s) return '/';
+  if (process.platform === 'win32') s = s.toLowerCase();
+  return s;
+}
+
+/**
  * 自动续接判定（纯函数）：5 条护栏全过才复用上轮 conversationId，否则返回空 id。
  * 返回 `{ conversationId, reason }`，`reason` 用于审计排障。
  */
@@ -380,20 +394,36 @@ export class BridgeStore {
     }
   }
 
-  bindConversation(conversationId, sessionId) {
+  /**
+   * 绑定 conversationId -> sessionId。
+   * 传了非空 `cwd` 时额外写一份 `${normCwd}::${cid}` 复合键，用于同一 conversationId
+   * 在不同工作区之间的隔离；单 `cid` 键始终照写，旧调用方（含持久化重建）保持 100% 兼容。
+   */
+  bindConversation(conversationId, sessionId, cwd = '') {
     if (typeof conversationId !== 'string' || !conversationId.trim()) return;
     if (typeof sessionId !== 'string' || !sessionId.trim()) return;
     const cid = conversationId.trim();
     const sid = sessionId.trim();
+    const normCwd = normalizeBindingCwd(cwd);
     this.bindings.set(cid, sid);
+    if (normCwd) this.bindings.set(`${normCwd}::${cid}`, sid);
     this.reverseBindings.set(sid, cid);
     trimMapBySize(this.bindings, MAX_MAP_ENTRIES);
     trimMapBySize(this.reverseBindings, MAX_MAP_ENTRIES);
   }
 
-  getBoundSession(conversationId) {
+  /**
+   * 读取绑定：传 `cwd` 时优先复合键，未命中（或未传 `cwd`）回退单 `cid` 键。
+   */
+  getBoundSession(conversationId, cwd = '') {
     if (typeof conversationId !== 'string' || !conversationId.trim()) return '';
-    return this.bindings.get(conversationId.trim()) || '';
+    const cid = conversationId.trim();
+    const normCwd = normalizeBindingCwd(cwd);
+    if (normCwd) {
+      const scoped = this.bindings.get(`${normCwd}::${cid}`);
+      if (scoped) return scoped;
+    }
+    return this.bindings.get(cid) || '';
   }
 
   getBoundConversation(sessionId) {

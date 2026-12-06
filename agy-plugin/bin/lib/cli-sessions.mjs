@@ -216,11 +216,12 @@ async function readSummariesMap(cliHome) {
   try {
     const { DatabaseSync } = await import('node:sqlite');
     db = new DatabaseSync(dbPath, { open: true, readOnly: true });
+    // 不按 app_data_dir 过滤：IDE / CLI / 桌面共用同一张摘要表，列本身可能不存在于旧库，
+    // 因此只挑选与来源无关的公共列，并在 SQL 层完全不引用 app_data_dir。
     const rows = db
       .prepare(
         `SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status
-         FROM conversation_summaries
-         WHERE app_data_dir = 'antigravity-cli'`,
+         FROM conversation_summaries`,
       )
       .all();
     for (const r of rows) {
@@ -321,17 +322,78 @@ function summarizeTranscriptLines(raw) {
   };
 }
 
-export async function listCliSessions({ query = '', limit = 40, cliHome, warmProvider } = {}) {
-  const root = resolveCliHome(cliHome);
-  const brainDir = join(root, 'brain');
-  const presenceDir = join(root, 'presence');
-  // 测试接缝：允许注入桥端探测结果（默认仍走真实 /bridge/cli/warm）。
-  const fetchWarm = typeof warmProvider === 'function' ? warmProvider : fetchWarmStatusSafe;
+/** 根目录后缀 -> 来源应用：antigravity-ide => ide，antigravity-cli => cli，antigravity => desktop。 */
+export function inferSourceApp(rootPath) {
+  const norm = String(rootPath || '')
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  const leaf = norm.slice(norm.lastIndexOf('/') + 1);
+  if (leaf === 'antigravity-ide') return 'ide';
+  if (leaf === 'antigravity-cli') return 'cli';
+  if (leaf === 'antigravity') return 'desktop';
+  return 'cli';
+}
 
-  const [summariesMap, warmState] = await Promise.all([
-    readSummariesMap(root),
-    fetchWarm(),
-  ]);
+const SOURCE_APPS = new Set(['ide', 'cli', 'desktop']);
+
+/** 显式 sourceApp 只接受白名单值，否则留空交给路径推断兜底。 */
+function normalizeSourceApp(value) {
+  const s = String(value || '')
+    .trim()
+    .toLowerCase();
+  return SOURCE_APPS.has(s) ? s : '';
+}
+
+/**
+ * 把 `roots` 归一成 `[{ path, sourceApp }]`：支持字符串数组、
+ * `{ path, sourceApp }` 数组以及两者混排；空数组回退到单根 `cliHome`（旧行为）。
+ * 同一真实目录只保留第一次出现的规格（Windows 下按大小写不敏感去重）。
+ */
+function normalizeRootSpecs(roots, fallbackRoot) {
+  const specs = [];
+  const seen = new Set();
+  const add = (rawPath, rawSourceApp) => {
+    const path = typeof rawPath === 'string' ? rawPath.trim() : '';
+    if (!path) return;
+    const key = process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
+    if (seen.has(key)) return;
+    seen.add(key);
+    specs.push({ path, sourceApp: normalizeSourceApp(rawSourceApp) || inferSourceApp(path) });
+  };
+  for (const item of Array.isArray(roots) ? roots : []) {
+    if (typeof item === 'string') add(item, '');
+    else if (item && typeof item === 'object') add(item.path, item.sourceApp);
+  }
+  if (!specs.length) add(fallbackRoot, '');
+  return specs;
+}
+
+/**
+ * 默认数据根发现：AGY 的 Desktop / IDE / CLI 三个产品各自把会话放在
+ * `~/.gemini/antigravity{,-ide,-cli}` 下。只扫 CLI 根会漏掉桌面与 IDE 会话，
+ * 因此默认三根全扫；显式 `customHome` 或 `AGY_CLI_HOME` 存在时仍只返回单根，
+ * 保持单测与自定义环境完全隔离（不改变任何旧调用方的语义）。
+ */
+export function discoverDefaultRoots(customHome) {
+  const explicitCustom = typeof customHome === 'string' ? customHome.trim() : '';
+  const explicitEnv =
+    typeof process.env.AGY_CLI_HOME === 'string' ? process.env.AGY_CLI_HOME.trim() : '';
+  if (explicitCustom || explicitEnv) {
+    const path = resolveCliHome(customHome);
+    return [{ path, sourceApp: inferSourceApp(path) }];
+  }
+  return [
+    { path: join(homedir(), '.gemini', 'antigravity'), sourceApp: 'desktop' },
+    { path: join(homedir(), '.gemini', 'antigravity-ide'), sourceApp: 'ide' },
+    { path: join(homedir(), '.gemini', 'antigravity-cli'), sourceApp: 'cli' },
+  ];
+}
+
+/** 扫描单个数据根：`<root>/brain/<conversationId>/.system_generated/logs/transcript.jsonl`。 */
+function collectRootSessions({ path: rootPath, sourceApp, summariesMap, warmState }) {
+  const brainDir = join(rootPath, 'brain');
+  const presenceDir = join(rootPath, 'presence');
 
   let dirs = [];
   try {
@@ -388,10 +450,39 @@ export async function listCliSessions({ query = '', limit = 40, cliHome, warmPro
       channel: channelLabelOf(warmState.channels?.[cid]),
       quotaDowngraded: Boolean(warmState.channels?.[cid]?.quotaDowngraded),
       hasLock: existsSync(join(presenceDir, `${cid}.lock`)),
+      sourceApp,
       resourceUri: `cli-session://${cid}`,
     });
   }
+  return sessions;
+}
 
+export async function listCliSessions({ query = '', limit = 40, cliHome, roots, warmProvider } = {}) {
+  const rootSpecs = normalizeRootSpecs(roots, resolveCliHome(cliHome));
+  // 测试接缝：允许注入桥端探测结果（默认仍走真实 /bridge/cli/warm）。
+  const fetchWarm = typeof warmProvider === 'function' ? warmProvider : fetchWarmStatusSafe;
+
+  const [summariesMaps, warmState] = await Promise.all([
+    Promise.all(rootSpecs.map((spec) => readSummariesMap(spec.path))),
+    fetchWarm(),
+  ]);
+
+  // 多根合并：同一 conversationId 只留 `updatedAtMs` 最新的那条（持平时先出现的根优先）。
+  const merged = new Map();
+  for (let i = 0; i < rootSpecs.length; i += 1) {
+    const spec = rootSpecs[i];
+    for (const entry of collectRootSessions({
+      path: spec.path,
+      sourceApp: spec.sourceApp,
+      summariesMap: summariesMaps[i] || new Map(),
+      warmState,
+    })) {
+      const prev = merged.get(entry.conversationId);
+      if (!prev || entry.updatedAtMs > prev.updatedAtMs) merged.set(entry.conversationId, entry);
+    }
+  }
+
+  const sessions = [...merged.values()];
   sessions.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
 
   const q = String(query || '').trim().toLowerCase();
@@ -411,7 +502,7 @@ export async function listCliSessions({ query = '', limit = 40, cliHome, warmPro
   const cap = Math.max(1, Math.min(100, Number(limit) || 40));
   return {
     ok: true,
-    cliHome: root,
+    cliHome: rootSpecs[0]?.path || resolveCliHome(cliHome),
     bridgeOnline: warmState.bridgeOnline,
     warmSessionIds: [...warmState.warmIds],
     totalCount: filtered.length,
@@ -419,27 +510,50 @@ export async function listCliSessions({ query = '', limit = 40, cliHome, warmPro
   };
 }
 
-export async function getCliSessionDetail({ conversationId, cliHome, maxSteps = 250, warmProvider } = {}) {
+export async function getCliSessionDetail({
+  conversationId,
+  cliHome,
+  roots,
+  maxSteps = 250,
+  warmProvider,
+} = {}) {
   const cid = String(conversationId || '').trim();
   if (!isValidConversationId(cid)) {
     return { ok: false, code: 'INVALID_CONVERSATION_ID', error: 'Invalid conversationId' };
   }
 
-  const root = resolveCliHome(cliHome);
-  const txPath = join(root, 'brain', cid, '.system_generated', 'logs', 'transcript.jsonl');
-  if (!existsSync(txPath)) {
+  // 多根查找：同一 cid 可能同时落在 Desktop / IDE / CLI 三个根里，
+  // 取 `transcript.jsonl` 的 mtimeMs 最大的那个根作为详情来源（持平时先出现的根优先）。
+  const rootSpecs = normalizeRootSpecs(roots, resolveCliHome(cliHome));
+  let matchedSpec = null;
+  let txPath = '';
+  let mtimeMs = 0;
+  for (const spec of rootSpecs) {
+    const candidate = join(spec.path, 'brain', cid, '.system_generated', 'logs', 'transcript.jsonl');
+    if (!existsSync(candidate)) continue;
+    let candidateMtime = 0;
+    try {
+      candidateMtime = statSync(candidate).mtimeMs || 0;
+    } catch {
+      continue;
+    }
+    if (!matchedSpec || candidateMtime > mtimeMs) {
+      matchedSpec = spec;
+      txPath = candidate;
+      mtimeMs = candidateMtime;
+    }
+  }
+  if (!matchedSpec) {
     return { ok: false, code: 'NOT_FOUND', error: `CLI transcript not found for ${cid}` };
   }
 
   const [summariesMap, warmState] = await Promise.all([
-    readSummariesMap(root),
+    readSummariesMap(matchedSpec.path),
     typeof warmProvider === 'function' ? warmProvider() : fetchWarmStatusSafe(),
   ]);
 
   let raw = '';
-  let mtimeMs = 0;
   try {
-    mtimeMs = statSync(txPath).mtimeMs;
     raw = readFileSync(txPath, 'utf8');
   } catch (e) {
     return { ok: false, code: 'READ_ERROR', error: e?.message || String(e) };
@@ -582,6 +696,7 @@ export async function getCliSessionDetail({ conversationId, cliHome, maxSteps = 
     channel: channelLabelOf(warmState.channels?.[cid]),
     quotaDowngraded: Boolean(warmState.channels?.[cid]?.quotaDowngraded),
     bridgeOnline: warmState.bridgeOnline,
+    sourceApp: matchedSpec.sourceApp,
     resourceUri: `cli-session://${cid}`,
     quoteSummaryMarkdown,
     turns,

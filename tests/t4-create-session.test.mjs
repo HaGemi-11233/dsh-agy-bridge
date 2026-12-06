@@ -391,6 +391,109 @@ test('T7 祖先匹配遵守分隔符边界：foo 不匹配 foobar 子目录', as
   }
 });
 
+// —— T7-b：并发自动登记去重（同一新目录并发建会话不得重复登记、不得降级 cwd） ——
+
+// create 内部真实异步（模拟 DSH registry 落盘延迟）：保证多个请求都在任何登记完成前抵达自动登记分支，
+// 从而真正走到 in-flight 去重路径（mock 若同步登记，第二个请求会直接命中精确匹配，测不到去重）。
+function createSlowWorkspaceRegistry({ delayMs = 15, prefix = 'ws' } = {}) {
+  const workspaces = [];
+  const calls = { create: [], createArgs: [] };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  return {
+    workspaces,
+    calls,
+    list: () => workspaces,
+    get: (id) => workspaces.find((w) => w.id === id),
+    resolveByPath(target) {
+      const key = normPath(target);
+      return workspaces.find((w) => normPath(w.path) === key) || null;
+    },
+    async create(targetPath, title) {
+      calls.create.push(targetPath);
+      calls.createArgs.push([targetPath, title]);
+      const id = `${prefix}-race-${calls.create.length}`;
+      await sleep(delayMs);
+      const ws = { id, path: targetPath, title: title || '' };
+      workspaces.push(ws);
+      return ws;
+    },
+  };
+}
+
+test('T7-4 并发 create-session 指向同一未注册 cwd：只登记 1 次，三个响应同一 workspaceId', async () => {
+  const { dir, cleanup } = withTempDir('dsh-t7-race-');
+  const target = join(dir, 'race-project');
+  const registry = createSlowWorkspaceRegistry();
+  const sc = createMockSessionController();
+  const store = createMockStore();
+  try {
+    const ctx = buildCtx({ sessionController: sc, workspaceRegistry: registry });
+    const results = await Promise.all([
+      createDshSession(ctx, store, { cwd: target }),
+      createDshSession(ctx, store, { cwd: target }),
+      createDshSession(ctx, store, { cwd: target }),
+    ]);
+
+    assert.equal(registry.calls.create.length, 1, '同一路径并发登记只能调用一次 registry.create');
+    assert.equal(registry.workspaces.length, 1, '只应产出一个工作区记录');
+
+    const ids = results.map((r) => r.workspaceId);
+    assert.ok(
+      ids.every((id) => typeof id === 'string' && id.length > 0),
+      '三个响应都必须带 workspaceId，不得降级为纯 cwd',
+    );
+    assert.equal(new Set(ids).size, 1, '三个响应必须是同一个 workspaceId');
+    assert.equal(ids[0], registry.workspaces[0].id);
+
+    for (const r of results) {
+      assert.equal(r.ok, true);
+      assert.equal(r.workspaceResolution, 'auto-registered');
+      assert.equal(r.workspaceAutoRegistered, true);
+    }
+    // 三个会话都只带 workspaceId 建会话，没有 cwd 降级（cwd 降级才会掉进「未分组」）。
+    assert.equal(sc.calls.create.length, 3);
+    for (const req of sc.calls.create) {
+      assert.equal(req.workspaceId, ids[0]);
+      assert.equal('cwd' in req, false);
+    }
+
+    // 登记完成后 in-flight 表必须已清理：同路径再建一次走精确命中，不再 create。
+    const later = await createDshSession(ctx, store, { cwd: target });
+    assert.equal(later.workspaceId, ids[0]);
+    assert.equal(later.workspaceResolution, 'exact');
+    assert.equal(registry.calls.create.length, 1, '登记完成后重复请求不得再次 create');
+  } finally {
+    cleanup();
+  }
+});
+
+test('T7-5 去重按 registry 实例隔离：两个注册表的同一路径并行登记各自只 create 一次', async () => {
+  const { dir, cleanup } = withTempDir('dsh-t7-iso-');
+  const target = join(dir, 'shared-project');
+  const regA = createSlowWorkspaceRegistry({ prefix: 'wsA' });
+  const regB = createSlowWorkspaceRegistry({ prefix: 'wsB' });
+  const store = createMockStore();
+  try {
+    const ctxA = buildCtx({ sessionController: createMockSessionController(), workspaceRegistry: regA });
+    const ctxB = buildCtx({ sessionController: createMockSessionController(), workspaceRegistry: regB });
+    const [a1, a2, b1, b2] = await Promise.all([
+      createDshSession(ctxA, store, { cwd: target }),
+      createDshSession(ctxA, store, { cwd: target }),
+      createDshSession(ctxB, store, { cwd: target }),
+      createDshSession(ctxB, store, { cwd: target }),
+    ]);
+
+    // 若去重表是全局的（不按 registry 隔离），B 会 await A 的 Promise、拿到 A 的 id，B 的 create 变成 0。
+    assert.equal(regA.calls.create.length, 1);
+    assert.equal(regB.calls.create.length, 1);
+    assert.equal(a1.workspaceId, a2.workspaceId);
+    assert.equal(b1.workspaceId, b2.workspaceId);
+    assert.notEqual(a1.workspaceId, b1.workspaceId, '不同注册表不得共享 workspaceId');
+  } finally {
+    cleanup();
+  }
+});
+
 // —— T8：默认权限免审 + 显式覆盖 + 旧宿主降级 ——
 
 test('T8-4 默认权限：workspace-write + never，set/setPolicy 各调用一次', async () => {
