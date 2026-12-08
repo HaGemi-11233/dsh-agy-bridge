@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Runtime Deps: 0](https://img.shields.io/badge/runtime_deps-0-blue.svg)](#系统架构)
-[![Tests: 290 passing](https://img.shields.io/badge/tests-290_passing-brightgreen.svg)](#安装细节与排障)
+[![Tests: 328 passing](https://img.shields.io/badge/tests-328_passing-brightgreen.svg)](#安装细节与排障)
 [![CI](https://github.com/HaGemi-11233/dsh-agy-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/HaGemi-11233/dsh-agy-bridge/actions/workflows/ci.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/HaGemi-11233/dsh-agy-bridge?label=release)](https://github.com/HaGemi-11233/dsh-agy-bridge/releases)
 [![ToS-Safe: Dual Native Loops](https://img.shields.io/badge/ToS--safe-dual_native_loops-informational.svg)](#合规与安全装甲)
@@ -287,8 +287,8 @@ npm run build:ui
 
 ```bash
 node scripts/doctor.mjs         # 检查环境、软链、回环握手与插件健康度
-npm test                        # 跑全量离线自动化单测（290 项全绿，含 T24 隐私零泄漏门禁）
-node scripts/gate-and-sync.mjs  # 一键执行：单测 → 风控扫描 → 增量同步已安装插件
+npm test                               # 跑全量离线自动化单测（328 项全绿，含 T24 隐私门禁与 T28–T30 运行凭证/门禁/批量等待）
+node scripts/gate-and-sync.mjs --json  # 一键执行：单测 → 风控扫描 → 增量同步已安装插件（支持 --json 结构化摘要与 --snapshot-id）
 ```
 
 ---
@@ -307,7 +307,7 @@ node scripts/gate-and-sync.mjs  # 一键执行：单测 → 风控扫描 → 增
 | **低水位自动降档阈值**             | `5h < 35%` 或 `7d < 20%` → 降档 + 琥珀告警            | `ROUTING_QUOTA_THRESHOLDS`，`tests/t11-routing.test.mjs` |
 | **异步晚到回复回收窗口**           | **10 分钟**（实测 5s 超时、8s 作答同回合接回）        | `DEFAULT_LATE_REPLY_WINDOW_MS`，`tests/t9` / `tests/t22` |
 | **核心包第三方运行时依赖**         | **0 个**                                              | `dsh-plugin/package.json`                                |
-| **自动化单测覆盖**                 | **290 项全绿**                                        | `npm test`（含 `t24` 隐私零泄漏门禁）                    |
+| **自动化单测覆盖**                 | **328 项全绿**                                        | `npm test`（含 `t24` 隐私门禁与 `t28–t30`）              |
 | **网络监听暴露面**                 | **仅本机回环 `127.0.0.1`**（带 `Host`/`Origin` 校验） | `dsh-plugin/lib/bridge-server.mjs`                       |
 
 ---
@@ -331,15 +331,15 @@ node scripts/gate-and-sync.mjs  # 一键执行：单测 → 风控扫描 → 增
 | 工具 / Hook                    | 作用说明                                                                                                             |
 |:------------------------------ |:-------------------------------------------------------------------------------------------------------------------- |
 | `dsh_exec`                     | **零税执行器**：将脚本文件（`.mjs`/`.ps1`/`.sh`）交由本机解释器直跑，0 次 AGY 模型调用，带进程树回收与完整错误诊断。 |
-| `dsh_create_session`           | 创建并绑定 DSH 会话：三级路径自动归组（告别「未分组」），默认施加工作区内免审（`workspace-write` + `never`）。       |
+| `dsh_create_session`           | 创建并绑定 DSH 会话：三级路径自动归组（告别「未分组」），默认施加工作区内免审（`workspace-write` + `never`）；支持可选 `runId` / `chunkId` 派发前登记 `RunStore` 基线游标，防快速完成漏收与换仓丢现场。 |
 | `dsh_send_message`             | 向指定 DSH 会话发送后续指令（支持 `auto` / `steer` / `queue`）；传 `interrupt: true` 先中止运行中回合再投递（不支持取消时优雅降级为 `steer`）。 |
 | `dsh_cancel_turn`              | 主动中止指定 DSH 会话当前运行中的回合（能力探测宿主 `sessionController.cancel`，不支持时返回 `501 / CANCEL_UNSUPPORTED`）。 |
 | `dsh_context`                  | 按需增量读取 DSH 会话上下文（支持 `sinceSeq` 游标与角色过滤，避免全量拉取撑爆窗口）。                                |
 | `dsh_ask` / `dsh_approve`      | 向 DSH 发起阻塞式追问或敏感操作审批（可唤醒空闲会话，超时自动转入 10 分钟晚到回收窗）。                              |
-| `dsh_wait`                     | 等待 DSH 回合完成并取回新增回复，或凭 `ask_*` / `apr_*` 回收晚到答复；内置 `stallTimeoutSec`（默认 90s，`0` 禁用）卡死早退检测，停滞超阈值返回 `status: "stalled"`。 |
+| `dsh_wait`                     | 等待 DSH 回合完成并取回新增回复，或凭 `ask_*` / `apr_*` 回收晚到答复；支持 `targets` 有界并发批量等待（`mode: "all"`、`POST /bridge/wait-batch`、共享截止时间与断连清理）、`timeoutSec: 0` 立即快照、`runId` / `_timing` 探针，以及 `stallTimeoutSec`（默认 90s，`0` 禁用）卡死早退。 |
 | `dsh_notify`                   | 向 DSH 非阻塞推送里程碑进度或产物路径。                                                                              |
 | `dsh_cli_sessions`             | 驱动 Antigravity 侧边栏「CLI 会话 (DSH)」原生面板，浏览历史、经济性指标与一键引用。                                  |
-| `PreToolUse` / `PreInvocation` | 原生插件 Hook：仅自动放行桥自身 MCP 工具调用，并在回合间隙无感注入 DSH 转向指令。                                    |
+| `PreToolUse` / `PreInvocation` | 原生插件 Hook：`PreToolUse` 仅自动放行桥自身 MCP 工具并在 80%/100% 轮次预算前注入 `runId` 落盘与冷切交接提示；`PreInvocation` 在回合间隙无感注入 DSH 转向指令。 |
 
 ---
 

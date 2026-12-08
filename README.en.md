@@ -9,7 +9,7 @@ Both sides keep their full native agent loops—sustaining all-day heavy refacto
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Runtime Deps: 0](https://img.shields.io/badge/runtime_deps-0-blue.svg)](#system-architecture)
-[![Tests: 290 passing](https://img.shields.io/badge/tests-290_passing-brightgreen.svg)](#install-details-and-troubleshooting)
+[![Tests: 328 passing](https://img.shields.io/badge/tests-328_passing-brightgreen.svg)](#install-details-and-troubleshooting)
 [![CI](https://github.com/HaGemi-11233/dsh-agy-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/HaGemi-11233/dsh-agy-bridge/actions/workflows/ci.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/HaGemi-11233/dsh-agy-bridge?label=release)](https://github.com/HaGemi-11233/dsh-agy-bridge/releases)
 [![ToS-Safe: Dual Native Loops](https://img.shields.io/badge/ToS--safe-dual_native_loops-informational.svg)](#compliance-and-security-armor)
@@ -287,8 +287,8 @@ npm run build:ui
 
 ```bash
 node scripts/doctor.mjs         # verify runtime env, symlinks, loopback handshake, and plugin health
-npm test                        # run the full offline automated test suite (290 passing, incl. T24 zero-leak privacy gate)
-node scripts/gate-and-sync.mjs  # one-shot pipeline: unit tests → risk-control scan → incremental plugin sync
+npm test                               # run the full offline automated test suite (328 passing, incl. T24 privacy gate & T28–T30 run-store/gate-summary/wait-batch)
+node scripts/gate-and-sync.mjs --json  # one-shot pipeline: unit tests → risk-control scan → incremental plugin sync (supports --json & --snapshot-id)
 ```
 
 ---
@@ -307,7 +307,7 @@ All figures below were recorded on the author's machine (2026-12-04) using a sin
 | **Low-quota auto-downgrade thresholds**             | `5h < 35%` or `7d < 20%` → downgrade + amber alert          | `ROUTING_QUOTA_THRESHOLDS`, `tests/t11-routing.test.mjs`                |
 | **Async late-reply recovery window**                | **10 minutes** (5s timeout → 8s reply reclaimed in-turn)    | `DEFAULT_LATE_REPLY_WINDOW_MS`, `tests/t9` / `tests/t22`                |
 | **Core package third-party runtime dependencies**   | **0**                                                       | `dsh-plugin/package.json`                                               |
-| **Automated unit test coverage**                    | **290 passing**                                             | `npm test` (includes `t24` zero-leak privacy gate)                      |
+| **Automated unit test coverage**                    | **328 passing**                                             | `npm test` (includes `t24` privacy gate & `t28–t30`)                    |
 | **Network listener exposure**                       | **Loopback `127.0.0.1` only** (with `Host`/`Origin` checks) | `dsh-plugin/lib/bridge-server.mjs`                                      |
 
 ---
@@ -331,15 +331,15 @@ All figures below were recorded on the author's machine (2026-12-04) using a sin
 | Tool / Hook                    | Description                                                                                                                                                                            |
 |:------------------------------ |:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `dsh_exec`                     | **Zero-tax runner**: executes script files (`.mjs`/`.ps1`/`.sh`) directly via the local interpreter with 0 AGY model calls, full process-tree cleanup, and complete error diagnostics. |
-| `dsh_create_session`           | Create and bind a DSH session: 3-tier path auto-grouping (no more "Ungrouped" clutter), defaulting to in-workspace auto-approval (`workspace-write` + `never`).                        |
+| `dsh_create_session`           | Create and bind a DSH session: 3-tier path auto-grouping (no more "Ungrouped" clutter), defaulting to in-workspace auto-approval (`workspace-write` + `never`); supports optional `runId` / `chunkId` to record pre-dispatch `RunStore` baselines for lossless recovery across rotations. |
 | `dsh_send_message`             | Send follow-up instructions into a target DSH session (`auto` / `steer` / `queue`); pass `interrupt: true` to cancel an active turn first (gracefully falls back to `steer` if host cancel is unsupported). |
 | `dsh_cancel_turn`              | Cancel the currently running turn in a target DSH session (probes host `sessionController.cancel`; returns `501 / CANCEL_UNSUPPORTED` when unavailable).                               |
 | `dsh_context`                  | Incrementally inspect DSH session context on demand (supports `sinceSeq` cursors and role filters to avoid context-window bloat).                                                      |
 | `dsh_ask` / `dsh_approve`      | Issue blocking questions or sensitive-action approval requests to DSH (wakes idle sessions; timeouts transition seamlessly into the 10-minute late-reply window).                      |
-| `dsh_wait`                     | Wait for a DSH turn to finish and fetch replies directly, or reclaim timed-out late replies by `ask_*` / `apr_*` ID; supports `stallTimeoutSec` (default `90`, `0` disables) for early exit with `status: "stalled"`. |
+| `dsh_wait`                     | Wait for a DSH turn to finish and fetch replies directly, or reclaim timed-out late replies by `ask_*` / `apr_*` ID; supports bounded batch waits via `targets` (`mode: "all"`, `POST /bridge/wait-batch`, shared deadline & disconnect cleanup), `timeoutSec: 0` instant snapshots, `runId` / `_timing` traces, and `stallTimeoutSec` (default `90`, `0` disables) stall early-exit. |
 | `dsh_notify`                   | Push non-blocking milestone updates or artifact paths to DSH.                                                                                                                          |
 | `dsh_cli_sessions`             | Power the native Antigravity sidebar panel `"CLI Sessions (DSH)"` for offline history browsing, token economics telemetry, and one-click `@[Quote]`.                                   |
-| `PreToolUse` / `PreInvocation` | Native plugin hooks: auto-approve *only* the bridge's own MCP tool calls, and seamlessly inject queued DSH steering instructions between model invocations.                            |
+| `PreToolUse` / `PreInvocation` | Native plugin hooks: `PreToolUse` auto-approves *only* the bridge's own MCP calls and injects structured `runId` handoff prompts at 80%/100% budget thresholds; `PreInvocation` seamlessly injects queued DSH steering instructions between turns. |
 
 ---
 

@@ -8,8 +8,10 @@
  *   B. 预算前置交接（P1-B）：发起下一轮工具调用前，用「环境变量或状态计数器」读当前
  *      轮次 / 预算；越过软阈值就注入结构化交接提示（先落盘 runId 状态、未决验收项与
  *      原文契约指针，再冷切交接），越过硬阈值把结构化提示升级为 handoff-required。
- *      B 只往 allow 回包里加字段（reason/handoff/additionalContext），从不改变安全
- *      判定，因此 t1-hooks 的全部断言保持成立；`DSH_BRIDGE_HOOK_BUDGET=off` 可整块关掉。
+ *      B 只往 allow 回包的合法字段 `reason` 里追加交接提示（Antigravity PreToolUse
+ *      采用严格 protojson 反序列化，仅允许 decision/reason/permissionOverrides/overwrite，
+ *      严禁输出 handoff/additionalContext 等非标准顶层字段），从不改变安全判定，
+ *      因此 t1-hooks 的全部断言保持成立；`DSH_BRIDGE_HOOK_BUDGET=off` 可整块关掉。
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -257,12 +259,20 @@ function buildHandoff(cfg, state, rounds) {
  * 观察一次工具调用：计数 → 判阈值 → 必要时生成结构化交接。
  * 任何异常都吞掉：预算守卫绝不允许影响安全判定或让 hook 崩掉。
  */
-function observeBudget() {
+function observeBudget(conversationId) {
   try {
     const cfg = readConfig(process.env);
     if (!cfg.enabled) return null;
     const statePath = resolveStatePath(cfg);
     const state = loadState(statePath);
+
+    const convId = String(conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
+    if (convId && state.conversationId && state.conversationId !== convId && cfg.roundsExternal === null) {
+      state.toolRounds = 0;
+      state.lastHandoffTrigger = '';
+      delete state.lastHandoffRounds;
+      state.handoffCount = 0;
+    }
 
     const rounds =
       cfg.roundsExternal !== null
@@ -271,6 +281,7 @@ function observeBudget() {
 
     const handoff = buildHandoff(cfg, state, rounds);
 
+    if (convId) state.conversationId = convId;
     if (rounds > 0) state.toolRounds = rounds;
     state.schemaVersion = BUDGET_SCHEMA_VERSION;
     state.updatedAt = new Date().toISOString();
@@ -280,6 +291,7 @@ function observeBudget() {
       state.lastHandoffTrigger = handoff.trigger;
       state.lastHandoffRounds = rounds;
       state.handoffCount = toInt(state.handoffCount, 0) + 1;
+      state.lastHandoff = handoff;
     }
     saveState(statePath, state);
 
@@ -305,7 +317,7 @@ function main() {
   }
 
   // 计数在放行判定之前：非 DSH 工具同样占用 AGY 的工具轮次。
-  const handoff = observeBudget();
+  const handoff = observeBudget(input.conversationId);
 
   const matched = matchDshTool(input.toolCall);
   if (!matched) {
@@ -320,9 +332,9 @@ function main() {
   };
 
   if (handoff) {
-    payload.reason += ` | 预算前置交接 escalation=${handoff.escalation}`;
-    payload.handoff = handoff;
-    payload.additionalContext = handoff.prompt;
+    // Antigravity PreToolUse 使用严格 protojson 反序列化，只接受 decision/reason/permissionOverrides/overwrite；
+    // 禁止附加 handoff/additionalContext 等非标准顶层字段，交接提示统一合入 reason。
+    payload.reason += `\n${handoff.prompt}`;
   }
 
   process.stdout.write(JSON.stringify(payload) + '\n');
