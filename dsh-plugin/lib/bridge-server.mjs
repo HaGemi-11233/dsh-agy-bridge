@@ -20,6 +20,7 @@ import { checkPluginCodeFreshness } from './code-freshness.mjs';
 /** 插件根目录（本文件位于 `<root>/lib/bridge-server.mjs`），供 P-03 代码新鲜度扫描。 */
 const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url));
 import * as bridgeStoreModule from './bridge-store.mjs';
+import { RunStore, sanitizeChunkId, sanitizeRunId } from './run-store.mjs';
 import {
   DEFAULT_HOST,
   DEFAULT_PORT,
@@ -185,6 +186,51 @@ function trimStr(value) {
   if (typeof value === 'string') return value.trim();
   if (value === undefined || value === null) return '';
   return String(value).trim();
+}
+
+// ── P0-A：跨层排队时间戳探针的底座 ──────────────────────────────────────────
+/** 单调时钟（毫秒）：不受系统时间回拨影响，专供 `_timing` 使用。 */
+function monoNow() {
+  try {
+    if (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') {
+      return performance.now();
+    }
+    return Number(process.hrtime.bigint() / 1_000_000n);
+  } catch {
+    return Date.now();
+  }
+}
+
+/** 把一组时间点钳成单调不减，保证 `_timing` 各阶段可断言、不出现负耗时。 */
+function monotonicChain(values) {
+  let last = 0;
+  return values.map((value) => {
+    const n = Number(value);
+    const cur = Number.isFinite(n) ? Math.max(last, n) : last;
+    last = cur;
+    return Number(cur.toFixed(3));
+  });
+}
+
+/** 桥状态根目录：显式配置优先，否则 `~/.dsh/dsh-agy-bridge`。 */
+export function resolveBridgeStateDir(config = {}) {
+  const raw = trimStr(config?.bridgeStateDir) || trimStr(config?.stateDir);
+  return raw ? resolve(raw) : join(homedir(), '.dsh', 'dsh-agy-bridge');
+}
+
+/** `RunStore` 落盘目录：`<bridgeStateDir>/runs`；`config.runsDir` 可整体覆盖（单测用）。 */
+export function resolveRunsDir(config = {}) {
+  const explicit = trimStr(config?.runsDir);
+  return explicit ? resolve(explicit) : join(resolveBridgeStateDir(config), 'runs');
+}
+
+/** URL 片段解码：坏编码一律回退原文，绝不让路由参数解析抛错。 */
+function decodeUriPart(value) {
+  try {
+    return decodeURIComponent(String(value ?? ''));
+  } catch {
+    return String(value ?? '');
+  }
 }
 
 // Windows 路径归一：统一 '/'、去尾斜杠、忽略大小写（契约 §3.1）。
@@ -1191,6 +1237,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
   const instanceId = `dshb_${randomUUID().slice(0, 12)}`;
   const mcpSessions = new Set();
   const colabTarget = resolveColabTarget(config);
+  // P0-A：按 runId 持久化分块运行记录。旁路数据，落盘失败绝不影响请求主路径。
+  const runStore = new RunStore({ runsDir: resolveRunsDir(config) });
   // LT-6 测试接缝：只允许注入「读配额快照」的函数，生产默认仍走 usage-probe 缓存，
   // 不引入任何写路径或安全敞口。`config.getQuotaSnapshot` 与 `config.deps.getQuotaSnapshot` 都认。
   const getQuotaSnapshot =
@@ -1200,8 +1248,56 @@ export async function startBridgeServer(ctx, store, config = {}) {
         ? config.deps.getQuotaSnapshot
         : getCachedAgyUsage;
 
+  /** 采样某会话当前最大事件序号（派发前基线用）。 */
+  async function sampleSessionLastSeq(targetId = '') {
+    const sessionQuery = getService(ctx, 'sessionQuery');
+    if (!targetId || !sessionQuery || typeof sessionQuery.readSession !== 'function') return 0;
+    try {
+      const data = await sessionQuery.readSession(targetId);
+      const shaped = summarizeSessionEvents(data?.events, { limit: 1 });
+      const lastSeq = Number(shaped?.lastSeq);
+      return Number.isFinite(lastSeq) && lastSeq > 0 ? Math.floor(lastSeq) : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * P0-A 反例 1 的正解：`baselineSeq` 必须在 prompt 发出**之前**采样。
+   * 新会话（无 targetSessionId 可解析）基线为 0，避免把首轮回复当成历史而漏收。
+   */
+  async function beginRunChunk(opts = {}) {
+    const runId = trimStr(opts.runId);
+    const chunkId = trimStr(opts.chunkId);
+    if (!runId || !chunkId) return null;
+    const explicitSessionId = trimStr(opts.sessionId);
+    const explicitConversationId = trimStr(opts.conversationId);
+    // 只有调用方**显式点名**了已有会话才采样基线；新建会话一律 0，
+    // 否则会把同宿主上别的会话的 lastSeq 误当基线而漏收首轮回复。
+    const resolved =
+      explicitSessionId || explicitConversationId
+        ? store.resolveTargetSessionId({
+            sessionId: explicitSessionId,
+            conversationId: explicitConversationId,
+          })
+        : '';
+    const baselineSeq = resolved ? await sampleSessionLastSeq(resolved) : 0;
+    runStore.beginChunk({
+      runId,
+      chunkId,
+      sessionId: resolved,
+      baselineSeq,
+      expectedOutputs: Array.isArray(opts.expectedOutputs) ? opts.expectedOutputs : [],
+      traceId: trimStr(opts.traceId),
+    });
+    return { runId, chunkId, sessionId: resolved, baselineSeq };
+  }
+
   async function createSession(options = {}) {
-    return await createDshSession(ctx, store, options, {
+    const opts = options && typeof options === 'object' ? options : {};
+    // 顺序不可交换：先登记分块 + 采样基线，再派发 prompt。
+    const pendingChunk = await beginRunChunk(opts).catch(() => null);
+    const out = await createDshSession(ctx, store, opts, {
       config,
       defaultSessionPermissionMode: config.defaultSessionPermissionMode,
       defaultSessionApprovalPolicy: config.defaultSessionApprovalPolicy,
@@ -1210,6 +1306,34 @@ export async function startBridgeServer(ctx, store, config = {}) {
       colabWorkspacePath: colabTarget.path,
       colabWorkspaceTitle: colabTarget.title,
     });
+    if (!pendingChunk) return out;
+    const createdSessionId =
+      trimStr(out?.sessionId) || trimStr(out?.session?.sessionId) || pendingChunk.sessionId;
+    try {
+      runStore.beginChunk({
+        runId: pendingChunk.runId,
+        chunkId: pendingChunk.chunkId,
+        sessionId: createdSessionId,
+        baselineSeq: pendingChunk.baselineSeq,
+      });
+      // prompt + wait:true 时内部 waitForTurn 已把状态推到 reply_received，
+      // 这里只在仍是 dispatched 时补 running，绝不降级已收口状态。
+      const current = runStore.getChunk(pendingChunk.runId, pendingChunk.chunkId);
+      if (!current || current.workerState === 'dispatched') {
+        runStore.setWorkerState(pendingChunk.runId, pendingChunk.chunkId, 'running');
+      }
+    } catch {
+      /* RunStore 是旁路，登记失败不影响建会话结果 */
+    }
+    return {
+      ...out,
+      _run: {
+        runId: pendingChunk.runId,
+        chunkId: pendingChunk.chunkId,
+        sessionId: createdSessionId,
+        baselineSeq: pendingChunk.baselineSeq,
+      },
+    };
   }
 
   async function listSessionsRaw({ includeSubagents = false } = {}) {
@@ -1394,9 +1518,35 @@ export async function startBridgeServer(ctx, store, config = {}) {
     includeSystem = false,
     stallTimeoutSec,
     messagesMode = 'final_only',
+    runId = '',
+    chunkId = '',
+    traceId = '',
+    mcpStartedMonoMs,
+    bridgeReceivedMonoMs,
+    // ── P1-A：批量等待的端到端共享预算与取消信号 ──
+    // `deadlineAt`（墙上时间毫秒）由调用方（`/bridge/wait-batch`）统一计算后透传，
+    // 保证 N 路等待共享同一个截止时刻，而不是各自叠加一份 timeoutSec。
+    deadlineAt,
+    signal,
   } = {}) {
     const effectiveMessagesMode = normalizeMessagesMode(messagesMode);
     const withMessagesMode = (list) => shapeMessagesPayload(list, effectiveMessagesMode);
+
+    // ── P0-A：跨层排队时间戳探针 ──
+    // traceId 缺省自动生成；各阶段一律用单调时钟，避免墙上时间回拨导致负耗时。
+    const traceRunId = trimStr(runId);
+    const traceChunkId = trimStr(chunkId);
+    const effectiveTraceId = trimStr(traceId) || `tr_${randomUUID()}`;
+    const bridgeReceivedAt =
+      Number.isFinite(Number(bridgeReceivedMonoMs)) && Number(bridgeReceivedMonoMs) >= 0
+        ? Number(bridgeReceivedMonoMs)
+        : monoNow();
+    const mcpStartedAt =
+      Number.isFinite(Number(mcpStartedMonoMs)) && Number(mcpStartedMonoMs) >= 0
+        ? Number(mcpStartedMonoMs)
+        : undefined;
+    let waitLoopStartedAt = bridgeReceivedAt;
+    let waitFinishedAt = bridgeReceivedAt;
     // ask_/apr_ 前缀自动分流（MCP 与 REST 共用，契约 §3.3）。
     const rawAskId = typeof askId === 'string' ? askId.trim() : '';
     const rawApprovalId = typeof approvalId === 'string' ? approvalId.trim() : '';
@@ -1439,11 +1589,27 @@ export async function startBridgeServer(ctx, store, config = {}) {
     }
 
     const rawSec = Number(timeoutSec);
-    const waitMs = Number.isFinite(rawSec) && rawSec > 0
-      ? Math.max(1000, Math.min(300_000, Math.floor(rawSec * 1000)))
-      : 240_000;
+    // P1-A 边界修复：`timeoutSec === 0` 是**显式零等待**，语义为「立即单次快照拉取」，
+    // 绝不再静默回落 240s（旧行为会让 `timeoutSec:0` 的调用无心地挂满四分钟）。
+    const explicitZeroWait = Number.isFinite(rawSec) && rawSec <= 0;
+    const legacyWaitMs = explicitZeroWait
+      ? 0
+      : Number.isFinite(rawSec) && rawSec > 0
+        ? Math.max(1000, Math.min(300_000, Math.floor(rawSec * 1000)))
+        : 240_000;
     const wantSystem = parseBoolParam(includeSystem, false);
     const startedAt = Date.now();
+    // 端到端共享 deadline 优先于本路 timeoutSec：批量入口传入的 deadlineAt 直接决定本路还能等多久，
+    // 不再套 1000ms 下限（否则毫秒级预算的下限会被悄悄抬到 1s）。
+    const rawDeadline = Number(deadlineAt);
+    const hasSharedDeadline = Number.isFinite(rawDeadline) && rawDeadline > 0;
+    const waitMs = hasSharedDeadline
+      ? Math.max(0, Math.min(300_000, Math.floor(rawDeadline) - startedAt))
+      : legacyWaitMs;
+    // 取消信号：客户端断开 / 批量 deadline 到点由上层 abort，本路只做清理，绝不取消后台 worker。
+    const abortSignal = signal && typeof signal === 'object' && typeof signal.addEventListener === 'function'
+      ? signal
+      : null;
 
     // ── 等待收口 ──
     // 正向委派（AGY → DSH）的经济性入账：只记聚合/元数据，**严禁落任何消息原文**。
@@ -1464,6 +1630,78 @@ export async function startBridgeServer(ctx, store, config = {}) {
         /* 审计是旁路，失败不打断等待 */
       }
       return payload;
+    };
+
+    // ── P0-A：带时间戳的收口包装 ─────────────────────────────────────────────
+    // 所有返回路径都必须走这里，否则 `_timing` 会缺字段。审计只落聚合/元数据，
+    // **严禁**落消息原文（与既有 dsh_wait 审计口径一致）。
+    let sinceSeqUsedValue = null;
+    let sinceSeqSourceValue = 'legacy';
+    const buildTiming = () => {
+      const startBase =
+        mcpStartedAt !== undefined && Number.isFinite(mcpStartedAt) && mcpStartedAt <= bridgeReceivedAt
+          ? mcpStartedAt
+          : bridgeReceivedAt;
+      const [startMono, bridgeMono, loopStartMono, finishedMono] = monotonicChain([
+        startBase,
+        bridgeReceivedAt,
+        waitLoopStartedAt,
+        waitFinishedAt,
+      ]);
+      const round3 = (n) => Number(Number(n).toFixed(3));
+      return {
+        traceId: effectiveTraceId,
+        ...(traceRunId ? { runId: traceRunId } : {}),
+        ...(traceChunkId ? { chunkId: traceChunkId } : {}),
+        ...(mcpStartedAt !== undefined ? { mcpStartedMonoMs: startMono } : {}),
+        bridgeReceivedMonoMs: bridgeMono,
+        waitLoopStartedMonoMs: loopStartMono,
+        waitFinishedMonoMs: finishedMono,
+        bridgeQueueMs: round3(loopStartMono - bridgeMono),
+        waitLoopMs: round3(finishedMono - loopStartMono),
+        totalMs: round3(finishedMono - startMono),
+        sinceSeqUsed: sinceSeqUsedValue,
+        sinceSeqSource: sinceSeqSourceValue,
+      };
+    };
+
+    const finishWithTiming = (payload) => {
+      waitFinishedAt = monoNow();
+      const timing = buildTiming();
+      try {
+        store.recordAudit({
+          type: 'dsh_wait_trace',
+          traceId: timing.traceId,
+          ...(traceRunId ? { runId: traceRunId } : {}),
+          ...(traceChunkId ? { chunkId: traceChunkId } : {}),
+          sessionId: payload?.sessionId || '',
+          status: String(payload?.status || ''),
+          messageCount: Array.isArray(payload?.messages) ? payload.messages.length : 0,
+          bridgeReceivedMonoMs: timing.bridgeReceivedMonoMs,
+          waitLoopStartedMonoMs: timing.waitLoopStartedMonoMs,
+          waitFinishedMonoMs: timing.waitFinishedMonoMs,
+          bridgeQueueMs: timing.bridgeQueueMs,
+          waitLoopMs: timing.waitLoopMs,
+        });
+      } catch {
+        /* 审计是旁路，失败不打断等待 */
+      }
+      if (traceRunId && traceChunkId) {
+        try {
+          runStore.collectResult({
+            runId: traceRunId,
+            chunkId: traceChunkId,
+            lastSeq: Number(payload?.lastSeq) || 0,
+            status: String(payload?.status || ''),
+            hasReply: Array.isArray(payload?.messages) && payload.messages.length > 0,
+            sessionId: String(payload?.sessionId || ''),
+            traceId: timing.traceId,
+          });
+        } catch {
+          /* RunStore 是旁路 */
+        }
+      }
+      return finishWait({ ...payload, _timing: timing });
     };
 
     // ── 卡死早退（stall early-exit）──
@@ -1515,11 +1753,31 @@ export async function startBridgeServer(ctx, store, config = {}) {
       }
     };
 
-    let baselineSeq = Number.isFinite(Number(sinceSeq)) ? Number(sinceSeq) : null;
+    // ── P0-A：游标解析优先级（顺序不可交换）──
+    // 1) 显式 `sinceSeq`（含 0）→ 用调用方给的值；
+    // 2) 绑定 `runId + chunkId` → `Math.max(baselineSeq, lastCollectedSeq)`，
+    //    **绝不**在进入等待后才采样当前 lastSeq（否则「快速完成」必漏收）；
+    // 3) 传统单会话调用 → 保持旧行为，仍取进入等待时的当前 lastSeq。
+    const explicitSince = Number.isFinite(Number(sinceSeq)) ? Number(sinceSeq) : null;
+    let baselineSeq = explicitSince;
+    if (baselineSeq !== null) {
+      sinceSeqUsedValue = baselineSeq;
+      sinceSeqSourceValue = 'explicit';
+    } else if (traceRunId && traceChunkId) {
+      const cursor = runStore.resolveSinceSeq({ runId: traceRunId, chunkId: traceChunkId });
+      if (cursor.found) {
+        baselineSeq = Number(cursor.sinceSeq) || 0;
+        sinceSeqUsedValue = baselineSeq;
+        sinceSeqSourceValue = 'run-store';
+      }
+    }
     if (baselineSeq === null) {
       const initial = await readLatest(null);
       baselineSeq = initial.lastSeq;
+      sinceSeqUsedValue = baselineSeq;
+      sinceSeqSourceValue = 'session-last-seq';
     }
+    waitLoopStartedAt = monoNow();
     // 已观测到的最大事件序号：seq 增长本身就是「有活动」的证据（双保险之一）。
     let lastSeenSeq = baselineSeq;
 
@@ -1528,11 +1786,29 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
     const initialDelta = await readLatest(baselineSeq);
     if (!initialRunning && initialDelta.messages.length > 0) {
-      return finishWait({
+      return finishWithTiming({
         ok: true,
         status: 'completed',
         sessionId: targetId,
         sessionRunning: false,
+        lastSeq: initialDelta.lastSeq,
+        elapsedSec: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
+        ...withMessagesMode(initialDelta.messages),
+      });
+    }
+
+    // ── P1-A：显式零等待 / 预算已耗尽 → 立即单次快照，绝不进入长等待循环 ──
+    // 语义：把「此刻能看到什么」如实返回，状态三分（有增量=completed / 仍跑=still_running /
+    // 已停且无增量=timeout），绝不虚报完成，也绝不再回落 240s。
+    const snapshotOnly = explicitZeroWait || waitMs <= 0;
+    if (snapshotOnly) {
+      return finishWithTiming({
+        ok: true,
+        status:
+          initialDelta.messages.length > 0 ? 'completed' : initialRunning ? 'still_running' : 'timeout',
+        snapshotOnly: true,
+        sessionId: targetId,
+        sessionRunning: initialRunning,
         lastSeq: initialDelta.lastSeq,
         elapsedSec: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
         ...withMessagesMode(initialDelta.messages),
@@ -1546,6 +1822,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
       let seqTimer = null;
       let timeoutTimer = null;
       let unsub = () => {};
+      let abortHandler = null;
 
       const finish = (payload) => {
         if (finished) return;
@@ -1553,8 +1830,22 @@ export async function startBridgeServer(ctx, store, config = {}) {
         clearInterval(pollTimer);
         clearInterval(seqTimer);
         clearTimeout(timeoutTimer);
-        unsub();
-        resolve(finishWait(payload));
+        // 取消订阅必须在这里做：任何一条收口路径（完成/超时/卡死/abort）都要把监听摘干净，
+        // 否则批量等待里 N 路订阅会互相残留（P1-A 验收标准 3 的泄漏口径）。
+        try {
+          unsub();
+        } catch {
+          /* 退订失败不影响收口 */
+        }
+        if (abortHandler && abortSignal && typeof abortSignal.removeEventListener === 'function') {
+          try {
+            abortSignal.removeEventListener('abort', abortHandler);
+          } catch {
+            /* ignore */
+          }
+        }
+        abortHandler = null;
+        resolve(finishWithTiming(payload));
       };
 
       const checkNow = async (hintRunning) => {
@@ -1617,6 +1908,35 @@ export async function startBridgeServer(ctx, store, config = {}) {
         }
       });
 
+      // ── P1-A：取消信号 ──────────────────────────────────────────────────────
+      // 客户端断开 / 批量 deadline 到点 → 立刻摘掉轮询定时器与事件监听并收口，
+      // **绝不取消后台 worker 本身**（worker 是宿主的回合，桥无权也不该中止它）。
+      if (abortSignal) {
+        abortHandler = () => {
+          if (finished) return;
+          finish({
+            ok: true,
+            status: 'aborted',
+            aborted: true,
+            sessionId: targetId,
+            sessionRunning: sawRunning === true,
+            lastSeq: lastSeenSeq,
+            elapsedSec: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
+            messages: [],
+            omittedIntermediateCount: 0,
+          });
+        };
+        if (abortSignal.aborted) {
+          abortHandler();
+          return;
+        }
+        try {
+          abortSignal.addEventListener('abort', abortHandler, { once: true });
+        } catch {
+          abortHandler = null;
+        }
+      }
+
       pollTimer = setInterval(() => {
         void checkNow();
       }, waitPollMs);
@@ -1656,6 +1976,337 @@ export async function startBridgeServer(ctx, store, config = {}) {
       }, waitMs);
       timeoutTimer.unref?.();
     });
+  }
+
+  // ── P1-A：有界并发批量等待（首版仅 mode="all"）──────────────────────────────
+  // 设计口径：
+  //   1) 绝不 Promise.all fail-fast：任一路 404/异常/超时都只能落成「该路结果」，其余路照常收口；
+  //   2) 端到端**共享**一个 deadlineAt，N 路不叠加各自 timeoutSec；
+  //   3) 显式上限：targets <= 8、maxConcurrency <= 4，杜绝无界扇出把宿主打爆；
+  //   4) 客户端断开 / deadline 到点只 abort 订阅与定时器，**不取消后台 worker**。
+  const MAX_BATCH_TARGETS = 8;
+  const MAX_BATCH_CONCURRENCY = 4;
+  const BATCH_DEFAULT_TIMEOUT_SEC = 240;
+  // deadline 到点后再给 250ms 宽限：让每路自己的收口定时器先给出更准确的 status
+  // （still_running/timeout/completed），abort 只作为「迟迟不收口」的兜底网。
+  const BATCH_ABORT_GRACE_MS = 250;
+
+  function clampIntParam(value, min, max, fallback) {
+    const raw = Number(value);
+    if (!Number.isFinite(raw)) return fallback;
+    return Math.min(max, Math.max(min, Math.floor(raw)));
+  }
+
+  /** 单路消息按「目标总字符预算」截断：只裁文本，不丢消息条数、不改顺序。 */
+  function capMessagesBudget(messages, budget) {
+    const list = Array.isArray(messages) ? messages : [];
+    const max = Number.isFinite(Number(budget)) && Number(budget) > 0 ? Math.floor(Number(budget)) : 0;
+    if (!max) return { messages: list, truncated: false };
+    let used = 0;
+    let truncated = false;
+    const capped = list.map((msg) => {
+      const text = typeof msg?.text === 'string' ? msg.text : '';
+      const room = max - used;
+      if (room <= 0) {
+        if (text.length > 0) truncated = true;
+        return { ...msg, text: '' };
+      }
+      if (text.length <= room) {
+        used += text.length;
+        return msg;
+      }
+      truncated = true;
+      used = max;
+      return { ...msg, text: `${text.slice(0, Math.max(0, room - 1))}…` };
+    });
+    return { messages: capped, truncated };
+  }
+
+  async function waitForTurnBatch(input = {}, { res = null, bridgeReceivedMonoMs } = {}) {
+    const body = input && typeof input === 'object' ? input : {};
+    const startedAt = Date.now();
+    const bridgeReceivedAt =
+      Number.isFinite(Number(bridgeReceivedMonoMs)) && Number(bridgeReceivedMonoMs) >= 0
+        ? Number(bridgeReceivedMonoMs)
+        : monoNow();
+
+    // 首版只做 all：any 的提前收口会把别路的 stalled/timeout/error 掩盖成「成功」，
+    // 因此显式拒绝而不是静默降级成 all。
+    const mode = trimStr(body.mode) || 'all';
+    if (mode !== 'all') {
+      return {
+        ok: false,
+        httpStatus: 400,
+        mode,
+        error: `unsupported mode "${mode}": /bridge/wait-batch only supports "all" in this version`,
+      };
+    }
+
+    const rawTargets = Array.isArray(body.targets) ? body.targets : null;
+    if (!rawTargets || rawTargets.length === 0) {
+      return { ok: false, httpStatus: 400, error: 'targets must be a non-empty array' };
+    }
+    if (rawTargets.length > MAX_BATCH_TARGETS) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        error: `too many targets: ${rawTargets.length} > ${MAX_BATCH_TARGETS} (bounded concurrency)`,
+      };
+    }
+
+    const maxConcurrency = clampIntParam(body.maxConcurrency, 1, MAX_BATCH_CONCURRENCY, MAX_BATCH_CONCURRENCY);
+    const maxTextCharsPerTarget = clampIntParam(body.maxTextCharsPerTarget, 200, 50_000, 8000);
+    const runId = sanitizeRunId(trimStr(body.runId));
+    // 契约 §4.2：「提供 runId 时自动回写」。RunStore 的 collectResult 要求记录先存在，
+    // 这里按幂等方式补建一次，保证调用方只给 runId（未预先 POST /bridge/runs）也能落盘。
+    if (runId) {
+      try {
+        runStore.ensureRun(runId);
+      } catch {
+        /* RunStore 是旁路，落盘失败不影响等待 */
+      }
+    }
+    const traceId = trimStr(body.traceId) || `trb_${randomUUID()}`;
+    const rawTimeoutSec = Number(body.timeoutSec);
+    const timeoutProvided =
+      body.timeoutSec !== undefined && body.timeoutSec !== null && body.timeoutSec !== '';
+    // 批量预算允许毫秒级（单路 1s 下限只在 legacy 路径保留），便于基准脚本与单测做毫秒对照。
+    const waitMs = timeoutProvided
+      ? Number.isFinite(rawTimeoutSec)
+        ? Math.max(0, Math.min(300_000, Math.round(rawTimeoutSec * 1000)))
+        : BATCH_DEFAULT_TIMEOUT_SEC * 1000
+      : BATCH_DEFAULT_TIMEOUT_SEC * 1000;
+    const deadlineAt = startedAt + waitMs;
+    const perRouteTimeoutSec = Number.isFinite(rawTimeoutSec) ? rawTimeoutSec : undefined;
+    const roles = Array.isArray(body.roles) && body.roles.length > 0 ? body.roles : undefined;
+    const includeSystem = body.includeSystem;
+    const stallTimeoutSec = body.stallTimeoutSec;
+    const messagesMode = normalizeMessagesMode(body.messagesMode);
+
+    const controller = new AbortController();
+    let clientDisconnected = false;
+    const detachClientClose = [];
+    if (res && typeof res.once === 'function') {
+      const onClientClose = () => {
+        // 正常收口后 'close' 同样会触发，用 writableEnded 区分「真断开」。
+        if (res.writableEnded) return;
+        clientDisconnected = true;
+        controller.abort();
+      };
+      try {
+        res.once('close', onClientClose);
+        detachClientClose.push(() => {
+          try {
+            res.removeListener('close', onClientClose);
+          } catch {
+            /* ignore */
+          }
+        });
+      } catch {
+        /* 挂不上监听不影响主体 */
+      }
+    }
+    const deadlineTimer = setTimeout(
+      () => {
+        controller.abort();
+      },
+      waitMs > 0 ? waitMs + BATCH_ABORT_GRACE_MS : BATCH_ABORT_GRACE_MS,
+    );
+    deadlineTimer.unref?.();
+
+    const results = new Array(rawTargets.length).fill(null);
+    let cursor = 0;
+
+    const runOneTarget = async (raw, index) => {
+      const target = raw && typeof raw === 'object' ? raw : {};
+      const chunkId = sanitizeChunkId(trimStr(target.chunkId)) || '';
+      const sessionId = trimStr(target.sessionId);
+      const conversationId = trimStr(target.conversationId);
+      const routeTraceId = `${traceId}:${index}`;
+      const targetStartedAt = Date.now();
+      const elapsed = () => Number(((Date.now() - targetStartedAt) / 1000).toFixed(2));
+      const base = {
+        chunkId,
+        sessionId,
+        ok: false,
+        status: 'failed',
+        sinceSeqUsed: null,
+        nextSeq: null,
+        hasTargetReply: false,
+        elapsedSec: 0,
+        messages: [],
+      };
+
+      if (!sessionId && !conversationId) {
+        // 批量里**严禁**回落「最近活跃会话」：N 路会一起串到同一个会话上，静默串台远比报错危险。
+        return {
+          ...base,
+          status: 'rejected',
+          elapsedSec: elapsed(),
+          error: 'target requires sessionId (or conversationId)',
+        };
+      }
+
+      try {
+        const out = await waitForTurn({
+          sessionId,
+          conversationId,
+          sinceSeq: target.sinceSeq,
+          timeoutSec: perRouteTimeoutSec,
+          roles,
+          maxTextChars: maxTextCharsPerTarget,
+          includeSystem,
+          stallTimeoutSec,
+          messagesMode,
+          runId,
+          chunkId,
+          traceId: routeTraceId,
+          bridgeReceivedMonoMs: bridgeReceivedAt,
+          deadlineAt,
+          signal: controller.signal,
+        });
+
+        const rawMessages = Array.isArray(out?.messages) ? out.messages : [];
+        const hasTargetReply = rawMessages.length > 0;
+        const capped = capMessagesBudget(rawMessages, maxTextCharsPerTarget);
+        const ok = out?.ok !== false;
+
+        // 未走 finishWithTiming 的早退（例如 404）不会自己回写 RunStore，这里补记失败态；
+        // 正常收口的路径已由 waitForTurn 内部按 status 回写 lastCollectedSeq / workerState。
+        if (runId && chunkId && !out?._timing) {
+          try {
+            runStore.collectResult({
+              runId,
+              chunkId,
+              lastSeq: Number(out?.lastSeq) || 0,
+              status: ok ? String(out?.status || '') : 'failed',
+              hasReply: hasTargetReply,
+              sessionId: trimStr(out?.sessionId) || sessionId,
+              traceId: routeTraceId,
+            });
+          } catch {
+            /* RunStore 是旁路 */
+          }
+        }
+
+        return {
+          chunkId,
+          sessionId: trimStr(out?.sessionId) || sessionId,
+          ok,
+          status: trimStr(out?.status) || (ok ? 'completed' : 'failed'),
+          sinceSeqUsed: Number.isFinite(Number(out?._timing?.sinceSeqUsed))
+            ? Number(out._timing.sinceSeqUsed)
+            : null,
+          nextSeq: Number.isFinite(Number(out?.lastSeq)) ? Number(out.lastSeq) : null,
+          hasTargetReply,
+          elapsedSec: Number.isFinite(Number(out?.elapsedSec)) ? Number(out.elapsedSec) : elapsed(),
+          messages: capped.messages,
+          ...(capped.truncated ? { messagesTruncated: true } : {}),
+          ...(out?.sessionRunning !== undefined ? { sessionRunning: out.sessionRunning === true } : {}),
+          ...(out?.stalled ? { stalled: true } : {}),
+          ...(out?.aborted ? { aborted: true } : {}),
+          ...(ok ? {} : { error: trimStr(out?.error) || 'wait failed' }),
+        };
+      } catch (err) {
+        // 单路异常**绝不允许**击穿整批：转成该路失败结果，其它路照常收口。
+        return {
+          ...base,
+          status: 'error',
+          elapsedSec: elapsed(),
+          error: trimStr(err?.message || err) || 'wait failed',
+        };
+      }
+    };
+
+    const worker = async () => {
+      for (;;) {
+        const index = cursor;
+        cursor += 1;
+        if (index >= rawTargets.length) return;
+        // 逐路 catch 已内建；外层 allSettled 是第二道保险（防 worker 自身意外抛错）。
+        results[index] = await runOneTarget(rawTargets[index], index);
+      }
+    };
+
+    try {
+      const workerCount = Math.max(1, Math.min(maxConcurrency, rawTargets.length));
+      await Promise.allSettled(Array.from({ length: workerCount }, () => worker()));
+    } finally {
+      clearTimeout(deadlineTimer);
+      for (const fn of detachClientClose) fn();
+      // 幂等兜底：收口后不应再有任何订阅存活。
+      controller.abort();
+    }
+
+    const finalResults = results.map(
+      (item, index) =>
+        item || {
+          chunkId: '',
+          sessionId: '',
+          ok: false,
+          status: 'error',
+          sinceSeqUsed: null,
+          nextSeq: null,
+          hasTargetReply: false,
+          elapsedSec: 0,
+          messages: [],
+          error: `route ${index} produced no result`,
+        },
+    );
+
+    const summary = {
+      total: finalResults.length,
+      replyReceived: 0,
+      stillRunning: 0,
+      stalled: 0,
+      timeout: 0,
+      failed: 0,
+      stoppedNoReply: 0,
+    };
+    for (const item of finalResults) {
+      if (item.ok === false) {
+        summary.failed += 1;
+        continue;
+      }
+      if (item.hasTargetReply) {
+        summary.replyReceived += 1;
+        continue;
+      }
+      if (item.status === 'stalled') summary.stalled += 1;
+      else if (item.status === 'still_running') summary.stillRunning += 1;
+      else if (item.status === 'timeout' || item.status === 'aborted') summary.timeout += 1;
+      else if (item.status === 'completed') summary.stoppedNoReply += 1;
+      else summary.unclassified += 1;
+    }
+
+    const finishedMono = monoNow();
+    return {
+      ok: true,
+      mode: 'all',
+      status: 200,
+      ...(runId ? { runId } : {}),
+      total: finalResults.length,
+      maxConcurrency,
+      maxTextCharsPerTarget,
+      timeoutSec: Number((waitMs / 1000).toFixed(3)),
+      elapsedSec: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
+      deadlineReached: Date.now() >= deadlineAt,
+      clientDisconnected,
+      results: finalResults,
+      summary,
+      _timing: {
+        traceId,
+        ...(runId ? { runId } : {}),
+        bridgeReceivedMonoMs: bridgeReceivedAt,
+        waitLoopStartedMonoMs: bridgeReceivedAt,
+        waitFinishedMonoMs: finishedMono,
+        bridgeQueueMs: 0,
+        waitLoopMs: Number((finishedMono - bridgeReceivedAt).toFixed(3)),
+        totalMs: Number((finishedMono - bridgeReceivedAt).toFixed(3)),
+        deadlineMs: waitMs,
+        clientDisconnected,
+      },
+    };
   }
 
   // ── 硬中断：能力探测 + 调用 ──────────────────────────────────────────────
@@ -2344,9 +2995,142 @@ export async function startBridgeServer(ctx, store, config = {}) {
       }
 
       if (url.pathname === '/bridge/wait-turn' && req.method === 'POST') {
+        // P0-A：桥入口时间戳必须在读 body **之前**采样，否则量不到 HTTP 排队。
+        const bridgeReceivedMonoMs = monoNow();
         const body = await readJsonBody(req);
-        const out = await waitForTurn({ ...body, messagesMode: normalizeMessagesMode(body.messagesMode) });
+        const out = await waitForTurn({
+          ...body,
+          messagesMode: normalizeMessagesMode(body.messagesMode),
+          bridgeReceivedMonoMs,
+        });
         return sendJson(res, out?.status && typeof out.status === 'number' ? out.status : out?.ok === false ? 404 : 200, out);
+      }
+
+      if (url.pathname === '/bridge/wait-batch' && req.method === 'POST') {
+        // P1-A：入口先采样桥接收时间（读 body 之前），再统一计算共享 deadlineAt。
+        const batchReceivedMonoMs = monoNow();
+        const body = await readJsonBody(req);
+        const out = await waitForTurnBatch(body, { res, bridgeReceivedMonoMs: batchReceivedMonoMs });
+        const httpStatus = Number.isInteger(out?.httpStatus) ? out.httpStatus : out?.ok === false ? 400 : 200;
+        // 客户端已提前断开：服务端只负责清理，不再往半死连接写响应。
+        if (res.writableEnded || res.destroyed) return;
+        return sendJson(res, httpStatus, out);
+      }
+
+      // ── P0-A：分块运行凭证 /bridge/runs/* ────────────────────────────────
+      // 纯旁路数据面：GET 读、POST 写，绝不参与 waiting/派发主路径的成败判定。
+      if (url.pathname === '/bridge/runs' && req.method === 'GET') {
+        return sendJson(res, 200, { ok: true, runsDir: runStore.runsDir, runs: runStore.listRuns() });
+      }
+
+      if (url.pathname === '/bridge/runs' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const runId = trimStr(body.runId);
+        if (!sanitizeRunId(runId)) {
+          return sendJson(res, 400, { ok: false, error: 'valid runId is required ([A-Za-z0-9][A-Za-z0-9._-]*)' });
+        }
+        const record = runStore.ensureRun(runId, { contractRef: body.contractRef });
+        if (!record) return sendJson(res, 400, { ok: false, error: 'cannot persist run record' });
+        return sendJson(res, 200, { ok: true, run: record });
+      }
+
+      const runsPathMatch = /^\/bridge\/runs\/([^/]+)(?:\/(.*))?$/.exec(url.pathname);
+      if (runsPathMatch) {
+        const runId = sanitizeRunId(decodeUriPart(runsPathMatch[1]));
+        if (!runId) {
+          return sendJson(res, 400, { ok: false, error: 'valid runId is required ([A-Za-z0-9][A-Za-z0-9._-]*)' });
+        }
+        const rest = runsPathMatch[2]
+          ? runsPathMatch[2].split('/').filter(Boolean).map((part) => decodeUriPart(part))
+          : [];
+
+        // /bridge/runs/:runId —— 读 / 删
+        if (rest.length === 0) {
+          if (req.method === 'GET') {
+            const view = runStore.resumeView(runId);
+            if (!view) return sendJson(res, 404, { ok: false, error: `run not found: ${runId}` });
+            return sendJson(res, 200, { ok: true, ...view });
+          }
+          if (req.method === 'DELETE') {
+            const deleted = runStore.deleteRun(runId);
+            return sendJson(res, deleted ? 200 : 404, { ok: deleted, runId });
+          }
+          return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+        }
+
+        // /bridge/runs/:runId/resume —— 换仓/重建客户端后的恢复视图（幂等）
+        if (rest.length === 1 && rest[0] === 'resume' && req.method === 'GET') {
+          const view = runStore.resumeView(runId);
+          if (!view) return sendJson(res, 404, { ok: false, error: `run not found: ${runId}` });
+          return sendJson(res, 200, { ok: true, ...view });
+        }
+
+        if (rest[0] === 'chunks' && rest.length >= 2) {
+          const chunkId = sanitizeChunkId(rest[1]);
+          if (!chunkId) {
+            return sendJson(res, 400, { ok: false, error: 'valid chunkId is required ([A-Za-z0-9][A-Za-z0-9._-]*)' });
+          }
+          const action = rest[2] || '';
+
+          // /bridge/runs/:runId/chunks/:chunkId —— 读 / 补丁
+          if (!action) {
+            if (req.method === 'GET') {
+              const chunk = runStore.getChunk(runId, chunkId);
+              if (!chunk) return sendJson(res, 404, { ok: false, error: `chunk not found: ${chunkId}` });
+              return sendJson(res, 200, {
+                ok: true,
+                chunk,
+                sinceSeq: Math.max(chunk.baselineSeq, chunk.lastCollectedSeq),
+              });
+            }
+            if (req.method === 'POST') {
+              const body = await readJsonBody(req);
+              const patch = runStore.patchChunk(runId, chunkId, body);
+              if (!patch) return sendJson(res, 404, { ok: false, error: `run not found: ${runId}` });
+              return sendJson(res, 200, { ok: true, chunk: patch });
+            }
+            return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+          }
+
+          if (action === 'collect' && req.method === 'POST') {
+            const body = await readJsonBody(req);
+            const chunk = runStore.collectResult({
+              runId,
+              chunkId,
+              lastSeq: body.lastSeq,
+              status: trimStr(body.status),
+              hasReply: body.hasReply === true,
+              sessionId: trimStr(body.sessionId),
+              traceId: trimStr(body.traceId),
+            });
+            if (!chunk) return sendJson(res, 404, { ok: false, error: `chunk not found: ${chunkId}` });
+            return sendJson(res, 200, { ok: true, chunk });
+          }
+
+          if (action === 'artifacts' && req.method === 'POST') {
+            const body = await readJsonBody(req);
+            const result = runStore.verifyArtifacts(runId, chunkId, {
+              produced: body.produced,
+              changed: body.changed,
+            });
+            if (!result) return sendJson(res, 404, { ok: false, error: `chunk not found: ${chunkId}` });
+            return sendJson(res, 200, { ok: true, ...result });
+          }
+
+          // gateState 只能由门禁汇总器写入（P0-B 接入）。
+          if (action === 'gate' && req.method === 'POST') {
+            const body = await readJsonBody(req);
+            const chunk = runStore.setGateState(runId, chunkId, trimStr(body.gateState));
+            if (!chunk) {
+              return sendJson(res, 400, { ok: false, error: 'gateState must be one of pending|passed|failed' });
+            }
+            return sendJson(res, 200, { ok: true, chunk });
+          }
+
+          return sendJson(res, 404, { ok: false, error: `unknown runs action: ${rest.join('/')}` });
+        }
+
+        return sendJson(res, 404, { ok: false, error: `unknown runs action: ${rest.join('/')}` });
       }
 
       if (url.pathname === '/bridge/cancel-turn' && req.method === 'POST') {

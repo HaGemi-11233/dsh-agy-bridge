@@ -13,6 +13,8 @@ import {
   listCliSessions,
 } from './lib/cli-sessions.mjs';
 import { startMcpStdioServer } from './lib/mcp-stdio.mjs';
+import { performance } from 'node:perf_hooks';
+import { randomUUID } from 'node:crypto';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const APP_URI = 'ui://dsh-agy-bridge/cli-sessions.html';
@@ -34,6 +36,43 @@ const CLI_MODEL_OPTIONS =
 function readAppHtml() {
   const target = process.env.DSH_CLI_APP_HTML || DEFAULT_APP_HTML_PATH;
   return readFileSync(target, 'utf8');
+}
+
+// ── P0-A：MCP 层跨层排队探针 ────────────────────────────────────────────────
+/** 单调时钟（毫秒）：只在 `_timing` 里用，不与墙上时间混算。 */
+function monoNow() {
+  return Number(performance.now().toFixed(3));
+}
+
+/**
+ * 把 MCP 侧起止时间戳合进桥响应已有的 `_timing`。
+ * 只做加法：缺 `_timing` 时补一个；已有字段一律保留，`mcpStarted/Returned` 只在未知时写入。
+ */
+function mergeMcpTiming(result, { startedMonoMs, returnedMonoMs }) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+  const prev = result._timing && typeof result._timing === 'object' ? result._timing : {};
+  const start = Number(startedMonoMs);
+  const end = Number(returnedMonoMs);
+  // 单调钳制：MCP 起止与桥内各阶段共处一个可比值域（同为 performance.now 口径）。
+  const bridgeReceived = Number(prev.bridgeReceivedMonoMs);
+  const waitFinished = Number(prev.waitFinishedMonoMs);
+  const started = Number.isFinite(start) ? start : Number.isFinite(bridgeReceived) ? bridgeReceived : 0;
+  const returned = Number.isFinite(end) ? Math.max(end, started) : started;
+  return {
+    ...result,
+    _timing: {
+      ...prev,
+      mcpStartedMonoMs: started,
+      mcpReturnedMonoMs: returned,
+      mcpOverheadMs: Number((returned - started).toFixed(3)),
+      ...(Number.isFinite(bridgeReceived) && bridgeReceived > started
+        ? { mcpToBridgeGapMs: Number((bridgeReceived - started).toFixed(3)) }
+        : {}),
+      ...(Number.isFinite(waitFinished) && waitFinished > 0
+        ? { mcpTailMs: Number(Math.max(0, returned - waitFinished).toFixed(3)) }
+        : {}),
+    },
+  };
 }
 
 const TOOLS = [
@@ -141,6 +180,8 @@ const TOOLS = [
         },
         bind: { type: 'boolean', description: 'Bind conversationId to sessionId (def true).' },
         conversationId: { type: 'string' },
+        runId: { type: 'string', description: 'Chunk run id for durable state (opt).' },
+        chunkId: { type: 'string', description: 'Chunk id inside runId (opt).' },
       },
       additionalProperties: false,
     },
@@ -208,6 +249,26 @@ const TOOLS = [
           description: 'final_only (def) | all.',
         },
         conversationId: { type: 'string' },
+        runId: { type: 'string', description: 'Chunk run id; binds cursor to RunStore (opt).' },
+        chunkId: { type: 'string', description: 'Chunk id inside runId (opt).' },
+        traceId: { type: 'string', description: 'Queue-probe trace id (def auto UUID).' },
+        targets: {
+          type: 'array',
+          description: 'Batch: wait up to 8 sessions within ONE shared deadline.',
+          items: {
+            type: 'object',
+            properties: {
+              chunkId: { type: 'string', description: 'Chunk id inside runId (opt).' },
+              sessionId: { type: 'string', description: 'Target DSH session ID.' },
+              sinceSeq: { type: 'number', description: 'Baseline seq for this target (opt).' },
+            },
+            required: ['sessionId'],
+            additionalProperties: false,
+          },
+        },
+        mode: { type: 'string', enum: ['all'], description: 'Batch mode (def all; only all).' },
+        maxConcurrency: { type: 'number', description: 'Batch workers (def 4, max 4).' },
+        maxTextCharsPerTarget: { type: 'number', description: 'Batch chars/target (def 8000).' },
       },
       additionalProperties: false,
     },
@@ -444,17 +505,19 @@ startMcpStdioServer({
         return await callBridge('/bridge/approve', { method: 'POST', body: payload, timeoutMs });
       }
       case 'dsh_create_session': {
+        const startedMonoMs = monoNow();
         // 契约 §3.4：prompt + wait:true 时按 timeoutSec 放大 HTTP 超时。
         const waitSec = Math.max(1, Math.min(300, Number(payload.timeoutSec) || 240));
         const timeoutMs =
           payload.prompt && payload.wait === true
             ? Math.min(315_000, waitSec * 1000 + 15_000)
             : 25_000;
-        return await callBridge('/bridge/create-session', {
+        const res = await callBridge('/bridge/create-session', {
           method: 'POST',
           body: { ...payload, messagesMode: payload.messagesMode || 'final_only' },
           timeoutMs,
         });
+        return mergeMcpTiming(res, { startedMonoMs, returnedMonoMs: monoNow() });
       }
       case 'dsh_exec': {
         const timeoutSec = Math.max(1, Math.min(600, Number(payload.timeoutSec) || 120));
@@ -471,14 +534,32 @@ startMcpStdioServer({
       case 'dsh_cancel_turn':
         return await callBridge('/bridge/cancel-turn', { method: 'POST', body: payload, timeoutMs: 15_000 });
       case 'dsh_wait': {
+        // P0-A：MCP 侧起始时间戳在发请求前采样，随 body 透传给桥，
+        // 响应 `_timing` 就能把「MCP 排队 → 桥接收 → 等待循环 → 返回」串成一条单调链路。
+        const startedMonoMs = monoNow();
         const rawSec = Number(payload.timeoutSec);
         const waitSec = Number.isFinite(rawSec) ? (rawSec <= 0 ? 0 : Math.min(300, Math.max(1, rawSec))) : 240;
-        const timeoutMs = waitSec <= 0 ? 10_000 : Math.min(315_000, waitSec * 1000 + 10_000);
-        return await callBridge('/bridge/wait-turn', {
+        // P1-A：非空 targets 数组 → 走批量入口（一个共享 deadline，N 路不再各自叠加等待）。
+        // 单路 `dsh_wait` 完全保持旧行为：只有显式传了非空 targets 才会改道。
+        const batchTargets = Array.isArray(payload.targets)
+          ? payload.targets.filter((t) => t && typeof t === 'object' && !Array.isArray(t))
+          : [];
+        const isBatch = batchTargets.length > 0;
+        const timeoutMs = waitSec <= 0 ? (isBatch ? 15_000 : 10_000) : Math.min(315_000, waitSec * 1000 + 10_000);
+        const body = { ...payload, messagesMode: payload.messagesMode || 'final_only' };
+        if (isBatch) {
+          body.targets = batchTargets;
+          if (typeof payload.mode === 'string' && payload.mode.trim()) body.mode = payload.mode.trim();
+          else body.mode = 'all';
+        }
+        if (Number.isFinite(startedMonoMs)) body.mcpStartedMonoMs = startedMonoMs;
+        if (typeof body.traceId !== 'string' || !body.traceId.trim()) body.traceId = randomUUID();
+        const res = await callBridge(isBatch ? '/bridge/wait-batch' : '/bridge/wait-turn', {
           method: 'POST',
-          body: { ...payload, messagesMode: payload.messagesMode || 'final_only' },
+          body,
           timeoutMs,
         });
+        return mergeMcpTiming(res, { startedMonoMs, returnedMonoMs: monoNow() });
       }
       case 'dsh_cli_sessions': {
         const listRes = await listCliSessions({

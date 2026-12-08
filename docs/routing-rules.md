@@ -274,3 +274,57 @@ dsh_exec({ file: "E:\\Work\\scripts\\run-tests.sh", args: ["--filter", "bridge"]
 | **沙箱内严禁** | `npm test`、默认 `node --test`（含隔离子进程）、`npm run build:ui`（`esbuild`）、`npm ci` / `npm install`、`scripts/gate-and-sync.mjs`、`scripts/pack-release.mjs`、`scripts/sync-installed-agy-plugin.mjs`、`scripts/doctor.mjs`，以及任何调用 `spawn`/`execFile` 的测试 | **一律由主控经宿主 `dsh_exec` 执行** |
 
 - 编写分块契约时，凡涉及子进程测试或全量构建/同步的 chunk，其 `verifyCmd` 必须降级为 `node --check` 或纯 mock 单进程测试（`--test-isolation=none`），把完整门禁留在主控 `dsh_exec({ file: "<repo>/scripts/gate-and-sync.mjs", cwd: "<repo>" })` 收口阶段。
+
+### 10.9 批量等待、`runId` 分块凭证与预算前置交接（Wave 2 落地）
+
+> 依据：`handoff-dsh-bridge-run-state-and-batch-wait.md` §2–§5；单会话 API 100% 向后兼容，只有显式传非空 `targets` 才走批量入口。
+
+#### 10.9.1 批量等待 `dsh_wait({ targets, mode: "all" })`
+
+| 项 | 口径 |
+| :--- | :--- |
+| MCP 入口 | `dsh_wait({ targets: [{ chunkId?, sessionId, sinceSeq? }], mode: "all", runId?, timeoutSec?, stallTimeoutSec?, maxConcurrency?, maxTextCharsPerTarget? })` |
+| 桥路由 | `POST /bridge/wait-batch`（非批量仍走 `/bridge/wait-turn`） |
+| 返回值 | 顶层 `results`（**按输入顺序**，每项 `{ chunkId, sessionId, ok, status, sinceSeqUsed, nextSeq, hasTargetReply, elapsedSec, messages, error? }`）与 `summary: { total, replyReceived, stillRunning, stalled, timeout, failed }` |
+| 共享 deadline | N 路共用一个截止时间：`timeoutSec` 是**整批**的预算，不是每路预算；`stallTimeoutSec` 同理按整批空闲计时 |
+| 规模 | `targets` ≤ 8 路，`maxConcurrency` 默认 4（上限 4），`maxTextCharsPerTarget` 默认 8000 |
+| 判定 | 只有 `summary.replyReceived === summary.total` 才算整批收齐；`stalled`/`timeout`/`stillRunning` 一律**不算收齐**，必须显式记录未决项 |
+
+- **首轮预算用法**：首轮 200–210s 预算下，一次 `dsh_wait({ targets, timeoutSec: 190 })` 优于 3 次独立 `dsh_wait({ timeoutSec: 190 })`——后者串行叠加、且后几路的 deadline 会在前一路等待期间过期。等待层排队定责用 `node scripts/bench-wait-queue.mjs`。
+
+#### 10.9.2 `runId` 分块凭证（P0-A）
+
+- `dsh_create_session({ runId, chunkId, cwd, prompt })`：**派发 prompt 之前**采样 `lastSeq` 写入 `RunStore` 的 `baselineSeq`（新会话为 `0`）。
+- `dsh_wait({ runId, chunkId, sessionId })` 不传 `sinceSeq` 时，自动取 `Math.max(baselineSeq, lastCollectedSeq)`；**禁止**进入等待后才取当前 `lastSeq`（会把派发期间已发生的回复漏掉）。
+- 三类状态严格分离，不得互相顶替：`workerState`（`dispatched`/`running`/`reply_received`/`stopped_no_reply`/`failed`）、`artifactState`（`pending`/`ready`/`scope_violation`）、`gateState`（`pending`/`passed`/`failed`）。
+- **会话停止但增量为空 = `stopped_no_reply`，严禁标完成**；只有 `gateState === "passed"` 才算交付完成。
+
+#### 10.9.3 结构化门禁 `--json` 回传（P0-B）
+
+- 收口命令：`dsh_exec({ file: "<repo>/scripts/gate-and-sync.mjs", args: ["--json"], cwd: "<repo>" })`。
+- JSON 结构：`{ candidateSnapshot: { snapshotId, gitHead, dirtyFiles, dirtyHash }, overallPassed, stages: [{ name, label, passed, exitCode, exitCategory, elapsedMs, firstFailure, stderrTail, fullLogPath }] }`；`exitCategory` 五类互斥：`passed` / `not_started` / `timeout` / `assertion_failed` / `runtime_error`。
+- 回传纪律：主控只读 `overallPassed` + 失败 stage 的 `firstFailure`/`exitCategory`/`fullLogPath`，**不要整段回贴 stdout**；`gateState` 只由该结果更新，分块自身不得自评通过。
+
+#### 10.9.4 预算前置交接（`agy-plugin/bin/hook-pre-tool-use.mjs`）
+
+在发起下一次工具调用前，PreToolUse 读取轮次/预算；越过软阈值注入结构化交接提示，越过硬阈值升级为 `handoff-required`。安全判定不变：非 DSH 工具仍是 `{"decision":"ask"}`，DSH 工具仍是 allow + `permissionOverrides`（与 `tests/t1-hooks.test.mjs` 100% 兼容）。
+
+| 环境变量 | 作用 |
+| :--- | :--- |
+| `DSH_BRIDGE_ROUND_LIMIT` | 轮次硬阈值（默认 20；Carbon 档建议 12） |
+| `DSH_BRIDGE_TOOL_ROUNDS` | 宿主直接给当前轮次（给了就不自增计数器） |
+| `DSH_BRIDGE_BUDGET_LIMIT_USD` / `DSH_BRIDGE_BUDGET_USED_USD` | 预算阈值与已用量（`0`=关闭） |
+| `DSH_BRIDGE_WARN_RATIO` | 软阈值比例（默认 0.8，即 80% 预警） |
+| `DSH_BRIDGE_RUN_ID` / `DSH_BRIDGE_CONTRACT_REF` / `DSH_BRIDGE_CONTRACT_HEAD` | 交接记录里的 `runId` 与**原文契约指针** |
+| `DSH_BRIDGE_HOOK_STATE` | 计数状态文件（默认 `<tmp>/dsh-agy-bridge/hook-budget.json`） |
+| `DSH_BRIDGE_HANDOFF_EVERY` | 同档重复提醒间隔轮次（默认 3） |
+| `DSH_BRIDGE_HOOK_BUDGET=off` | 整块关闭预算守卫 |
+
+交接提示固定三步，**先落盘再冷切**：① 落盘 `runId` 状态（`workerState`/`artifactState`/`gateState`/`lastCollectedSeq`，原子写）；② 列全未决验收项（chunkId + 缺什么 + 核对命令）；③ 写入原文契约路径与 `gitHead`，新会话第一动作读原文契约，禁止摘要/改写/凭记忆重建。提示文本**不能**替代落盘文件。
+
+#### 10.9.5 对照实验汇总（`scripts/bench-wave2-ab.mjs`）
+
+- 用法：`node scripts/bench-wave2-ab.mjs --input <file|dir> [--json] [--out <file>]`；无实测数据时用 `--mock` 跑通表格（会显式标注「演示数据」）。
+- 四项硬指标：① 最终收齐时间（首包 vs 全量收齐，含首包后尾延迟）；② 遗漏/重复回收数；③ 门禁返工次数与回归/漏检数；④ 主控未缓存输入与缓存读取量（冷启动 / 后续累计分开 + 命中率）。
+- 输入兼容 `scripts/bench-wait-queue.mjs --json`（自动展开成 `legacy`/`batch` 两条派生记录，带 `~` 标记）。
+- **不预设节流比例**：脚本只做实测差值（按 `kind` 分对照各出一张差值表），结论由人判断；分母为 0 时变化率记 `—`。

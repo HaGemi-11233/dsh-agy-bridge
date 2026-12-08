@@ -23,3 +23,4 @@ Thumbs.db
 # DSH local workspace runtime state
 .dsh-context/
 .dsh-ops/
+.gate-logs/

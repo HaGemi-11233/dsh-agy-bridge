@@ -9,7 +9,7 @@
 | `dsh_context` | 无 `sessionId` 发现工作区/主会话（默认 `compact` 精简：`sessions≤8` + `totalSessions`）；带 `sessionId` + `sinceSeq` 增量读 | `dsh_context({ sessionId?, sinceSeq?, compact? })` |
 | `dsh_create_session` | 新建并绑定 DSH 会话（默认 `workspace-write` + `approvalPolicy:"never"`）；支持 `prompt`+`wait`；默认 `messagesMode:"final_only"` | `dsh_create_session({ cwd, title?, prompt?, wait?, timeoutSec?, messagesMode? })` |
 | `dsh_send_message` | 追发提示（`auto`/`steer`/`queue`）；`interrupt:true` 硬打断当前回合 | |
-| `dsh_wait` | 等回合结束或收取 `ask_*`/`apr_*` 延迟回复；默认 `timeoutSec:240`、`stallTimeoutSec:90`、`messagesMode:"final_only"` | `dsh_wait({ sessionId?, sinceSeq?, timeoutSec?, stallTimeoutSec? })` |
+| `dsh_wait` | 等回合结束或收取 `ask_*`/`apr_*` 延迟回复；默认 `timeoutSec:240`、`stallTimeoutSec:90`、`messagesMode:"final_only"`。**多目标一律批量**：非空 `targets` 走 `POST /bridge/wait-batch`，N 路共用一个 deadline（≤8 路、`maxConcurrency` 默认 4），顶层回 `results`（按输入序）+ `summary:{total,replyReceived,stillRunning,stalled,timeout,failed}` | `dsh_wait({ targets:[{chunkId?,sessionId,sinceSeq?}], mode:"all", runId?, timeoutSec? })` |
 | `dsh_cancel_turn` | 取消 DSH 当前运行回合 | |
 | `dsh_exec` | 在 DSH 宿主执行脚本/命令（**优先 `{file, args, cwd}`**，避开 AGY Stage 2/3 审查）；按 `exitCode` 判成败（超时时为 `null`，看 `timedOut`/`code`） | `dsh_exec({ file, args?, cwd?, timeoutSec? })` |
 | `dsh_ask` / `dsh_approve` | 阻塞提问 / 敏感操作审批（超时后仍可用 `dsh_wait` 收 10 分钟内延迟回复） | |
@@ -29,6 +29,7 @@
 7. **轮次、上下文与换仓红线（先到者触发）**：
    - Carbon：轮次 8 预警 / 12 止损；Neon：15 / 20；Hydrogen：20 / 25；上下文全档 120k 预警 / 150k 止损。
    - **跨任务或闲置 >5 分钟必换仓 / 开新会话**（KV 缓存过期会整包按 uncached input 重算）；`agy_run` 续接 ≥4 次触发 `data.budgetHintFired: true` 时应汇总换新会话。
+   - **预算前置交接**：`hook-pre-tool-use.mjs` 在阈值前（默认 80% 预警 / 100% `handoff-required`）注入三步落盘——`runId` 状态、未决验收项、原文契约指针；命中即**先落盘再冷切新会话**，禁止在旧会话堆轮次「补完」。开关：`DSH_BRIDGE_HOOK_BUDGET=off`。
 8. **Windows `workspace-write` 沙箱执行白名单**：
    - 沙箱内仅允许：内置文件读写、`node --check`、单进程静态检查、不含 `child_process` 的 `node --test --test-isolation=none <单文件>`。
    - 严禁在沙箱内运行：`npm test`、默认 `node --test`、`npm run build:ui`（`esbuild`）、`npm ci`/`install`、`gate-and-sync.mjs`、`pack-release.mjs`、`sync-installed-agy-plugin.mjs`、`doctor.mjs` 及任何含 `spawn`/`execFile` 的测试——均由主控走宿主 `dsh_exec` 收口。
