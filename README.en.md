@@ -9,7 +9,7 @@ Both sides keep their full native agent loops—sustaining all-day heavy refacto
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Runtime Deps: 0](https://img.shields.io/badge/runtime_deps-0-blue.svg)](#system-architecture)
-[![Tests: 328 passing](https://img.shields.io/badge/tests-328_passing-brightgreen.svg)](#install-details-and-troubleshooting)
+[![Tests: 340 passing](https://img.shields.io/badge/tests-340_passing-brightgreen.svg)](#install-details-and-troubleshooting)
 [![CI](https://github.com/HaGemi-11233/dsh-agy-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/HaGemi-11233/dsh-agy-bridge/actions/workflows/ci.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/HaGemi-11233/dsh-agy-bridge?label=release)](https://github.com/HaGemi-11233/dsh-agy-bridge/releases)
 [![ToS-Safe: Dual Native Loops](https://img.shields.io/badge/ToS--safe-dual_native_loops-informational.svg)](#compliance-and-security-armor)
@@ -28,6 +28,7 @@ Both sides keep their full native agent loops—sustaining all-day heavy refacto
 |:--|:--|
 | **Single-account peer-to-peer dual master** | Either side can lead: DSH invokes `agy_run` for architecture and reviews; AGY uses **10 native MCP tools** to offload heavy execution to DSH and pulls raw results back with a single `@[Quote]` click |
 | **`dsh_exec` zero-tax offloading** | Script pointers execute directly on the local interpreter (**0 AGY model calls**), bypassing the cloud Stage 2/3 audit tax triggered by repeated shell calls |
+| **Lightweight Router Fallback & Built-in `progress-rules`** | `llm-router.mjs` auto-falls back to DSH's default lightweight/flash model when free providers are unavailable (respecting `denyProviders`); built-in `progress-rules` enabled by default with automatic standalone-plugin coexistence detection |
 | **433B verbatim rotation** | Every 4 turns, the bridge persists a **~433-byte verbatim snapshot** and mounts it for the fresh session—**model-written summaries are forbidden**, cutting off secondary hallucination by design |
 
 ## One-Line Install
@@ -287,7 +288,7 @@ npm run build:ui
 
 ```bash
 node scripts/doctor.mjs         # verify runtime env, symlinks, loopback handshake, and plugin health
-npm test                               # run the full offline automated test suite (328 passing, incl. T24 privacy gate & T28–T30 run-store/gate-summary/wait-batch)
+npm test                               # run the full offline automated test suite (340 passing, incl. T24 privacy gate, T28–T30 run-store/gate-summary/wait-batch & T31 progress-rules)
 node scripts/gate-and-sync.mjs --json  # one-shot pipeline: unit tests → risk-control scan → incremental plugin sync (supports --json & --snapshot-id)
 ```
 
@@ -307,7 +308,7 @@ All figures below were recorded on the author's machine (2026-12-04) using a sin
 | **Low-quota auto-downgrade thresholds**             | `5h < 35%` or `7d < 20%` → downgrade + amber alert          | `ROUTING_QUOTA_THRESHOLDS`, `tests/t11-routing.test.mjs`                |
 | **Async late-reply recovery window**                | **10 minutes** (5s timeout → 8s reply reclaimed in-turn)    | `DEFAULT_LATE_REPLY_WINDOW_MS`, `tests/t9` / `tests/t22`                |
 | **Core package third-party runtime dependencies**   | **0**                                                       | `dsh-plugin/package.json`                                               |
-| **Automated unit test coverage**                    | **328 passing**                                             | `npm test` (includes `t24` privacy gate & `t28–t30`)                    |
+| **Automated unit test coverage**                    | **340 passing**                                             | `npm test` (includes `t24` privacy gate, `t28–t30` & `t31`)             |
 | **Network listener exposure**                       | **Loopback `127.0.0.1` only** (with `Host`/`Origin` checks) | `dsh-plugin/lib/bridge-server.mjs`                                      |
 
 ---

@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Runtime Deps: 0](https://img.shields.io/badge/runtime_deps-0-blue.svg)](#系统架构)
-[![Tests: 328 passing](https://img.shields.io/badge/tests-328_passing-brightgreen.svg)](#安装细节与排障)
+[![Tests: 340 passing](https://img.shields.io/badge/tests-340_passing-brightgreen.svg)](#安装细节与排障)
 [![CI](https://github.com/HaGemi-11233/dsh-agy-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/HaGemi-11233/dsh-agy-bridge/actions/workflows/ci.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/HaGemi-11233/dsh-agy-bridge?label=release)](https://github.com/HaGemi-11233/dsh-agy-bridge/releases)
 [![ToS-Safe: Dual Native Loops](https://img.shields.io/badge/ToS--safe-dual_native_loops-informational.svg)](#合规与安全装甲)
@@ -29,6 +29,7 @@
 | **单账号对等双主控** | DSH 与 AGY 互为 Lead：DSH 侧用 `agy_run` 请 AGY 出架构与审校；AGY 侧通过 **10 个原生 MCP 工具** 将繁重执行甩给 DSH，完成后用 `@[Quote]` 一键吸回原文 |
 | **`dsh_exec` 零税卸载** | 将脚本指针交由本机解释器直跑（**0 次 AGY 模型调用**），绕开高频 Shell 触发的云端 Stage 2/3 风控审计税 |
 | **433B 纯原文换仓** | 每满 4 轮自动落盘约 **433 字节纯原文快照**并授权新会话直读，**严禁模型改写摘要**，从架构上切断二次幻觉 |
+| **轻量语义兜底 & 内置进度条** | `llm-router.mjs` 在无免费源时自动回退 DSH 默认轻量模型（保留 `denyProviders` 硬锁）；内置 `progress-rules`（默认开启，检测到独立版自动避让） |
 
 ## 极速一行安装
 
@@ -287,7 +288,7 @@ npm run build:ui
 
 ```bash
 node scripts/doctor.mjs         # 检查环境、软链、回环握手与插件健康度
-npm test                               # 跑全量离线自动化单测（328 项全绿，含 T24 隐私门禁与 T28–T30 运行凭证/门禁/批量等待）
+npm test                               # 跑全量离线自动化单测（340 项全绿，含 T24 隐私门禁、T28–T30 运行凭证/门禁/批量等待与 T31 内置 progress-rules）
 node scripts/gate-and-sync.mjs --json  # 一键执行：单测 → 风控扫描 → 增量同步已安装插件（支持 --json 结构化摘要与 --snapshot-id）
 ```
 
@@ -307,7 +308,7 @@ node scripts/gate-and-sync.mjs --json  # 一键执行：单测 → 风控扫描 
 | **低水位自动降档阈值**             | `5h < 35%` 或 `7d < 20%` → 降档 + 琥珀告警            | `ROUTING_QUOTA_THRESHOLDS`，`tests/t11-routing.test.mjs` |
 | **异步晚到回复回收窗口**           | **10 分钟**（实测 5s 超时、8s 作答同回合接回）        | `DEFAULT_LATE_REPLY_WINDOW_MS`，`tests/t9` / `tests/t22` |
 | **核心包第三方运行时依赖**         | **0 个**                                              | `dsh-plugin/package.json`                                |
-| **自动化单测覆盖**                 | **328 项全绿**                                        | `npm test`（含 `t24` 隐私门禁与 `t28–t30`）              |
+| **自动化单测覆盖**                 | **340 项全绿**                                        | `npm test`（含 `t24` 隐私门禁、`t28–t30` 与 `t31`）     |
 | **网络监听暴露面**                 | **仅本机回环 `127.0.0.1`**（带 `Host`/`Origin` 校验） | `dsh-plugin/lib/bridge-server.mjs`                       |
 
 ---

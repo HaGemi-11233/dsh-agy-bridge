@@ -2,9 +2,14 @@
  * DeepSeekFlash 小上下文语义路由器（零外部依赖，适配 DSH Host `ctx.llm`）。
  *
  * 设计约束：
- * 1. 只走「免费/基本免费」路线（默认 `opencode-go/deepseek-v4.1-flash` → `ustc-llm/deepseek-flash`
- *    → `ustc-llm-borrow/deepseek-flash`），未经显式配置绝不触碰按量计费 provider
- *    （`deepseek-official` / `deepseek-account` 在默认 deny 名单里）。
+ * 1. 免费/订阅优先：默认 `opencode-go/deepseek-v4.1-flash` → `ustc-llm/deepseek-flash`
+ *    → `ustc-llm-borrow/deepseek-flash`；`deepseek-official` / `deepseek-account` 在默认
+ *    deny 名单（`DEFAULT_DENY_PROVIDERS`）里，不会被优先使用。
+ *    普通开源用户通常一个免费号都没有，因此新增 `allowDefaultFallback`（默认 true）：
+ *    当首选候选全部不可用、且调用方**没有显式**配置 `denyProviders` 时，允许探测 DSH
+ *    当前已配置的 provider（`llm.listProviders()` / `llm.getDefaultModel()`），并用
+ *    `pickFlashModelId()` 挑轻量/Flash/Chat 模型兜底；显式 deny 名单仍然严格生效，
+ *    传 `allowDefaultFallback: false` 可完全关闭该行为并退回静态默认值。
  * 2. 严格小上下文：任务文本截断在 <=1000 字符（头 750 + 尾 250），仅附文件数量与后缀摘要。
  * 3. 有界快判（默认 4500ms 超时）+ LRU 缓存（64 条 / 5 分钟 TTL，避免 `agy_route` -> `agy_run` 重复请求）。
  * 4. 任何异常、限流或坏 JSON 一律静默返回 `null`，由调用方无缝回退到确定性规则 `routeTask()`。
@@ -204,10 +209,138 @@ function normalizeProviderSet(list, fallback) {
   );
 }
 
+/**
+ * 把 DSH `llm.listProviders()` 的多种返回形态统一成 provider 名称数组。
+ * 兼容 `['ustc-llm']`、`[{ id }]`、`[{ name }]`、`{ provider: {...} }` 等写法。
+ */
+function normalizeProviderList(raw) {
+  const out = [];
+  const push = (candidate) => {
+    if (typeof candidate === 'string') {
+      const name = candidate.trim();
+      if (name) out.push(name);
+      return;
+    }
+    if (!candidate || typeof candidate !== 'object') return;
+    const name = String(
+      candidate.id
+        ?? candidate.name
+        ?? candidate.provider
+        ?? candidate.providerId
+        ?? candidate.slug
+        ?? candidate.label
+        ?? '',
+    ).trim();
+    if (name) out.push(name);
+  };
+  if (Array.isArray(raw)) {
+    for (const item of raw) push(item);
+    return out;
+  }
+  if (raw && typeof raw === 'object') {
+    if (Array.isArray(raw.providers)) return normalizeProviderList(raw.providers);
+    for (const [key, value] of Object.entries(raw)) {
+      if (value && typeof value === 'object') push({ ...value, id: value.id ?? key });
+      else push(key);
+    }
+  }
+  return out;
+}
+
+/** 把 DSH `llm.getDefaultModel()` 的返回值（对象或模型 id）统一成 `{ provider, model }`。 */
+function normalizeDefaultModel(raw) {
+  if (typeof raw === 'string') {
+    const model = raw.trim();
+    return model ? { provider: '', model } : null;
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  const route = raw.route && typeof raw.route === 'object' ? raw.route : raw;
+  const provider = String(route.provider ?? route.providerId ?? raw.provider ?? raw.providerId ?? '').trim();
+  const model = String(
+    route.model ?? route.modelId ?? route.id ?? raw.model ?? raw.modelId ?? raw.id ?? '',
+  ).trim();
+  if (!provider || !model) return null;
+  return { provider, model };
+}
+
+/**
+ * 普通用户低成本兜底：探测 DSH 当前已配置的 provider，并挑一个轻量模型。
+ *
+ * 仅在「免费首选全部不可用 + 调用方未显式配置 denyProviders」时启用；默认 deny 名单
+ * 在这一步是软约束（用户自己 DSH 里配置的 provider 即视为用户选择），但仍用
+ * `pickFlashModelId()` 避开 reasoner / pro 这类高价慢模型。
+ * 结果不写入 `discoveredRoutesCache`，免费线路恢复后下一次调用即自动回归首选。
+ *
+ * @param {object|null} llm - DSH `ctx.llm` 服务。
+ * @param {{ excludeProviders?: string[]|null }} [options] - 已经试过、需要排除的 provider。
+ * @returns {Promise<Array<{provider:string,model:string,fallback:true}>>} 最多 2 条候选。
+ */
+async function probeDefaultRoutes(llm, { excludeProviders = null } = {}) {
+  if (!llm || typeof llm !== 'object') return [];
+  const exclude = normalizeProviderSet(excludeProviders, []);
+
+  let defaultModel = null;
+  try {
+    if (typeof llm.getDefaultModel === 'function') {
+      defaultModel = normalizeDefaultModel(await llm.getDefaultModel());
+    }
+  } catch {
+    defaultModel = null;
+  }
+
+  let providers = [];
+  try {
+    if (typeof llm.listProviders === 'function') {
+      providers = normalizeProviderList(await llm.listProviders());
+    }
+  } catch {
+    providers = [];
+  }
+  if (providers.length === 0 && defaultModel?.provider) providers = [defaultModel.provider];
+  if (providers.length === 0) return [];
+
+  const routes = [];
+  const seen = new Set();
+  for (const rawProvider of providers) {
+    const provider = String(rawProvider || '').trim();
+    const key = provider.toLowerCase();
+    if (!provider || seen.has(key) || exclude.has(key)) continue;
+    seen.add(key);
+
+    const preferred = defaultModel && defaultModel.provider.toLowerCase() === key ? defaultModel.model : '';
+    let ids = [];
+    try {
+      if (typeof llm.listModels === 'function') {
+        const models = await llm.listModels(provider);
+        ids = (Array.isArray(models) ? models : [])
+          .map((m) => String(m?.id || m || '').trim())
+          .filter(Boolean);
+      }
+    } catch {
+      ids = [];
+    }
+    if (ids.length === 0 && preferred) ids = [preferred];
+    const picked = pickFlashModelId(ids, preferred);
+    if (!picked) continue;
+    routes.push({ provider, model: picked, fallback: true });
+    if (routes.length >= 2) break;
+  }
+
+  if (
+    routes.length === 0
+    && defaultModel?.provider
+    && defaultModel.model
+    && !exclude.has(defaultModel.provider.toLowerCase())
+  ) {
+    routes.push({ provider: defaultModel.provider, model: defaultModel.model, fallback: true });
+  }
+  return routes.slice(0, 2);
+}
+
 export async function resolveFlashRoutes(
   llm,
   explicitRoutes = null,
-  { providers = DEFAULT_ROUTER_PROVIDERS, denyProviders = null } = {},
+  { providers = DEFAULT_ROUTER_PROVIDERS, denyProviders = null, allowDefaultFallback = true } = {},
 ) {
   if (Array.isArray(explicitRoutes) && explicitRoutes.length > 0) {
     const cleaned = explicitRoutes
@@ -226,6 +359,7 @@ export async function resolveFlashRoutes(
     return discoveredRoutesCache.routes;
   }
 
+  const denyExplicit = denyProviders !== null && denyProviders !== undefined;
   const deny = normalizeProviderSet(denyProviders, DEFAULT_DENY_PROVIDERS);
   const wanted = Array.isArray(providers) && providers.length > 0 ? providers : DEFAULT_ROUTER_PROVIDERS;
   const defaultModelByProvider = new Map(DEFAULT_FLASH_ROUTES.map((r) => [r.provider, r.model]));
@@ -250,6 +384,13 @@ export async function resolveFlashRoutes(
       discoveredRoutesCache = { at: now, llmRef: llm, routes: found };
       return found;
     }
+  }
+
+  // 免费首选全部不可用：普通用户兜底探测 DSH 自身已配置的 provider。
+  // 显式 denyProviders / 显式 routes / allowDefaultFallback:false 时一律跳过。
+  if (allowDefaultFallback !== false && !denyExplicit) {
+    const fallbackRoutes = await probeDefaultRoutes(llm, { excludeProviders: wanted });
+    if (fallbackRoutes.length > 0) return fallbackRoutes;
   }
 
   // 探测不可用：退回静态默认值（仍受 deny 名单约束）
@@ -307,6 +448,7 @@ export async function classifyWithDeepSeekFlash({
   routes = null,
   providers = DEFAULT_ROUTER_PROVIDERS,
   denyProviders = null,
+  allowDefaultFallback = true,
   timeoutMs = DEFAULT_ROUTER_LLM_TIMEOUT_MS,
   useCache = true,
 } = {}) {
@@ -344,20 +486,35 @@ export async function classifyWithDeepSeekFlash({
     }
   }
 
-  const candidateRoutes = await resolveFlashRoutes(llm, routes, { providers, denyProviders });
+  const candidateRoutes = await resolveFlashRoutes(llm, routes, {
+    providers,
+    denyProviders,
+    allowDefaultFallback,
+  });
   const boundedTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
     ? Math.min(15_000, Math.max(500, Math.trunc(Number(timeoutMs))))
     : DEFAULT_ROUTER_LLM_TIMEOUT_MS;
 
+  const denyExplicit = denyProviders !== null && denyProviders !== undefined;
   const denySet = Array.isArray(routes) ? new Set() : normalizeProviderSet(denyProviders, DEFAULT_DENY_PROVIDERS);
-  for (const route of candidateRoutes) {
-    if (denySet.has(String(route.provider || '').toLowerCase())) {
-      continue;
-    }
+  const wantedSet = normalizeProviderSet(providers, DEFAULT_ROUTER_PROVIDERS);
+  const attempted = new Set();
+  const attemptedProviders = new Set();
+
+  /** 试一条路由：`ok` 拿到决策、`error` 可换号、`protocol` 立即停、`skip` 跳过。 */
+  const attemptRoute = async (route, { isFallback = false } = {}) => {
+    const provider = String(route?.provider || '').trim();
+    const model = String(route?.model || '').trim();
+    const key = `${provider.toLowerCase()}/${model.toLowerCase()}`;
+    if (!provider || !model || attempted.has(key)) return { verdict: 'skip' };
+    const skipByDeny = isFallback && !denyExplicit ? false : denySet.has(provider.toLowerCase());
+    if (skipByDeny) return { verdict: 'skip' };
+    attempted.add(key);
+    attemptedProviders.add(provider);
     const signal = AbortSignal.timeout(boundedTimeout);
     const reqOptions = deepFreezePlain({
-      provider: route.provider,
-      model: route.model,
+      provider,
+      model,
       system: ROUTER_SYSTEM_PROMPT,
       messages: [
         {
@@ -372,15 +529,41 @@ export async function classifyWithDeepSeekFlash({
     try {
       const text = await consumeLlmStreamText(llm.stream(reqOptions));
       const parsed = parseRouterLlmDecision(text);
-      if (parsed) {
-        const out = { ...parsed, llmRoute: `${route.provider}/${route.model}` };
+      if (!parsed) return { verdict: 'protocol' };
+      return { verdict: 'ok', decision: { ...parsed, llmRoute: `${provider}/${model}` } };
+    } catch {
+      // 超时 / 422 预算耗尽 / 429 限流 -> 尝试下一条候选号
+      return { verdict: 'error' };
+    }
+  };
+
+  for (const route of candidateRoutes) {
+    const isFallbackRoute = allowDefaultFallback !== false && !denyExplicit && !Array.isArray(routes)
+      && !wantedSet.has(String(route?.provider || '').trim().toLowerCase());
+    const outcome = await attemptRoute(route, { isFallback: isFallbackRoute });
+    if (outcome.verdict === 'ok') {
+      const out = outcome.decision;
+      if (useCache) setCachedDecision(cacheKey, out);
+      return out;
+    }
+    // 模型返回了非预期文本（协议不匹配），不再换号重试以免浪费请求
+    if (outcome.verdict === 'protocol') return null;
+  }
+
+  // 首选候选全部调用失败：普通用户再兜底一次 DSH 已配置的轻量模型。
+  // 显式 routes / 显式 denyProviders / allowDefaultFallback:false 时保持旧行为。
+  if (allowDefaultFallback !== false && !denyExplicit && !Array.isArray(routes)) {
+    const fallbackRoutes = await probeDefaultRoutes(llm, {
+      excludeProviders: [...attemptedProviders],
+    });
+    for (const route of fallbackRoutes) {
+      const outcome = await attemptRoute(route, { isFallback: true });
+      if (outcome.verdict === 'ok') {
+        const out = outcome.decision;
         if (useCache) setCachedDecision(cacheKey, out);
         return out;
       }
-      // 模型返回了非预期文本（协议不匹配），不再换号重试以免浪费请求
-      return null;
-    } catch {
-      // 超时 / 422 预算耗尽 / 429 限流 -> 尝试下一个免费备份号
+      if (outcome.verdict === 'protocol') return null;
     }
   }
   return null;

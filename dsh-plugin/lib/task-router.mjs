@@ -382,6 +382,7 @@ export async function routeTaskAsync({
   llmRoutes = null,
   llmProviders = null,
   llmDenyProviders = null,
+  llmAllowDefaultFallback = true,
   llmTimeoutMs,
   llmMode = 'ambiguous',
 } = {}) {
@@ -405,6 +406,7 @@ export async function routeTaskAsync({
     routes: llmRoutes,
     providers: llmProviders,
     denyProviders: llmDenyProviders,
+    allowDefaultFallback: llmAllowDefaultFallback !== false,
     timeoutMs: llmTimeoutMs,
   });
   if (!decision) return base;

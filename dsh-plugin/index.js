@@ -17,6 +17,11 @@ import { startBridgeServer } from './lib/bridge-server.mjs';
 import { registerDshBridgeTools } from './lib/dsh-tools.mjs';
 import { closeAllCliSessions } from './lib/agy-driver.mjs';
 import { closeAllAcpSessions } from './lib/acp-driver.mjs';
+import {
+  registerProgressRules,
+  resolveProgressRulesConfig,
+  shouldMountProgressRules,
+} from './lib/progress-rules/index.mjs';
 
 export const name = '@local/dsh-agy-bridge';
 export const inject = [];
@@ -167,6 +172,36 @@ export function apply(ctx, rawConfig = {}) {
           }),
         );
       });
+    }
+  }
+
+  // 内置 progress-rules：默认开启（config.progressRules !== false），支持 true / false / 配置对象。
+  // 挂载前先做自动避让，避免与独立安装的 @local/dsh-progress-rules 双重注入。
+  const progressRulesConfig = resolveProgressRulesConfig(config.progressRules);
+  if (progressRulesConfig !== null) {
+    const mountProgressRules = (target) => {
+      try {
+        if (!shouldMountProgressRules(target, config.progressRules)) {
+          try {
+            ctx.logger?.info?.('[dsh-agy-bridge] standalone progress-rules detected, skipping built-in registration');
+          } catch {
+            /* 诊断信息失败不影响主流程 */
+          }
+          return;
+        }
+        registerProgressRules(target, progressRulesConfig);
+      } catch (err) {
+        logWarn(`progress rules registration failed: ${err?.message || err}`);
+      }
+    };
+    if (typeof ctx.inject === 'function') {
+      try {
+        ctx.inject(['systemPrompt'], mountProgressRules);
+      } catch {
+        mountProgressRules(ctx);
+      }
+    } else {
+      mountProgressRules(ctx);
     }
   }
 

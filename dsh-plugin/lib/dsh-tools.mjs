@@ -558,6 +558,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
             llmRoutes: config.routerLlmRoutes,
             llmProviders: config.routerLlmProviders,
             llmDenyProviders: config.routerLlmDenyProviders,
+            llmAllowDefaultFallback: config.routerLlmAllowDefaultFallback !== false,
             llmTimeoutMs: config.routerLlmTimeoutMs,
           });
 
@@ -914,6 +915,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
             llmRoutes: config.routerLlmRoutes,
             llmProviders: config.routerLlmProviders,
             llmDenyProviders: config.routerLlmDenyProviders,
+            llmAllowDefaultFallback: config.routerLlmAllowDefaultFallback !== false,
             llmTimeoutMs: config.routerLlmTimeoutMs,
           });
           return { text: formatRouteAdvice(routing), data: routing };

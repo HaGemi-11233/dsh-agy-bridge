@@ -378,3 +378,168 @@ test('routeTask: 联网检索/抓网页归 DSH；与复杂推理复合时走 dsh
   assert.equal(combined.target, 'dsh');
   assert.deepEqual(combined.steps, ['dsh', 'agy']);
 });
+
+test('resolveFlashRoutes: 普通用户无免费额度时回退 DSH 默认轻量模型（allowDefaultFallback 默认开）', async () => {
+  clearRouterLlmCache();
+  const probed = [];
+  const llm = {
+    async listProviders() {
+      probed.push('listProviders');
+      return [{ id: 'deepseek-official' }, { name: 'local-llama' }];
+    },
+    async listModels(provider) {
+      probed.push(provider);
+      if (provider === 'deepseek-official') return [{ id: 'deepseek-v4-pro' }, { id: 'deepseek-chat' }];
+      if (provider === 'local-llama') return [{ id: 'llama-3-chat' }];
+      return [];
+    },
+    getDefaultModel() {
+      return { provider: 'deepseek-official', model: 'deepseek-chat' };
+    },
+  };
+
+  const routes = await resolveFlashRoutes(llm);
+  assert.deepEqual(routes, [{ provider: 'deepseek-official', model: 'deepseek-chat', fallback: true }]);
+  assert.ok(probed.includes('deepseek-official'), '应探测 DSH 已配置的 provider');
+  assert.ok(!routes.some((r) => /pro|reason/i.test(r.model)), '兜底必须避开 pro/reasoner 高价慢模型');
+});
+
+test('resolveFlashRoutes: 显式 denyProviders 仍严格拦截，且不触发默认兜底探测', async () => {
+  clearRouterLlmCache();
+  let probedFallback = false;
+  const llm = {
+    async listProviders() {
+      probedFallback = true;
+      return [{ id: 'deepseek-official' }];
+    },
+    async listModels() {
+      return [];
+    },
+  };
+
+  const routes = await resolveFlashRoutes(llm, null, {
+    providers: ['opencode-go', 'ustc-llm'],
+    denyProviders: ['opencode-go', 'ustc-llm'],
+  });
+  assert.deepEqual(routes, []);
+  assert.equal(probedFallback, false, '显式 deny 名单下不得探测兜底 provider');
+});
+
+test('resolveFlashRoutes: allowDefaultFallback:false 关闭兜底并退回静态默认', async () => {
+  clearRouterLlmCache();
+  let probed = false;
+  const llm = {
+    async listProviders() {
+      probed = true;
+      return [{ id: 'deepseek-official' }];
+    },
+    async listModels() {
+      return [];
+    },
+  };
+
+  const routes = await resolveFlashRoutes(llm, null, { allowDefaultFallback: false });
+  assert.equal(probed, false, '关闭兜底后不得探测 DSH provider');
+  assert.deepEqual(routes, [
+    { provider: 'opencode-go', model: 'deepseek-v4.1-flash' },
+    { provider: 'ustc-llm', model: 'deepseek-flash' },
+    { provider: 'ustc-llm-borrow', model: 'deepseek-flash' },
+  ]);
+});
+
+test('routeTaskAsync: 首选调用全部失败后兜底 DSH 默认轻量模型', async () => {
+  clearRouterLlmCache();
+  const attempted = [];
+  const llm = {
+    async listProviders() {
+      return [{ id: 'deepseek-official' }];
+    },
+    async listModels(provider) {
+      if (provider === 'opencode-go') return [{ id: 'deepseek-v4.1-flash' }];
+      if (provider === 'deepseek-official') return [{ id: 'deepseek-v4-pro' }, { id: 'deepseek-chat' }];
+      return [];
+    },
+    stream(opts) {
+      attempted.push(`${opts.provider}/${opts.model}`);
+      if (opts.provider !== 'deepseek-official') {
+        return (async function* () {
+          throw new Error('422 rate limited');
+        })();
+      }
+      return (async function* () {
+        yield {
+          type: 'text-delta',
+          index: 0,
+          text: '{"target":"agy","complexity":"medium","confidence":"high","steps":["agy"],"reason":"视觉评估"}',
+        };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      })();
+    },
+  };
+
+  const routed = await routeTaskAsync({
+    task: '帮我看看这个改动有没有什么隐患',
+    quota: NORMAL_QUOTA,
+    llm,
+  });
+  assert.equal(routed.routerSource, 'deepseek-flash');
+  assert.equal(routed.llmRoute, 'deepseek-official/deepseek-chat');
+  assert.deepEqual(attempted, ['opencode-go/deepseek-v4.1-flash', 'deepseek-official/deepseek-chat']);
+});
+
+test('routeTaskAsync: llmAllowDefaultFallback:false 时不再兜底，失败静默回退规则', async () => {
+  clearRouterLlmCache();
+  let probed = false;
+  const llm = {
+    async listProviders() {
+      probed = true;
+      return [{ id: 'deepseek-official' }];
+    },
+    async listModels() {
+      return [];
+    },
+    stream() {
+      return (async function* () {
+        throw new Error('network down');
+      })();
+    },
+  };
+
+  const routed = await routeTaskAsync({
+    task: '帮我看看这个改动有没有什么隐患',
+    quota: NORMAL_QUOTA,
+    llm,
+    llmAllowDefaultFallback: false,
+  });
+  assert.equal(routed.routerSource, 'rules');
+  assert.equal(probed, false);
+});
+
+test('routeTaskAsync: 显式 llmDenyProviders 下调用失败不触发兜底', async () => {
+  clearRouterLlmCache();
+  let probed = false;
+  const llm = {
+    async listProviders() {
+      probed = true;
+      return [{ id: 'deepseek-official' }];
+    },
+    async listModels(provider) {
+      return provider === 'opencode-go' ? [{ id: 'deepseek-v4.1-flash' }] : [];
+    },
+    stream() {
+      return (async function* () {
+        throw new Error('429 rate limited');
+      })();
+    },
+  };
+
+  const routed = await routeTaskAsync({
+    task: '帮我看看这个改动有没有什么隐患',
+    quota: NORMAL_QUOTA,
+    llm,
+    llmProviders: ['opencode-go'],
+    llmDenyProviders: ['ustc-llm'],
+  });
+  assert.equal(routed.routerSource, 'rules');
+  assert.equal(probed, false);
+});
