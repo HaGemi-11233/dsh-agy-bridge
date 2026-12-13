@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import http from 'node:http';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -33,6 +34,87 @@ export function readBridgeDiscovery() {
   }
 }
 
+function httpRequestOnce({ host, port, path, method, headers, bodyText, timeoutMs }) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let timedOut = false;
+    const reqHeaders = { ...headers, connection: 'close' };
+    let bodyBuf = null;
+    if (bodyText !== undefined) {
+      bodyBuf = Buffer.from(bodyText, 'utf8');
+      reqHeaders['content-length'] = String(bodyBuf.length);
+    }
+
+    const req = http.request(
+      {
+        hostname: String(host).replace(/^\[|\]$/g, ''),
+        port,
+        path,
+        method,
+        headers: reqHeaders,
+        agent: false,
+      },
+      (res) => {
+        const status = Number(res.statusCode) || 0;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const redirectErr = new Error(`unexpected redirect HTTP ${status}`);
+          redirectErr.code = 'DSH_BRIDGE_REDIRECT';
+          rejectPromise(redirectErr);
+          return;
+        }
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        res.on('end', () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolvePromise({
+            ok: status >= 200 && status < 300,
+            status,
+            text: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+        res.on('error', (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          rejectPromise(err);
+        });
+      },
+    );
+
+    req.setTimeout(0);
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      const err = new Error(`request timed out after ${timeoutMs}ms`);
+      err.name = 'TimeoutError';
+      err.code = 'BRIDGE_TIMEOUT';
+      req.destroy(err);
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (timedOut && err && !err.code) {
+        err.name = 'TimeoutError';
+        err.code = 'BRIDGE_TIMEOUT';
+      }
+      rejectPromise(err);
+    });
+
+    if (bodyBuf !== null) req.write(bodyBuf);
+    req.end();
+  });
+}
+
 export async function callBridge(path, { method = 'GET', body, timeoutMs = 15_000 } = {}) {
   const disc = readBridgeDiscovery();
   if (!disc.ok) {
@@ -45,27 +127,36 @@ export async function callBridge(path, { method = 'GET', body, timeoutMs = 15_00
   const headers = {
     'x-bridge-secret': disc.secret,
   };
-  const init = {
-    method,
-    headers,
-    redirect: 'error',
-    signal: AbortSignal.timeout(timeoutMs),
-  };
+  let bodyText;
   if (body !== undefined) {
     headers['content-type'] = 'application/json';
-    init.body = JSON.stringify(body);
+    bodyText = JSON.stringify(body);
   }
 
   let res;
   try {
-    res = await fetch(url, init);
+    res = await httpRequestOnce({
+      host: disc.host,
+      port: disc.port,
+      path,
+      method,
+      headers,
+      bodyText,
+      timeoutMs,
+    });
   } catch (e) {
+    const causeCode = e?.cause?.code;
+    const isTimeout =
+      e?.name === 'TimeoutError' ||
+      e?.code === 'BRIDGE_TIMEOUT' ||
+      causeCode === 'UND_ERR_HEADERS_TIMEOUT' ||
+      causeCode === 'UND_ERR_BODY_TIMEOUT';
     const err = new Error(`DSH bridge request failed (${url}): ${e?.message || e}`);
-    err.code = e?.name === 'TimeoutError' ? 'BRIDGE_TIMEOUT' : 'DSH_BRIDGE_OFFLINE';
+    err.code = isTimeout ? 'BRIDGE_TIMEOUT' : 'DSH_BRIDGE_OFFLINE';
     throw err;
   }
 
-  const text = await res.text();
+  const text = res.text;
   let parsed = null;
   try {
     parsed = text ? JSON.parse(text) : {};

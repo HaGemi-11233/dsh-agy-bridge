@@ -357,7 +357,10 @@ export class RunStore {
     const prev = record.chunks[cid] || normalizeChunk({ chunkId: cid, sessionId }, cid);
 
     let workerState = prev.workerState;
-    if (status === 'completed') {
+    if (status === 'waiting_for_user') {
+      // 等人回答不是完成，也不是停止：worker 保持 running，游标一律不进（hasReply 恒为 false）。
+      workerState = 'running';
+    } else if (status === 'completed') {
       workerState = hasReply ? 'reply_received' : 'stopped_no_reply';
     } else if (status === 'stalled') {
       // 仍 running 且只是长时间无活动：不是完成，也不是停止。

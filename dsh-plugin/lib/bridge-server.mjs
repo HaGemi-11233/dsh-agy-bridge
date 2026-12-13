@@ -1,9 +1,12 @@
-import { runOrdered, waitStatus } from './wait-contract.mjs';
+import { computeEffectiveWaitBudget, normalizeWaitOutcome, runOrdered, waitStatus } from './wait-contract.mjs';
+// B4：会话引用（/bridge/quote）与共享 JobRuntime（生命周期挂载）——只连 dsh / agy 两端。
+import { quoteSessionDialogue } from './session-resolver.mjs';
+import { getSharedRuntime, resolveJobsRoot } from './job-runtime.mjs';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runViaCli } from './agy-driver.mjs';
 import { formatExecResult, runDelegatedExec } from './exec-delegate.mjs';
@@ -23,6 +26,11 @@ const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url));
 import * as bridgeStoreModule from './bridge-store.mjs';
 import { RunStore, sanitizeChunkId, sanitizeRunId } from './run-store.mjs';
 import {
+  createBridgeLifecycle,
+  defaultLifecycleFilePath,
+  normalizeLifecyclePathKey,
+} from './bridge-lifecycle.mjs';
+import {
   DEFAULT_HOST,
   DEFAULT_PORT,
   cleanupDiscoveryIfOwned,
@@ -40,6 +48,12 @@ const MAX_BODY_BYTES = 1024 * 1024;
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 
 export const DEFAULT_CLI_RUN_PERMISSION_PROFILE = 'workspace';
+
+/**
+ * `/bridge/wait-turn` 单路等待上限（毫秒）。与既有 legacy 夹取保持一致（300s），
+ * B4 的统一等待契约只读它做预算收敛，不改变实际等待行为。
+ */
+export const WAIT_TURN_MAX_MS = 300_000;
 
 /**
  * `/bridge/cli/run` 的默认权限档：未显式传时统一 workspace，
@@ -333,7 +347,9 @@ function inFlightMapFor(workspaceRegistry) {
 // 同一归一化路径的并发请求共享同一次 create：首个请求真正登记，其余 await 同一个 Promise，
 // 保证 N 个并发 create-session 只产生 1 个工作区、且全部拿到同一个 workspaceId。
 async function autoRegisterWorkspaceForPath(workspaceRegistry, targetPath) {
-  if (!workspaceRegistry || typeof workspaceRegistry.create !== 'function') return '';
+  if (!workspaceRegistry || typeof workspaceRegistry.create !== 'function') {
+    return { workspaceId: '', created: false, title: '' };
+  }
   const trimmedTarget = trimStr(targetPath);
   // 非对象 registry 无法作为 WeakMap 键；空路径不可能登记成功：两者都直接走单次登记。
   if (!trimmedTarget || (typeof workspaceRegistry !== 'object' && typeof workspaceRegistry !== 'function')) {
@@ -355,13 +371,25 @@ async function autoRegisterWorkspaceForPath(workspaceRegistry, targetPath) {
   }
 }
 
-// T7 第三级（去重后的实际登记动作）：未命中时把 cwd 自动登记为命名工作区（title 取目录名）。
-// registry.create(path, title) 的 title 是字符串第二参；返回体缺 id 时按路径重新解析一次；
-// 两次尝试都失败则返回 ''，由调用方降级为 resolvedCwd。
+// T7 第三级（去重后的实际登记动作）：未命中时把 cwd 自动登记为命名工作区。
+// 方案 B 命名：默认标题 `BridgeLab · <目录名>`。
+// 返回值三态明确：`created === true` 仅当「创建前按路径未命中 + 创建后拿到 workspaceId」，
+// 供调用方判定是否记入生命周期登记（防并发误认领用户工作区）。
 async function performWorkspaceRegistration(workspaceRegistry, targetPath) {
-  if (!workspaceRegistry || typeof workspaceRegistry.create !== 'function') return '';
+  const miss = { workspaceId: '', created: false, title: '' };
+  if (!workspaceRegistry || typeof workspaceRegistry.create !== 'function') return miss;
+  // 创建前再确认一次：竞态下另一个请求可能已登记，此时绝不能标成「桥新建」。
+  const before = findWorkspaceByPathDetailed(workspaceRegistry, targetPath);
+  if (before.matched && trimStr(before.matched.id)) {
+    return {
+      workspaceId: trimStr(before.matched.id),
+      created: false,
+      title: trimStr(before.matched.title),
+    };
+  }
   const parts = String(targetPath || '').split(/[\\/]+/).filter(Boolean);
-  const title = parts.length ? parts[parts.length - 1] : '';
+  const base = parts.length ? parts[parts.length - 1] : '';
+  const title = base ? `${BRIDGE_LAB_TITLE_PREFIX}${base}` : '';
   const attempts = title ? [[targetPath, title], [targetPath]] : [[targetPath]];
   for (const args of attempts) {
     let created = null;
@@ -371,19 +399,39 @@ async function performWorkspaceRegistration(workspaceRegistry, targetPath) {
       /* 换下一组参数重试 */
     }
     const directId = trimStr(created?.id ?? created?.workspaceId);
-    if (directId) return directId;
+    if (directId) return { workspaceId: directId, created: true, title };
     const after = findWorkspaceByPathDetailed(workspaceRegistry, targetPath);
-    if (after.matched && trimStr(after.matched.id)) return trimStr(after.matched.id);
+    if (after.matched && trimStr(after.matched.id)) {
+      return { workspaceId: trimStr(after.matched.id), created: true, title };
+    }
   }
-  return '';
+  return miss;
 }
 
-// CoLab 默认目标（契约 §3.1 第 3 条）：只解析默认值，不在启动时创建目录。
+/** 生命周期登记文件路径：config > env > 与自定义 discoveryFile 同目录 > 默认 `~/.dsh/dsh-agy-bridge-lifecycle.json`。 */
+export function resolveLifecycleFilePath(config = {}) {
+  const raw =
+    trimStr(config?.lifecycleFilePath) ||
+    trimStr(config?.deps?.lifecycleFilePath) ||
+    trimStr(process.env.DSH_BRIDGE_LIFECYCLE_FILE);
+  if (raw) return resolve(raw);
+  if (trimStr(config?.discoveryFile) || trimStr(process.env.DSH_AGY_BRIDGE_FILE)) {
+    return join(dirname(resolveDiscoveryFile(config)), 'dsh-agy-bridge-lifecycle.json');
+  }
+  return defaultLifecycleFilePath();
+}
+
+// 方案 B：物理默认路径保留 ~/.dsh/colab 不迁移（存量 CoLab 工作区按路径继续复用，不强制改名），
+// 只有「默认新建」时标题改为 'BridgeLab'；`colabWorkspaceTitle` 仍可覆盖。
+export const BRIDGE_LAB_DEFAULT_TITLE = 'BridgeLab';
+export const BRIDGE_LAB_TITLE_PREFIX = `${BRIDGE_LAB_DEFAULT_TITLE} · `;
+
+// 默认工作区目标（契约 §3.1 第 3 条）：只解析默认值，不在启动时创建目录。
 export function resolveColabTarget(config = {}) {
   const rawPath = trimStr(config?.colabWorkspacePath);
   const path = rawPath ? resolve(rawPath) : join(homedir(), '.dsh', 'colab');
   const rawTitle = trimStr(config?.colabWorkspaceTitle);
-  return { path, title: rawTitle || 'CoLab' };
+  return { path, title: rawTitle || BRIDGE_LAB_DEFAULT_TITLE };
 }
 
 // C 组负责 bridge-store.sanitizeUntrustedText；未落地时用同规格本地回退，
@@ -570,6 +618,85 @@ function normalizeWaitMode(mode) {
   return typeof mode === 'string' && mode.trim().toLowerCase() === 'turn_end' ? 'turn_end' : 'legacy';
 }
 
+// ── 协议层提前收口：`ask_user_question` 静默挂起检测 ─────────────────────────
+// 默认提问工具名；显式空数组 `[]` 关闭检测（env 里写空串不算显式关闭，避免误伤）。
+export const DEFAULT_USER_QUESTION_TOOL_NAMES = Object.freeze(['ask_user_question']);
+export const DEFAULT_USER_QUESTION_DEBOUNCE_MS = 2000;
+/** 等待用户回答的统一告警文案（AGY 侧据此提示切换 DSH 完成回答后继续等待）。 */
+export const WAITING_FOR_USER_MESSAGE =
+  'DSH 会话正在等待用户回答提问（ask_user_question），请切换至 DSH 完成回答后继续等待，或调用 dsh_cancel_turn 取消。';
+
+/** 工具名归一：trim + 小写；非法输入一律空串（空串永不命中）。 */
+function normalizeUserQuestionToolKey(name) {
+  return typeof name === 'string' ? name.trim().toLowerCase() : '';
+}
+
+/**
+ * 提问工具集合解析：deps/config 优先，其次 env（逗号分隔）。
+ * 显式数组（含 `[]`）永远优先于 env，保证单测可以精确关闭/开启。
+ */
+export function resolveUserQuestionToolNames(config = {}, deps = {}) {
+  const candidates = [
+    config?.userQuestionToolNames,
+    deps?.userQuestionToolNames,
+    config?.deps?.userQuestionToolNames,
+  ];
+  const explicit = candidates.find((value) => value !== undefined && value !== null);
+  if (Array.isArray(explicit)) {
+    return new Set(explicit.map(normalizeUserQuestionToolKey).filter(Boolean));
+  }
+  if (typeof explicit === 'string') {
+    return new Set(explicit.split(',').map(normalizeUserQuestionToolKey).filter(Boolean));
+  }
+  const envRaw = process.env.DSH_BRIDGE_USER_QUESTION_TOOLS;
+  if (typeof envRaw === 'string' && envRaw.trim() !== '') {
+    return new Set(envRaw.split(',').map(normalizeUserQuestionToolKey).filter(Boolean));
+  }
+  return new Set(DEFAULT_USER_QUESTION_TOOL_NAMES.map(normalizeUserQuestionToolKey));
+}
+
+/** 防抖毫秒：允许 0（立即触发）；上限 120s，非法/负数回落默认 2000。 */
+export function resolveUserQuestionDebounceMs(config = {}, deps = {}) {
+  const raw =
+    config?.userQuestionDebounceMs ??
+    deps?.userQuestionDebounceMs ??
+    config?.deps?.userQuestionDebounceMs ??
+    process.env.DSH_BRIDGE_USER_QUESTION_DEBOUNCE_MS;
+  const num = Number(raw);
+  if (Number.isFinite(num) && num >= 0) return Math.min(120_000, Math.floor(num));
+  return DEFAULT_USER_QUESTION_DEBOUNCE_MS;
+}
+
+/**
+ * 工具名命中判定：精确匹配，或 `:` / `.` 分隔的**完整后缀**匹配
+ * （`dsh:ask_user_question`、`tools.ask_user_question` 命中；`ask_user_question_extra` 不命中）。
+ */
+export function matchUserQuestionTool(name, toolSet) {
+  const key = normalizeUserQuestionToolKey(name);
+  if (!key || !toolSet || toolSet.size === 0) return '';
+  if (toolSet.has(key)) return key;
+  for (const candidate of toolSet) {
+    if (key.length > candidate.length && (key.endsWith(`:${candidate}`) || key.endsWith(`.${candidate}`))) {
+      return key;
+    }
+  }
+  return '';
+}
+
+/** waiting_for_user 的固定字段（消息/序号由各收口路径补齐）。 */
+export function waitingForUserFields(activeToolName) {
+  const normalized = normalizeUserQuestionToolKey(activeToolName);
+  return {
+    ok: true,
+    status: 'waiting_for_user',
+    blockedOnUserQuestion: true,
+    running: true,
+    timedOut: false,
+    ...(normalized ? { activeToolName: normalized } : {}),
+    warning: { code: 'DSH_WAITING_FOR_USER', message: WAITING_FOR_USER_MESSAGE },
+  };
+}
+
 /** send 文本别名梯子：严格 text > message > prompt，且只取第一个「非空字符串」。 */
 function pickSendText(...values) {
   for (const value of values) {
@@ -729,6 +856,11 @@ const MCP_TOOLS = [
           type: 'boolean',
           description:
             'When cwd matches no registered workspace or its subtree, auto-register it as a named workspace (default true). false forces plain cwd binding.',
+        },
+        forceNew: {
+          type: 'boolean',
+          description:
+            'Reuse an idle bridge session for the same target when possible (default false); true forces a brand-new session. Reused calls return reused:true.',
         },
         prompt: {
           type: 'string',
@@ -1102,6 +1234,10 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
   let resolvedCwd = '';
   let workspaceResolution = '';
   let workspaceAutoRegistered = false;
+  // 方案 B：只有「桥明确新建」的工作区才登记生命周期（防并发误认领用户工作区）。
+  let workspaceCreatedByBridge = false;
+  let workspaceRegisteredTitle = '';
+  let workspaceRegisteredKind = 'temporary';
 
   if (requestedWorkspaceId) {
     // 显式 workspaceId 优先；与 cwd 同时给出时按路径一致性判定（行为保持不变）。
@@ -1122,11 +1258,14 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
       resolvedWorkspaceId = trimStr(matched.id);
       workspaceResolution = resolution || 'exact';
     } else if (opts.autoRegisterWorkspace !== false) {
-      const autoId = await autoRegisterWorkspaceForPath(workspaceRegistry, target);
-      if (autoId) {
-        resolvedWorkspaceId = autoId;
+      const auto = await autoRegisterWorkspaceForPath(workspaceRegistry, target);
+      if (auto.workspaceId) {
+        resolvedWorkspaceId = auto.workspaceId;
         workspaceResolution = 'auto-registered';
         workspaceAutoRegistered = true;
+        workspaceCreatedByBridge = auto.created === true;
+        workspaceRegisteredTitle = auto.title || '';
+        workspaceRegisteredKind = 'temporary';
       }
     }
     if (!resolvedWorkspaceId) {
@@ -1166,6 +1305,10 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
       resolvedWorkspaceId = trimStr(matched.id);
       workspaceResolution = colabAutoRegistered ? 'auto-registered' : colabResolved.resolution || 'exact';
       workspaceAutoRegistered = colabAutoRegistered;
+      // 默认 BridgeLab/CoLab 是根工作区：登记为 root，永不进入临时工作区清理。
+      workspaceCreatedByBridge = colabAutoRegistered;
+      workspaceRegisteredTitle = colab.title;
+      workspaceRegisteredKind = 'root';
     } else {
       resolvedCwd = colab.path;
       workspaceResolution = 'cwd';
@@ -1178,27 +1321,66 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
   else if (resolvedCwd) createReq.cwd = resolvedCwd;
   if (agentPreset) createReq.agentPreset = agentPreset;
 
-  let created;
-  try {
-    created = await sessionController.create(createReq);
-  } catch (err) {
-    return { ok: false, status: 400, error: err?.message || String(err) };
+  let created = null;
+  // ── 空闲桥会话复用（默认开启；forceNew:true 强制新建）──
+  // 目标键 = 解析后的 workspace 路径或 cwd；命中同目标、同 agentPreset、权限兼容的最近活跃空闲会话。
+  const lifecycle =
+    deps.lifecycle && typeof deps.lifecycle.pickReusableSession === 'function' ? deps.lifecycle : null;
+  const reuseTargetPath = (() => {
+    if (resolvedWorkspaceId) {
+      const ws = findWorkspaceById(workspaceRegistry, resolvedWorkspaceId);
+      return trimStr(ws?.path) || resolvedCwd || '';
+    }
+    return resolvedCwd || '';
+  })();
+  const reuseTargetKey = normalizeLifecyclePathKey(reuseTargetPath);
+  let reusedSession = null;
+  if (lifecycle && opts.forceNew !== true && reuseTargetKey) {
+    try {
+      reusedSession = lifecycle.pickReusableSession({
+        normTarget: reuseTargetKey,
+        agentPreset,
+        permissionMode: wantPermissionMode,
+        approvalPolicy: wantApprovalPolicy,
+      });
+    } catch {
+      reusedSession = null;
+    }
   }
-  const newSessionId = trimStr(created?.sessionId);
-  if (!newSessionId) {
-    return { ok: false, status: 502, error: 'sessionController.create returned no sessionId' };
+
+  let newSessionId = trimStr(reusedSession?.sessionId);
+  const reused = Boolean(newSessionId);
+  if (!reused) {
+    try {
+      created = await sessionController.create(createReq);
+    } catch (err) {
+      return { ok: false, status: 400, error: err?.message || String(err) };
+    }
+    newSessionId = trimStr(created?.sessionId);
+    if (!newSessionId) {
+      return { ok: false, status: 502, error: 'sessionController.create returned no sessionId' };
+    }
   }
 
   // T8：权限必须在 create 之后、会话已存在时施加；失败保留空会话，不绑定或派发。
-  const permission = await applySessionPermissions(ctx, newSessionId, {
-    permissionMode: wantPermissionMode,
-    approvalPolicy: wantApprovalPolicy,
-  });
+  // 复用会话在登记时已通过权限校验（permissionConfirmed），不再重复施加，也绝不 selectModel。
+  const permission = reused
+    ? {
+        applied: false,
+        verified: true,
+        preset: trimStr(reusedSession?.permissionMode),
+        approvalPolicy: trimStr(reusedSession?.approvalPolicy) || wantApprovalPolicy,
+        note: 'reused idle bridge session',
+      }
+    : await applySessionPermissions(ctx, newSessionId, {
+        permissionMode: wantPermissionMode,
+        approvalPolicy: wantApprovalPolicy,
+      });
 
   if (!permission.verified) deps.blockSession?.(newSessionId);
   let appliedTitle = '';
   const title = trimStr(opts.title);
-  if (title && typeof sessionController.rename === 'function') {
+  if (!reused && title && typeof sessionController.rename === 'function') {
     try {
       const renamed = await sessionController.rename({ sessionId: newSessionId, title });
       appliedTitle = trimStr(renamed?.title) || title;
@@ -1212,10 +1394,14 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
     }
   }
 
-  try {
-    store.noteSessionActivity(newSessionId, false);
-  } catch {
-    /* ignore */
+  // 只在「新建」时重置活跃态：复用会话必须保留 store 里既有的进度/运行状态，
+  // 否则会把宿主仍在 running 的回合标成 idle，连提问检测都会失效。
+  if (!reused) {
+    try {
+      store.noteSessionActivity(newSessionId, false);
+    } catch {
+      /* ignore */
+    }
   }
 
   const bound = Boolean(permission.verified && bind && conversationId);
@@ -1246,6 +1432,54 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
     /* ignore */
   }
 
+  // ── 生命周期登记（方案 B）──
+  // 只登记「桥新建」的会话/工作区；复用会话已在表内，绝不在这里重新认领。
+  if (lifecycle) {
+    try {
+      if (!reused && permission.verified) {
+        if (workspaceCreatedByBridge && resolvedWorkspaceId) {
+          lifecycle.registerWorkspace({
+            workspaceId: resolvedWorkspaceId,
+            path: reuseTargetPath,
+            title: workspaceRegisteredTitle,
+            kind: workspaceRegisteredKind,
+            createdByBridge: true,
+          });
+        }
+        lifecycle.registerSession({
+          sessionId: newSessionId,
+          workspaceId: resolvedWorkspaceId || '',
+          cwd: resolvedCwd || '',
+          normTarget: reuseTargetKey,
+          agentPreset: trimStr(created?.agentPreset) || agentPreset,
+          permissionMode: wantPermissionMode,
+          approvalPolicy: permission.approvalPolicy || wantApprovalPolicy,
+          permissionConfirmed: true,
+          createdByBridge: true,
+        });
+      }
+    } catch {
+      /* 生命周期登记是旁路，失败绝不影响建会话主路径 */
+    }
+  }
+
+  // 关键修复：baselineSeq 必须在**最终选定（复用或新建）的 sessionId** 确定之后采样，
+  // 否则复用会话会把历史消息误收成本次回复。派发 prompt 之前调用。
+  if (typeof deps.onSessionSelected === 'function') {
+    try {
+      await Promise.resolve(
+        deps.onSessionSelected({
+          sessionId: newSessionId,
+          reused,
+          workspaceId: resolvedWorkspaceId || '',
+          cwd: resolvedCwd || '',
+        }),
+      );
+    } catch {
+      /* 分块登记是旁路，失败不影响派发 */
+    }
+  }
+
   const prompt = trimStr(opts.prompt);
   let prompted = false;
   let promptError = '';
@@ -1262,6 +1496,14 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
     ).catch((err) => ({ ok: false, error: err?.message || String(err) }));
     prompted = promptRes?.ok === true;
     if (!prompted) promptError = promptRes?.error || 'prompt_delivery_failed';
+    if (prompted && lifecycle) {
+      // 真实派发：reserved → running（复用路径）/ idle → running（新建路径）。
+      try {
+        lifecycle.noteDispatched(newSessionId);
+      } catch {
+        /* 旁路 */
+      }
+    }
     if (prompted && opts.wait === true) {
       const rawSec = Number(opts.timeoutSec);
       const waitSec = Number.isFinite(rawSec) && rawSec > 0 ? Math.min(300, Math.max(1, rawSec)) : 240;
@@ -1290,6 +1532,24 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
       if (turnResult && typeof turnResult === 'object') {
         turnResult = { ...turnResult, ...shapeMessagesPayload(turnResult.messages, effectiveMessagesMode) };
       }
+      // 回合收口：只有会话已停（sessionRunning === false）才转 idle；
+      // 仍 running / waiting_for_user（等人回答）保持占用，不刷新为空闲。
+      if (lifecycle && turnResult && typeof turnResult === 'object' && turnResult.sessionRunning === false) {
+        try {
+          lifecycle.noteTurnEnd(newSessionId);
+        } catch {
+          /* 旁路 */
+        }
+      }
+    }
+  }
+
+  // 未派发 prompt：复用占用必须立即归还，避免会话被租约锁住（无 prompt 的并发争抢防线）。
+  if (reused && !prompted && lifecycle) {
+    try {
+      lifecycle.releaseReservation(newSessionId);
+    } catch {
+      /* 旁路 */
     }
   }
 
@@ -1303,6 +1563,8 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
     cwd: resolvedCwd || null,
     workspaceResolution: workspaceResolution || 'cwd',
     workspaceAutoRegistered,
+    // 方案 B：复用空闲桥会话时 true，新建时 false（调用方可据此判断是否拿到既有会话）。
+    reused,
     title: appliedTitle || null,
     agentPreset: trimStr(created?.agentPreset) || null,
     permissionMode: wantPermissionMode || null,
@@ -1315,6 +1577,120 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
     ...(promptError ? { promptError } : {}),
     ...(turnResult ? { turn: turnResult } : {}),
   };
+}
+
+/**
+ * B4：把单路等待结果映射为统一契约字段（waitStatus / taskStatus / isNormalTimeout + 预算）。
+ *
+ * 只**追加**字段：既有 `status`、`running`、`stalled`、`timedOut`、`replyReceived` 的
+ * 判定与取值一字不改，因此老消费者的断言全部继续成立。
+ *
+ * @param {Record<string, any>|null} out 单路 wait 结果（可为 null：异常路）
+ * @param {boolean} hasTargetReply 该路是否真的拿到目标回复
+ * @param {Record<string, any>} budget 共享预算（requestedWaitMs / effectiveWaitMs / ...）
+ */
+function describeWaitContract(out, hasTargetReply, budget) {
+  const status = typeof out?.status === 'string' ? out.status : '';
+  const waitingInput = status === 'waiting_for_user' || out?.blockedOnUserQuestion === true;
+  const outcome = waitingInput
+    ? { waitStatus: 'timeout', taskStatus: 'waiting_input', isNormalTimeout: false }
+    : normalizeWaitOutcome({
+        running: out?.running === true,
+        hasReply: hasTargetReply === true,
+        stalled: status === 'stalled',
+        timedOut: out?.timedOut === true,
+        error: out?.ok === false ? out?.error || 'wait failed' : null,
+        ...(typeof out?.taskStatus === 'string' && out.taskStatus ? { taskStatus: out.taskStatus } : {}),
+      });
+  return {
+    waitStatus: typeof out?.waitStatus === 'string' && out.waitStatus ? out.waitStatus : outcome.waitStatus,
+    taskStatus:
+      typeof out?.taskStatus === 'string' && out.taskStatus ? out.taskStatus : outcome.taskStatus,
+    isNormalTimeout: out?.isNormalTimeout === true || outcome.isNormalTimeout === true,
+    requestedWaitMs: Number.isFinite(Number(budget?.requestedWaitMs)) ? Number(budget.requestedWaitMs) : null,
+    effectiveWaitMs: Number.isFinite(Number(budget?.effectiveWaitMs)) ? Number(budget.effectiveWaitMs) : null,
+    clamped: budget?.clamped === true,
+    clampReason: typeof budget?.clampReason === 'string' ? budget.clampReason : '',
+  };
+}
+
+/** `/bridge/quote` 的结构化错误 → HTTP 状态码。未列出的 code 一律 500（契约外的真异常）。 */
+const QUOTE_ERROR_HTTP = Object.freeze({
+  SESSION_ID_REQUIRED: 400,
+  INVALID_SESSION_ID: 400,
+  INVALID_VIEW: 400,
+  INVALID_ARGUMENT: 400,
+  UNKNOWN_PROVIDER: 400,
+  AMBIGUOUS_SESSION_ID: 409,
+  PROVIDER_DISABLED: 403,
+  WORKSPACE_SCOPE_DENIED: 403,
+  SESSION_NOT_FOUND: 404,
+  TURN_NOT_FOUND: 404,
+  RANGE_NOT_FOUND: 404,
+  EVIDENCE_SOURCE_UNAVAILABLE: 409,
+  EXPORT_FAILED: 500,
+  WRITE_FAILED: 500,
+});
+
+/**
+ * B4：`POST /bridge/quote` —— 跨端会话引用（对话切片 / 证据窗口）。
+ *
+ * 读路径与 `/bridge/context` 同级（同 secret + loopback 鉴权），只读、不写任何状态。
+ * 具体解析交给 `session-resolver.mjs` 的 `quoteSessionDialogue`（view=dialogue|evidence），
+ * 本函数只做入参白名单与结构化错误 → HTTP 映射。
+ *
+ * 安全：**不接受**调用方传入 `archiveRoot` 之类的根路径覆盖，避免远程改写读取根；
+ * `allowedWorkspaces` 只会进一步收窄可见范围，不会扩大。
+ *
+ * @param {Record<string, any>} body
+ * @returns {Promise<Record<string, any>>} 带 httpStatus 的响应体
+ */
+async function handleQuoteRequest(body) {
+  const input = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const requestedProvider =
+    typeof input.provider === 'string' ? input.provider.trim().toLowerCase() : '';
+  if (requestedProvider !== '' && requestedProvider !== 'auto' && requestedProvider !== 'dsh' && requestedProvider !== 'agy') {
+    return {
+      ok: false,
+      httpStatus: 400,
+      code: 'UNKNOWN_PROVIDER',
+      error: `unknown provider: ${requestedProvider}`,
+      provider: requestedProvider,
+    };
+  }
+  const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
+  if (!sessionId) {
+    return { ok: false, httpStatus: 400, code: 'SESSION_ID_REQUIRED', error: 'sessionId is required' };
+  }
+
+  let out;
+  try {
+    out = quoteSessionDialogue({
+      sessionId,
+      ...(requestedProvider && requestedProvider !== 'auto' ? { provider: requestedProvider } : {}),
+      ...(typeof input.view === 'string' && input.view.trim() ? { view: input.view.trim() } : {}),
+      ...(input.fromTurn !== undefined && input.fromTurn !== null ? { fromTurn: input.fromTurn } : {}),
+      ...(input.toTurn !== undefined && input.toTurn !== null ? { toTurn: input.toTurn } : {}),
+      ...(input.turn !== undefined && input.turn !== null ? { turn: input.turn } : {}),
+      ...(input.maxChars !== undefined && input.maxChars !== null ? { maxChars: input.maxChars } : {}),
+      ...(Array.isArray(input.allowedWorkspaces) ? { allowedWorkspaces: input.allowedWorkspaces } : {}),
+      ...(typeof input.workspaceRoot === 'string' && input.workspaceRoot.trim()
+        ? { workspaceRoot: input.workspaceRoot.trim() }
+        : {}),
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      httpStatus: 500,
+      code: 'QUOTE_FAILED',
+      error: error instanceof Error ? error.message : String(error),
+      sessionId,
+    };
+  }
+
+  const code = typeof out?.code === 'string' ? out.code : '';
+  const httpStatus = out?.ok === true ? 200 : QUOTE_ERROR_HTTP[code] ?? 500;
+  return { ...out, ok: out?.ok === true, httpStatus };
 }
 
 export async function startBridgeServer(ctx, store, config = {}) {
@@ -1332,8 +1708,29 @@ export async function startBridgeServer(ctx, store, config = {}) {
   const instanceId = `dshb_${randomUUID().slice(0, 12)}`;
   const mcpSessions = new Set();
   const colabTarget = resolveColabTarget(config);
+  // 协议层提前收口：提问工具集合与防抖（env 可覆盖；显式 `[]` 关闭检测）。
+  const userQuestionToolSet = resolveUserQuestionToolNames(config);
+  const userQuestionDebounceMs = resolveUserQuestionDebounceMs(config);
   // P0-A：按 runId 持久化分块运行记录。旁路数据，落盘失败绝不影响请求主路径。
   const runStore = new RunStore({ runsDir: resolveRunsDir(config) });
+  // ── B4：共享 JobRuntime ────────────────────────────────────────────────────
+  // 与 `dsh-tools.mjs` 的 agy_status / agy_wait / agy_cancel 必须是**同一实例**，
+  // 否则 bridge 侧看到的是另一个 Job 表。job-runtime 按 jobsRoot 做进程级缓存，
+  // 因此两边传同一个 root 即可；测试可注入 `config.jobRuntime` 完全替换。
+  const jobRuntime =
+    config.jobRuntime && typeof config.jobRuntime === 'object'
+      ? config.jobRuntime
+      : getSharedRuntime({ jobsRoot: resolveJobsRoot(config.jobsRoot) });
+  // 启动即收口上一个进程遗留的非终态 Job（判定 orphaned）。纯状态收口，不新增定时器；
+  // 失败不得阻断服务启动。`reconcileJobs === false` 可关闭（测试隔离用）。
+  let jobReconcile = null;
+  if (config.reconcileJobs !== false) {
+    try {
+      jobReconcile = jobRuntime.reconcileOrphanedJobs({});
+    } catch {
+      jobReconcile = null;
+    }
+  }
   // LT-6 测试接缝：只允许注入「读配额快照」的函数，生产默认仍走 usage-probe 缓存，
   // 不引入任何写路径或安全敞口。`config.getQuotaSnapshot` 与 `config.deps.getQuotaSnapshot` 都认。
   const getQuotaSnapshot =
@@ -1379,67 +1776,114 @@ export async function startBridgeServer(ctx, store, config = {}) {
     }
   }
 
+  /** 采样某会话「当前最后一个事件序号」——复用会话必须先采基线，否则旧消息会被当成本次回复。 */
+  async function sampleSessionLastSeq(targetSessionId) {
+    const sessionQuery = getService(ctx, 'sessionQuery');
+    if (!sessionQuery || typeof sessionQuery.readSession !== 'function' || !targetSessionId) return 0;
+    try {
+      const data = await sessionQuery.readSession(targetSessionId);
+      return summarizeSessionEvents(data?.events, { limit: 1 }).lastSeq;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * 分块登记：`sessionId` 必须由调用方在**最终选定会话之后**传入。
+   * baselineSeq 规则（顺序不可交换）：
+   *   - 复用会话：采样该会话「此刻最后一个序号」——否则历史消息会被误收成本次回复；
+   *   - 新建会话：恒为 0（`sessionController.create` 只会分配全新会话，文档口径「新会话为 0」）。
+   */
   async function beginRunChunk(opts = {}) {
     const runId = trimStr(opts.runId);
     const chunkId = trimStr(opts.chunkId);
     if (!runId || !chunkId) return null;
-    // create always allocates a new session, including when rebinding a conversation.
-    const resolved = '';
-    const baselineSeq = 0;
+    const sessionId = trimStr(opts.sessionId);
+    const baselineSeq = opts.reused === true ? await sampleSessionLastSeq(sessionId) : 0;
     runStore.beginChunk({
       runId,
       chunkId,
-      sessionId: resolved,
+      sessionId,
       baselineSeq,
       expectedOutputs: Array.isArray(opts.expectedOutputs) ? opts.expectedOutputs : [],
       traceId: trimStr(opts.traceId),
     });
-    return { runId, chunkId, sessionId: resolved, baselineSeq };
+    return { runId, chunkId, sessionId, baselineSeq };
   }
 
   const blockedSessions = new Set();
+
+  /** 该会话是否有未决 ask/approval（查询失败时保守返回 true，宁可不归档）。 */
+  function hasPendingDecisionsForSession(targetSessionId) {
+    try {
+      const asks =
+        typeof store.listPendingAsks === 'function'
+          ? store.listPendingAsks({ sessionId: targetSessionId })
+          : [];
+      if (Array.isArray(asks) && asks.length > 0) return true;
+      const approvals =
+        typeof store.listPendingApprovals === 'function'
+          ? store.listPendingApprovals({ sessionId: targetSessionId })
+          : [];
+      return Array.isArray(approvals) && approvals.length > 0;
+    } catch {
+      return true;
+    }
+  }
+
+  // ── 方案 B：桥会话生命周期（空闲复用 / 3h 空闲自动归档 / 临时工作区零残留清理）──
+  const lifecycle = createBridgeLifecycle({
+    filePath: resolveLifecycleFilePath(config),
+    workspaceRegistry: getService(ctx, 'workspaceRegistry'),
+    isSessionRunning: (id) => isSessionRunning(id),
+    hasPendingDecisions: (id) => hasPendingDecisionsForSession(id),
+    isBlocked: (id) => blockedSessions.has(id),
+    config,
+  });
+  lifecycle.start();
+
   async function createSession(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
-    // 顺序不可交换：先登记分块 + 采样基线，再派发 prompt。
-    const pendingChunk = await beginRunChunk(opts).catch(() => null);
+    // 关键修复：分块登记/基线采样由 onSessionSelected 在「最终会话已选定」后触发，
+    // 不再在这里先登记空会话（复用路径会因此把旧消息误收成本次回复）。
+    let dispatchedChunk = null;
     const out = await createDshSession(ctx, store, opts, {
       config,
+      lifecycle,
       blockSession: id => blockedSessions.add(id),
       defaultSessionPermissionMode: config.defaultSessionPermissionMode,
       defaultSessionApprovalPolicy: config.defaultSessionApprovalPolicy,
       sendPromptToDsh,
       waitForTurn,
+      onSessionSelected: async ({ sessionId: selectedId, reused: selectedReused }) => {
+        dispatchedChunk = await beginRunChunk({
+          runId: opts.runId,
+          chunkId: opts.chunkId,
+          sessionId: selectedId,
+          reused: selectedReused === true,
+          expectedOutputs: opts.expectedOutputs,
+          traceId: opts.traceId,
+        });
+      },
       colabWorkspacePath: colabTarget.path,
       colabWorkspaceTitle: colabTarget.title,
     });
-    if (!pendingChunk) return out;
-    const createdSessionId =
-      trimStr(out?.sessionId) || trimStr(out?.session?.sessionId) || pendingChunk.sessionId;
+    if (!dispatchedChunk) return out;
     try {
-      runStore.beginChunk({
-        runId: pendingChunk.runId,
-        chunkId: pendingChunk.chunkId,
-        sessionId: createdSessionId,
-        baselineSeq: pendingChunk.baselineSeq,
-      });
       // prompt + wait:true 时内部 waitForTurn 已把状态推到 reply_received，
       // 这里只在仍是 dispatched 时补 running，绝不降级已收口状态。
-      const current = runStore.getChunk(pendingChunk.runId, pendingChunk.chunkId);
+      const current = runStore.getChunk(dispatchedChunk.runId, dispatchedChunk.chunkId);
       if (!current || current.workerState === 'dispatched') {
-        runStore.setWorkerState(pendingChunk.runId, pendingChunk.chunkId, !out.ok ? 'failed' : out.prompted ? 'running' : 'dispatched');
+        runStore.setWorkerState(
+          dispatchedChunk.runId,
+          dispatchedChunk.chunkId,
+          !out.ok ? 'failed' : out.prompted ? 'running' : 'dispatched',
+        );
       }
     } catch {
       /* RunStore 是旁路，登记失败不影响建会话结果 */
     }
-    return {
-      ...out,
-      _run: {
-        runId: pendingChunk.runId,
-        chunkId: pendingChunk.chunkId,
-        sessionId: createdSessionId,
-        baselineSeq: pendingChunk.baselineSeq,
-      },
-    };
+    return { ...out, _run: { ...dispatchedChunk } };
   }
 
   async function listSessionsRaw({ includeSubagents = false } = {}) {
@@ -1772,6 +2216,62 @@ export async function startBridgeServer(ctx, store, config = {}) {
       ? signal
       : null;
 
+    // ── B4：统一等待契约（只追加字段，既有 status/running/stalled/timedOut 一字不改）──
+    // 预算按「请求值 → 本路上限(300s) → 共享 deadline 余量」三层收敛；
+    // 显式 timeoutSec=0 是「立即快照」，不套 1s 下限，保持 legacy 语义一致。
+    const waitBudget = explicitZeroWait
+      ? {
+          requestedWaitMs: 0,
+          effectiveWaitMs: 0,
+          clamped: false,
+          clampReason: '',
+          caller: 'dsh',
+        }
+      : computeEffectiveWaitBudget({
+          caller: 'dsh',
+          requestedWaitMs: hasSharedDeadline
+            ? Math.max(0, Math.floor(rawDeadline) - startedAt)
+            : legacyWaitMs,
+          callerWaitCapMs: WAIT_TURN_MAX_MS,
+        });
+    const effectiveWaitMs = Number.isFinite(Number(waitMs))
+      ? Math.max(0, Math.floor(Number(waitMs)))
+      : waitBudget.effectiveWaitMs;
+    const requestedWaitMs = Number.isFinite(Number(waitBudget.requestedWaitMs))
+      ? Math.max(0, Math.floor(Number(waitBudget.requestedWaitMs)))
+      : effectiveWaitMs;
+    const waitContractBudget = {
+      requestedWaitMs,
+      effectiveWaitMs,
+      clamped: effectiveWaitMs !== requestedWaitMs,
+      clampReason:
+        effectiveWaitMs !== requestedWaitMs
+          ? waitBudget.clampReason || (hasSharedDeadline ? 'shared_deadline' : 'caller_wait_cap')
+          : '',
+    };
+    /** 把统一契约字段追加到收口载荷：新字段全为增量，旧字段原样透传。 */
+    const attachWaitContract = (payload) => {
+      if (!payload || typeof payload !== 'object') return payload;
+      const messages = Array.isArray(payload.messages) ? payload.messages : [];
+      const status = String(payload.status || '');
+      const waitingInput = status === 'waiting_for_user' || payload.blockedOnUserQuestion === true;
+      const outcome = waitingInput
+        ? { waitStatus: 'timeout', taskStatus: 'waiting_input', isNormalTimeout: false }
+        : normalizeWaitOutcome({
+            running: payload.sessionRunning === true || payload.running === true,
+            hasReply: messages.length > 0 && payload.sessionRunning !== true,
+            stalled: payload.stalled === true || status === 'stalled',
+            timedOut: ['timeout', 'still_running'].includes(status),
+          });
+      return {
+        ...payload,
+        waitStatus: outcome.waitStatus,
+        taskStatus: outcome.taskStatus,
+        isNormalTimeout: outcome.isNormalTimeout === true,
+        ...waitContractBudget,
+      };
+    };
+
     // ── 等待收口 ──
     // 正向委派（AGY → DSH）的经济性入账：只记聚合/元数据，**严禁落任何消息原文**。
     // 审计属于旁路，写失败绝不影响等待结果；返回体结构与旧版 100% 一致。
@@ -1874,7 +2374,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
       };
       // P1-1：未就绪且无消息的信封里，空占位字段只增加 token 不携带信息；
       // 核心字段与 progress 快照一个都不能少。显式 compactUnsettled:false 时保持完整。
+      // waiting_for_user 永不走瘦身分支：blockedOnUserQuestion / activeToolName / warning 必须存活。
       const unsettledEmpty =
+        merged.blockedOnUserQuestion !== true &&
         (merged.status === 'still_running' || merged.status === 'timeout') &&
         Array.isArray(merged.messages) &&
         merged.messages.length === 0;
@@ -1884,8 +2386,31 @@ export async function startBridgeServer(ctx, store, config = {}) {
         merged.approval = merged.approval ?? null;
         merged.omittedIntermediateCount = merged.omittedIntermediateCount ?? 0;
       }
+      // B4：DSH 终态消息落盘时实时导出人机对话。归档是旁路，任何异常都由 store 内部吞掉，
+      // 绝不允许影响等待主链路（也不改变任何既有返回字段）。
+      try {
+        const replies = Array.isArray(merged.messages)
+          ? merged.messages.filter(
+              (msg) => msg && msg.role === 'assistant' && typeof msg.text === 'string' && msg.text.trim() !== '',
+            )
+          : [];
+        const lastReply = replies[replies.length - 1];
+        if (lastReply && merged.status === 'completed' && typeof store.appendDshMessage === 'function') {
+          store.appendDshMessage(merged.sessionId, {
+            role: 'assistant',
+            text: lastReply.text,
+            seq: Number.isFinite(Number(merged.lastSeq)) ? Number(merged.lastSeq) : undefined,
+            title: typeof merged.title === 'string' ? merged.title : '',
+            workspaceRoot: typeof merged.workspaceRoot === 'string' ? merged.workspaceRoot : '',
+          });
+        }
+      } catch {
+        /* 归档是旁路：失败不影响等待结果 */
+      }
       return finishWait(
-        unsettledEmpty && wantCompactUnsettled ? compactUnsettledEnvelope(merged) : merged,
+        attachWaitContract(
+          unsettledEmpty && wantCompactUnsettled ? compactUnsettledEnvelope(merged) : merged,
+        ),
       );
     };
 
@@ -1997,6 +2522,23 @@ export async function startBridgeServer(ctx, store, config = {}) {
     // 已停且无增量=timeout），绝不虚报完成，也绝不再回落 240s。
     const snapshotOnly = explicitZeroWait || waitMs <= 0;
     if (snapshotOnly) {
+      // 协议层提前收口：running 且当前工具就是提问工具 → 立即返回 waiting_for_user，
+      // 不再让 AGY 侧把「等人回答」误读成「DSH 卡死」。仍走 finishWithTiming 保留全部信封字段。
+      const snapshotProgress = store.progressFor(targetId, initialRunning === true);
+      const snapshotTool = initialRunning === true
+        ? matchUserQuestionTool(snapshotProgress?.activeToolName, userQuestionToolSet)
+        : '';
+      if (snapshotTool) {
+        return finishWithTiming({
+          ...waitingForUserFields(snapshotTool),
+          snapshotOnly: true,
+          sessionId: targetId,
+          sessionRunning: true,
+          lastSeq: initialDelta.lastSeq,
+          elapsedSec: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
+          ...withMessagesMode(initialDelta.messages),
+        });
+      }
       return finishWithTiming({
         ok: true,
         status:
@@ -2018,6 +2560,14 @@ export async function startBridgeServer(ctx, store, config = {}) {
       let timeoutTimer = null;
       let unsub = () => {};
       let abortHandler = null;
+      // 协议层提前收口：独立防抖定时器（与 stall 判定完全解耦，legacy / turn_end 都生效）。
+      let userQuestionTimer = null;
+      const clearUserQuestionTimer = () => {
+        if (userQuestionTimer) {
+          clearTimeout(userQuestionTimer);
+          userQuestionTimer = null;
+        }
+      };
 
       const finish = (payload) => {
         if (finished) return;
@@ -2025,6 +2575,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
         clearInterval(pollTimer);
         clearInterval(seqTimer);
         clearTimeout(timeoutTimer);
+        // 所有收口路径（completed/stalled/timeout/aborted/waiting_for_user）都必须清掉防抖定时器，
+        // 否则批量等待里 N 路会留下幽灵定时器（P1-A 泄漏口径）。
+        clearUserQuestionTimer();
         // 取消订阅必须在这里做：任何一条收口路径（完成/超时/卡死/abort）都要把监听摘干净，
         // 否则批量等待里 N 路订阅会互相残留（P1-A 验收标准 3 的泄漏口径）。
         try {
@@ -2043,6 +2596,57 @@ export async function startBridgeServer(ctx, store, config = {}) {
         resolve(finishWithTiming(payload));
       };
 
+      /**
+       * 命中判定：只在 `running && phase === 'running_tool' && 工具名命中提问集合` 时命中。
+       * `streaming_tool_call` 仅作候选，不单独触发长等待收口。
+       */
+      const detectUserQuestionTool = () => {
+        if (!userQuestionToolSet || userQuestionToolSet.size === 0) return '';
+        try {
+          const activity =
+            typeof store.getSessionActivity === 'function' ? store.getSessionActivity(targetId) : null;
+          if (activity && activity.running === false) return '';
+          const snapshot = store.progressFor(targetId, true);
+          if (snapshot?.phase !== 'running_tool') return '';
+          return matchUserQuestionTool(snapshot?.activeToolName, userQuestionToolSet);
+        } catch {
+          return '';
+        }
+      };
+
+      /** 防抖到期：重新核验 running / phase / 工具名，读取最新增量后立即收口。 */
+      const settleWhenUserQuestion = async () => {
+        userQuestionTimer = null;
+        if (finished) return;
+        if (!detectUserQuestionTool()) return;
+        if ((await isSessionRunning(targetId)) !== true) return;
+        if (finished) return;
+        const delta = await readLatest(baselineSeq);
+        if (finished) return;
+        finish({
+          ...waitingForUserFields(detectUserQuestionTool()),
+          sessionId: targetId,
+          sessionRunning: true,
+          lastSeq: delta.lastSeq,
+          elapsedSec: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
+          ...withMessagesMode(delta.messages),
+        });
+      };
+
+      /** 事件驱动入口：命中则武装防抖；工具切换 / 退出 running_tool / 停跑立即清除并重置。 */
+      const armUserQuestionTimer = () => {
+        if (finished) return;
+        if (!detectUserQuestionTool()) {
+          clearUserQuestionTimer();
+          return;
+        }
+        if (userQuestionTimer) return; // 已在防抖窗口内：不因持续活动无限顺延
+        userQuestionTimer = setTimeout(() => {
+          void settleWhenUserQuestion();
+        }, userQuestionDebounceMs);
+        userQuestionTimer.unref?.();
+      };
+
       const checkNow = async (hintRunning) => {
         if (finished || checking) return;
         checking = true;
@@ -2053,6 +2657,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
             // 只在「仍 running」时才可能卡死；先按活跃时间戳判断，疑似卡死再补读一次 seq，
             // 避免把「轮询间隙刚到的新事件」误判成卡死。
             lastActivityAt = Math.max(lastActivityAt, store.getLastEventAt(targetId));
+            // 轮询兜底触发（事件驱动为主）：会话可能已停在提问工具上。
+            armUserQuestionTimer();
             // P1-1 `turn_end`：聚合时钟静默不等于卡死。签名还在推进就重置静默基线、继续内部
             // 等待至 turn/end 或硬 timeoutMs；只有签名完全冻结才判 stalled。
             if (turnEndFenceEnabled()) {
@@ -2109,6 +2715,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
             }
             return;
           }
+          // 已停止运行：任何残留的提问防抖都不再收口（避免把「回合结束」误报成 waiting_for_user）。
+          clearUserQuestionTimer();
           const delta = await readLatest(baselineSeq);
           if (sawRunning || delta.messages.length > 0) {
             finish({
@@ -2136,6 +2744,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
         } else {
           void checkNow(false);
         }
+        // 事件驱动：不依赖轮询间隔；工具切换/退出 running_tool/停跑会立即清除防抖。
+        armUserQuestionTimer();
       });
 
       // ── P1-A：取消信号 ──────────────────────────────────────────────────────
@@ -2166,6 +2776,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
           abortHandler = null;
         }
       }
+
+      // 进入长等待时先判定一次：会话可能「已经」停在提问工具上（首个事件之前也要能收口）。
+      armUserQuestionTimer();
 
       pollTimer = setInterval(() => {
         void checkNow();
@@ -2217,6 +2830,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
   const MAX_BATCH_TARGETS = 8;
   const MAX_BATCH_CONCURRENCY = 4;
   const BATCH_DEFAULT_TIMEOUT_SEC = 240;
+  // V2.1 Bridge Watch：早停唤醒策略取值域（顺序即报错文案顺序）。
+  const SUPPORTED_RETURN_WHEN = new Set(['all', 'any', 'all_or_urgent']);
   // deadline 到点后再给 250ms 宽限：让每路自己的收口定时器先给出更准确的 status
   // （still_running/timeout/completed），abort 只作为「迟迟不收口」的兜底网。
   const BATCH_ABORT_GRACE_MS = 250;
@@ -2272,6 +2887,26 @@ export async function startBridgeServer(ctx, store, config = {}) {
       };
     }
 
+    // ── V2.1 Bridge Watch：`returnWhen` 早停策略（纯增量，默认可 100% 兼容旧调用）──
+    //   all           —— 默认，等满共享 deadline / 全部路收口（旧行为，逐字节不变）
+    //   any           —— 任一路 replyReceived 或 urgent 即唤醒
+    //   all_or_urgent —— 任一路 urgent 即唤醒；普通完成仍等其余路
+    // 非法枚举显式 400，绝不静默降级（降级会把「提前唤醒」伪装成「等满」）。
+    const returnWhenRaw = body.returnWhen;
+    const returnWhenProvided =
+      returnWhenRaw !== undefined && returnWhenRaw !== null && String(returnWhenRaw).trim() !== '';
+    const returnWhen = returnWhenProvided ? String(returnWhenRaw).trim() : 'all';
+    if (!SUPPORTED_RETURN_WHEN.has(returnWhen)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'UNSUPPORTED_RETURN_WHEN',
+        returnWhen,
+        error: `unsupported returnWhen "${returnWhen}": expected one of ${[...SUPPORTED_RETURN_WHEN].join(' | ')}`,
+      };
+    }
+    const earlyWakeEnabled = returnWhen !== 'all';
+
     const rawTargets = Array.isArray(body.targets) ? body.targets : null;
     if (!rawTargets || rawTargets.length === 0) {
       return { ok: false, httpStatus: 400, error: 'targets must be a non-empty array' };
@@ -2307,6 +2942,27 @@ export async function startBridgeServer(ctx, store, config = {}) {
         : BATCH_DEFAULT_TIMEOUT_SEC * 1000
       : BATCH_DEFAULT_TIMEOUT_SEC * 1000;
     const deadlineAt = startedAt + waitMs;
+    // ── B4：批量共享预算快照（只追加字段）──
+    // 每一路共享同一个 deadline，因此预算字段在整批语义上是同一个值；
+    // 单独提出来是为了让每路结果与顶层都能如实透出 requested/effective/clamped。
+    const batchBudgetView = computeEffectiveWaitBudget({
+      caller: 'dsh',
+      requestedWaitMs: timeoutProvided
+        ? Math.max(0, Math.round((Number.isFinite(rawTimeoutSec) ? rawTimeoutSec : BATCH_DEFAULT_TIMEOUT_SEC) * 1000))
+        : BATCH_DEFAULT_TIMEOUT_SEC * 1000,
+      callerWaitCapMs: WAIT_TURN_MAX_MS,
+    });
+    const batchContract = {
+      requestedWaitMs: Number.isFinite(Number(batchBudgetView.requestedWaitMs))
+        ? Math.max(0, Math.floor(Number(batchBudgetView.requestedWaitMs)))
+        : Math.max(0, Math.floor(waitMs)),
+      effectiveWaitMs: Math.max(0, Math.floor(waitMs)),
+      clamped: Math.max(0, Math.floor(waitMs)) !== Math.max(0, Math.floor(Number(batchBudgetView.requestedWaitMs))),
+      clampReason:
+        Math.max(0, Math.floor(waitMs)) !== Math.max(0, Math.floor(Number(batchBudgetView.requestedWaitMs)))
+          ? batchBudgetView.clampReason || 'batch_cap'
+          : '',
+    };
     const perRouteTimeoutSec = Number.isFinite(rawTimeoutSec) ? rawTimeoutSec : undefined;
     const roles = Array.isArray(body.roles) && body.roles.length > 0 ? body.roles : undefined;
     const includeSystem = body.includeSystem;
@@ -2318,6 +2974,58 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
     const controller = new AbortController();
     let clientDisconnected = false;
+
+    // ── V2.1 Bridge Watch：事件驱动早停状态机 ──────────────────────────────────
+    // 口径：`controller.abort()` 在这里只代表「策略层提前唤醒」，**不是**客户端断连。
+    // clientDisconnected 只由 res 的 close 监听置位，两者严格分离——被提前唤醒的其它路
+    // 因此照常返回当前最新快照（ok:true + progress + sessionRunning），不得落成 500。
+    let wakeReason = '';
+    let earlyWakeFired = false;
+    const abortEarly = (reason) => {
+      if (!earlyWakeEnabled || earlyWakeFired) return;
+      earlyWakeFired = true;
+      wakeReason = reason;
+      try {
+        controller.abort();
+      } catch {
+        /* abort 本身不会失败，保守兜住 */
+      }
+    };
+
+    /** 该会话当前是否有未决 ask/approval；查询失败一律返回 ''（宁可不唤醒，不乱唤醒）。 */
+    function pendingDecisionKindForSession(targetSessionId) {
+      try {
+        const asks =
+          typeof store.listPendingAsks === 'function'
+            ? store.listPendingAsks({ sessionId: targetSessionId })
+            : [];
+        if (Array.isArray(asks) && asks.length > 0) return 'urgent_ask';
+      } catch {
+        /* store 查询失败不参与唤醒判定 */
+      }
+      try {
+        const approvals =
+          typeof store.listPendingApprovals === 'function'
+            ? store.listPendingApprovals({ sessionId: targetSessionId })
+            : [];
+        if (Array.isArray(approvals) && approvals.length > 0) return 'urgent_approval';
+      } catch {
+        /* 同上 */
+      }
+      return '';
+    }
+
+    /** 单路收口结果 → urgent 唤醒原因（'' 表示正常）。 */
+    function classifyUrgentOutcome(out) {
+      if (!out || typeof out !== 'object') return '';
+      if (out.stalled === true) return 'urgent_stalled';
+      if (out.ok === false) return 'urgent_error';
+      const status = trimStr(out.status);
+      if (status === 'incomplete') return 'urgent_incomplete';
+      if (status === 'error') return 'urgent_error';
+      return '';
+    }
+
     const detachClientClose = [];
     if (res && typeof res.once === 'function') {
       const onClientClose = () => {
@@ -2346,6 +3054,31 @@ export async function startBridgeServer(ctx, store, config = {}) {
       waitMs > 0 ? waitMs + BATCH_ABORT_GRACE_MS : BATCH_ABORT_GRACE_MS,
     );
     deadlineTimer.unref?.();
+
+    // ── V2.1 Bridge Watch：等待期内的待决审批/提问扫描 ─────────────────────────
+    // 单路的 stall/error 由该路收口结果直接判定（见 classifyUrgentOutcome）；
+    // 而「等待期间新出现的 ask/approval」不会自己把 waitForTurn 变成 stalled，
+    // 因此这里补一个轻量轮询：命中即立刻唤醒整批，不必等满 210s。
+    let earlyScanTimer = null;
+    if (earlyWakeEnabled) {
+      const scanTargets = rawTargets
+        .map((t) => (t && typeof t === 'object' ? trimStr(t.sessionId) : ''))
+        .filter(Boolean);
+      if (scanTargets.length > 0 && waitMs > 0) {
+        const scanMs = Math.max(25, Math.min(250, Math.floor(waitMs / 4) || 250));
+        earlyScanTimer = setInterval(() => {
+          if (earlyWakeFired || controller.signal.aborted) return;
+          for (const sid of scanTargets) {
+            const kind = pendingDecisionKindForSession(sid);
+            if (kind) {
+              abortEarly(kind);
+              return;
+            }
+          }
+        }, scanMs);
+        earlyScanTimer.unref?.();
+      }
+    }
 
     let results;
 
@@ -2402,9 +3135,24 @@ export async function startBridgeServer(ctx, store, config = {}) {
         });
 
         const rawMessages = Array.isArray(out?.messages) ? out.messages : [];
-        const hasTargetReply = !out?.sessionRunning && rawMessages.length > 0;
+        // 该路是被「策略层早停」截断的（而非客户端断连）：需要如实标出来。
+        const wokeEarly = out?.aborted === true && !clientDisconnected;
+        // waiting_for_user 不是「收到回复」，hasTargetReply 必须为 false（否则批量汇总会误判完成）。
+        const hasTargetReply =
+          !out?.sessionRunning && rawMessages.length > 0 && out?.blockedOnUserQuestion !== true;
         const capped = capMessagesBudget(rawMessages, maxTextCharsPerTarget);
         const ok = out?.ok !== false;
+
+        // ── V2.1 Bridge Watch：逐路早停判定 ──
+        // 优先级：urgent（stalled/error/incomplete/待决审批）> `any` 模式的普通完成。
+        // `all_or_urgent` 的普通完成**绝不** abort，其余路继续等满共享 deadline。
+        if (earlyWakeEnabled && !earlyWakeFired) {
+          const urgentKind =
+            classifyUrgentOutcome(out) ||
+            pendingDecisionKindForSession(trimStr(out?.sessionId) || sessionId);
+          if (urgentKind) abortEarly(urgentKind);
+          else if (returnWhen === 'any' && hasTargetReply) abortEarly('any_completed');
+        }
 
         // 未走 finishWithTiming 的早退（例如 404）不会自己回写 RunStore，这里补记失败态；
         // 正常收口的路径已由 waitForTurn 内部按 status 回写 lastCollectedSeq / workerState。
@@ -2434,8 +3182,20 @@ export async function startBridgeServer(ctx, store, config = {}) {
             ? Number(out._timing.sinceSeqUsed)
             : null,
           ...store.progressFor(out?.sessionId || sessionId, out?.sessionRunning),
-          running: out?.running === true,
+          // 单路收口快照优先：waiting_for_user 的 activeToolName/warning 绝不能被后续 store 快照覆盖。
+          ...(out?.blockedOnUserQuestion === true
+            ? {
+                blockedOnUserQuestion: true,
+                activeToolName: trimStr(out?.activeToolName) || null,
+                ...(out?.warning && typeof out.warning === 'object' ? { warning: out.warning } : {}),
+              }
+            : {}),
+          running: out?.running === true || (wokeEarly && out?.sessionRunning === true),
           timedOut: out?.timedOut === true,
+          // 策略早停的旁路标记：让调用方能把「被提前唤醒」与「自己超时」分清楚。
+          ...(wokeEarly ? { wokeEarly: true, wokeBy: wakeReason || 'early_wake' } : {}),
+          // B4：统一等待契约字段（增量；旧字段 unchanged）。
+          ...describeWaitContract(out, hasTargetReply, batchContract),
           lastSeq: out?.lastSeq ?? null,
           nextSeq: Number.isFinite(Number(out?.lastSeq)) ? Number(out.lastSeq) : null,
           hasTargetReply,
@@ -2454,14 +3214,28 @@ export async function startBridgeServer(ctx, store, config = {}) {
           status: 'error',
           elapsedSec: elapsed(),
           error: trimStr(err?.message || err) || 'wait failed',
+          // B4：异常路也必须带齐契约字段（waitStatus=error），否则调用方要写两套分支。
+          ...batchContract,
+          waitStatus: 'error',
+          taskStatus: 'failed',
+          isNormalTimeout: false,
         };
       }
     };
 
+    // ── V2.1 Bridge Watch：早停模式下的有效并发度 ────────────────────────────
+    // 早停要求「所有目标同时在听」，否则排队中的路会错过提前唤醒的那个瞬间。
+    // 因此 returnWhen !== 'all' 时把并发度抬到 min(MAX_BATCH_TARGETS, max(maxConcurrency, N))，
+    // 仍受既有 8 路上限约束；returnWhen === 'all' 时**完全沿用**旧并发度（零行为漂移）。
+    const effectiveMaxConcurrency = earlyWakeEnabled
+      ? Math.min(MAX_BATCH_TARGETS, Math.max(maxConcurrency, rawTargets.length))
+      : maxConcurrency;
+
     try {
-      results = await runOrdered(rawTargets, maxConcurrency, runOneTarget);
+      results = await runOrdered(rawTargets, effectiveMaxConcurrency, runOneTarget);
     } finally {
       clearTimeout(deadlineTimer);
+      if (earlyScanTimer) clearInterval(earlyScanTimer);
       for (const fn of detachClientClose) fn();
       // 幂等兜底：收口后不应再有任何订阅存活。
       controller.abort();
@@ -2491,10 +3265,19 @@ export async function startBridgeServer(ctx, store, config = {}) {
       timeout: 0,
       failed: 0,
       stoppedNoReply: 0,
+      // 新增独立计数：等人回答既不是完成也不是失败，必须单列。
+      waitingForUser: 0,
+      // Bug 修复：原实现未初始化 unclassified，落入该分支时会累加成 NaN（JSON 变 null）。
+      unclassified: 0,
     };
     for (const item of finalResults) {
       if (item.ok === false) {
         summary.failed += 1;
+        continue;
+      }
+      // 分类守恒：waiting_for_user 优先于 hasTargetReply（它恒为 false，但仍单独归一类）。
+      if (item.blockedOnUserQuestion === true || item.status === 'waiting_for_user') {
+        summary.waitingForUser += 1;
         continue;
       }
       if (item.hasTargetReply) {
@@ -2508,17 +3291,45 @@ export async function startBridgeServer(ctx, store, config = {}) {
       else summary.unclassified += 1;
     }
 
+    // B4：契约维度计数（增量字段，不参与上面的 legacy 分类守恒校验）。
+    const waitStatusCounts = Object.create(null);
+    const taskStatusCounts = Object.create(null);
+    let normalTimeouts = 0;
+    for (const item of finalResults) {
+      const ws = typeof item?.waitStatus === 'string' && item.waitStatus ? item.waitStatus : 'error';
+      waitStatusCounts[ws] = (waitStatusCounts[ws] || 0) + 1;
+      const ts = typeof item?.taskStatus === 'string' && item.taskStatus ? item.taskStatus : 'unknown';
+      taskStatusCounts[ts] = (taskStatusCounts[ts] || 0) + 1;
+      if (item?.isNormalTimeout === true) normalTimeouts += 1;
+    }
+    summary.waitStatusCounts = { ...waitStatusCounts };
+    summary.taskStatusCounts = { ...taskStatusCounts };
+    summary.isNormalTimeout = normalTimeouts;
+
     const finishedMono = monoNow();
+    // ── V2.1 Bridge Watch：顶层唤醒归因 ────────────────────────────────────────
+    // 早停触发时用首个 wakeReason；未触发则按是否越过共享 deadline 区分
+    // 「全部正常完成」与「等满了预算」。
+    const finalWakeReason = earlyWakeFired
+      ? wakeReason || 'all_completed'
+      : Date.now() >= deadlineAt
+        ? 'deadline'
+        : 'all_completed';
     return {
       ok: true,
       mode: 'all',
+      // 新增（纯增量）：本批使用的早停策略与实际唤醒原因。
+      returnWhen,
+      wakeReason: finalWakeReason,
       status: 200,
       ...(runId ? { runId } : {}),
       total: finalResults.length,
-      maxConcurrency,
+      maxConcurrency: effectiveMaxConcurrency,
       maxTextCharsPerTarget,
       timeoutSec: Number((waitMs / 1000).toFixed(3)),
       ...(waitMode === 'turn_end' ? { waitMode } : {}),
+      // B4：整批共享的等待预算快照（每路结果里也有同一份）。
+      ...batchContract,
       elapsedSec: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
       deadlineReached: Date.now() >= deadlineAt,
       clientDisconnected,
@@ -3179,6 +3990,15 @@ export async function startBridgeServer(ctx, store, config = {}) {
         );
       }
 
+      // B4：POST /bridge/quote —— 跨端会话引用（dialog / evidence 两视图）。
+      // 与 /bridge/context 同级读鉴权：能读 context 的调用方才有资格读引用切片。
+      if (url.pathname === '/bridge/quote' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = await handleQuoteRequest(body);
+        const httpStatus = Number.isInteger(out?.httpStatus) ? out.httpStatus : out?.ok === false ? 400 : 200;
+        return sendJson(res, httpStatus, out);
+      }
+
       if (url.pathname === '/bridge/wait-turn' && req.method === 'POST') {
         // P0-A：桥入口时间戳必须在读 body **之前**采样，否则量不到 HTTP 排队。
         const bridgeReceivedMonoMs = monoNow();
@@ -3462,6 +4282,10 @@ export async function startBridgeServer(ctx, store, config = {}) {
     }
   });
 
+  // 解除 Node.js 默认 300s requestTimeout，由各路由的显式业务超时预算控制。
+  server.requestTimeout = 0;
+  server.headersTimeout = 60_000;
+
   const listen = (portToTry) =>
     new Promise((resolve, reject) => {
       const onError = (err) => {
@@ -3512,10 +4336,27 @@ export async function startBridgeServer(ctx, store, config = {}) {
     instanceId,
     discoveryFile,
     mcpTools: MCP_TOOLS,
+    jobRuntime,
+    jobReconcile,
     cancelDshTurn,
     async close() {
       if (closed) return;
       closed = true;
+      // B4：关闭时收口共享 JobRuntime（取消运行中 Job 并清掉全部定时器，避免进程泄漏）。
+      // 默认开启；需要「停服务但不杀后台 Job」时显式传 config.shutdownJobsOnClose=false。
+      if (config.shutdownJobsOnClose !== false) {
+        try {
+          jobRuntime.shutdownAll({ reason: 'bridge_server_close' });
+        } catch {
+          /* Job 收口失败不影响服务关闭 */
+        }
+      }
+      // 生命周期登记文件保留（下次启动继续复用/归档），只停低频定时器、清租约。
+      try {
+        lifecycle.close();
+      } catch {
+        /* 关闭失败不影响服务关闭 */
+      }
       cleanupDiscoveryIfOwned(discoveryFile, process.pid, instanceId);
       await new Promise((resolve) => server.close(() => resolve()));
     },

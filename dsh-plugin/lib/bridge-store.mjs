@@ -1,4 +1,5 @@
 import { progressSnapshot, updateProgress } from './host-progress.mjs';
+import { appendDshDialogueTurn } from './dialogue-exporter.mjs';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -217,6 +218,13 @@ export class BridgeStore {
       Number.isFinite(Number(options.notificationTtlMs)) && Number(options.notificationTtlMs) >= 0
         ? Number(options.notificationTtlMs)
         : DEFAULT_NOTIFICATION_TTL_MS;
+    // B4：DSH 终态对话实时导出。默认**关闭**（单测/无归档需求时不产生任何磁盘写入），
+    // 由插件层按 `config.dialogueExport !== false` 显式开启。
+    this.dialogueExportEnabled = options.dialogueExport === true || options.dialogueExportEnabled === true;
+    this.dialogueArchiveRoot =
+      typeof options.dialogueArchiveRoot === 'string' && options.dialogueArchiveRoot.trim()
+        ? options.dialogueArchiveRoot.trim()
+        : '';
     this.#rebuildAgyRunCounts();
     this.disposed = false;
   }
@@ -250,6 +258,56 @@ export class BridgeStore {
       }
     } catch {
       /* audit is best-effort */
+    }
+  }
+
+  /**
+   * B4：把一条 DSH 终态消息（user / assistant）实时追加进该会话的对话归档。
+   *
+   * 反向对照三端桥 `bridge-store.mjs` 的 `#exportTerminalTurn`：调用点只在「消息已终态」时
+   * 发生，且整条链路是**旁路** —— 归档写失败只返回 `{ ok: false }`，绝不抛异常、
+   * 绝不阻塞等待主路径。`appendDshDialogueTurn` 自身对 `seq` 幂等（DUPLICATE_SEQ），
+   * 因此重复采样同一回合不会写出重复条目。
+   *
+   * @param {string} sessionId
+   * @param {{ role?: string, text?: string, seq?: number, title?: string, workspaceRoot?: string }} [message]
+   */
+  appendDshMessage(sessionId, message = {}) {
+    if (this.dialogueExportEnabled !== true) {
+      return { ok: false, skipped: true, reason: 'DIALOGUE_EXPORT_DISABLED' };
+    }
+    const id = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!id) return { ok: false, skipped: true, reason: 'SESSION_ID_REQUIRED' };
+    const role = typeof message?.role === 'string' ? message.role.trim().toLowerCase() : '';
+    if (role !== 'user' && role !== 'assistant') {
+      return { ok: false, skipped: true, reason: 'ROLE_NOT_ALLOWED' };
+    }
+    const text = typeof message?.text === 'string' ? message.text : '';
+    if (text.trim() === '') return { ok: false, skipped: true, reason: 'CONTENT_EMPTY' };
+    try {
+      return (
+        appendDshDialogueTurn({
+          ...(this.dialogueArchiveRoot ? { archiveRoot: this.dialogueArchiveRoot } : {}),
+          provider: 'dsh',
+          sessionId: id,
+          role,
+          content: text,
+          ...(typeof message.title === 'string' && message.title.trim()
+            ? { title: message.title.trim() }
+            : {}),
+          ...(typeof message.workspaceRoot === 'string' && message.workspaceRoot.trim()
+            ? { workspaceRoot: message.workspaceRoot.trim() }
+            : {}),
+          ...(Number.isFinite(Number(message.seq)) ? { seq: Number(message.seq) } : {}),
+        }) || { ok: false, reason: 'EXPORT_FAILED' }
+      );
+    } catch (error) {
+      // 归档必须永远静默失败：这条路径在等待回合的收口里。
+      return {
+        ok: false,
+        reason: 'EXPORT_FAILED',
+        error: error instanceof Error ? error.message : String(error),
+      };
     }
   }
 

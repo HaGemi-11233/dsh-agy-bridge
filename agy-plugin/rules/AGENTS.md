@@ -9,7 +9,8 @@
 | `dsh_context` | 无 `sessionId` 发现工作区/主会话（默认 `compact` 精简：`sessions≤8` + `totalSessions`）；带 `sessionId` + `sinceSeq` 增量读 | `dsh_context({ sessionId?, sinceSeq?, compact?, full?, maxMessageChars? })` |
 | `dsh_create_session` | 新建并绑定 DSH 会话（默认 `workspace-write` + `approvalPolicy:"ask"`）；支持 `prompt`+`wait`；默认 `messagesMode:"final_only"` | `dsh_create_session({ cwd, title?, prompt?, wait?, timeoutSec?, messagesMode? })` |
 | `dsh_send_message` | 显式传 sessionId 或使用已有绑定，追发提示（`auto`/`steer`/`queue`）；`interrupt:true` 硬打断当前回合。**正文一律用 `text`**；`message`/`prompt` 仅为兼容别名（优先级 `text` > `message` > `prompt`），新调用不要再用 | `dsh_send_message({ sessionId?, text, mode?, interrupt? })` |
-| `dsh_wait` | 等回合结束或收取 `ask_*`/`apr_*` 延迟回复；默认 `timeoutSec:120`、`stallTimeoutSec:90`、`messagesMode:"final_only"`。**多目标一律批量**：非空 `targets` 走 `POST /bridge/wait-batch`，N 路共用一个 deadline（≤8 路、`maxConcurrency` 默认 4），顶层回 `results`（按输入序）+ `summary:{total,replyReceived,stillRunning,stalled,timeout,failed}`。可选 `waitMode:'turn_end'`（回合在跑时只有内容冻结才算 stall）与 `compactUnsettled`（默认 true，未定局空占位不占回包） | `dsh_wait({ targets:[{chunkId?,sessionId,sinceSeq?}], mode:"all", runId?, timeoutSec?, waitMode?, compactUnsettled? })` |
+| `dsh_wait` | 等回合结束或收取 `ask_*`/`apr_*` 延迟回复；默认 `timeoutSec:120`（上限 **240**）、`stallTimeoutSec:90`、`messagesMode:"final_only"`。**多目标一律批量**：非空 `targets` 走 `POST /bridge/wait-batch`，N 路共用一个 deadline（≤8 路、`maxConcurrency` 默认 4），顶层回 `results`（按输入序）+ `summary:{total,replyReceived,stillRunning,stalled,timeout,failed}` + `returnWhen`/`wakeReason`。可选 `returnWhen`（`all` 默认 / `any` / `all_or_urgent` 推荐）、`waitMode:'turn_end'`（回合在跑时只有内容冻结才算 stall）与 `compactUnsettled`（默认 true，未定局空占位不占回包） | `dsh_wait({ targets:[{chunkId?,sessionId,sinceSeq?}], mode:"all", returnWhen?, runId?, timeoutSec?, waitMode?, compactUnsettled? })` |
+| `dsh_quote_session` | 按 Session ID 读某会话的**可见输入输出**：`view:"dialogue"` 纯对话（可按 `fromTurn`/`toTurn` 切片），`view:"evidence"` 某轮工具证据（需 `turn`，可给 `maxChars` 限长）。`provider:"auto"` 同 ID 多宿主命中时拒绝静默选错，按回包 `candidates` 显式给 `dsh` / `agy` | `dsh_quote_session({ sessionId, provider?: "auto"\|"dsh"\|"agy", view?, fromTurn?, toTurn?, turn?, maxChars? })` |
 | `dsh_cancel_turn` | 只取消已核实的目标。pending 或未知状态不得重投 | |
 | `dsh_exec` | 在 DSH 宿主执行脚本/命令（先核实项目和授权，优先 `{file, args, cwd}`）；按 `exitCode` 判成败（超时时为 `null`，看 `timedOut`/`code`） | `dsh_exec({ file, args?, cwd?, timeoutSec? })` |
 | `dsh_ask` / `dsh_approve` | 阻塞提问 / 敏感操作审批（超时后仍可用 `dsh_wait` 收 10 分钟内延迟回复） | |
@@ -42,8 +43,13 @@
 
 ## 长写入与增量读取纪律
 
-**长写入非阻塞等待（强制）**：派发长任务后**不要原地阻塞**，更禁止用重复游标 `dsh_context` 轮询进度。
-优先 `schedule(DurationSeconds=220)`（220–240s，给 5 分钟 KV cache 过期留足余量），到点后**一次性** `dsh_wait` 收口。
+**长等待（V2.1 Bridge Watch，强制）**：派发长任务后**不要反复轮询**，更禁止用重复游标 `dsh_context` 轮询进度。
+推荐**单次阻塞式** `dsh_wait({ targets:[...], timeoutSec: 210, returnWhen: 'all_or_urgent', waitMode: 'turn_end' })`：
+理论下限只需 **1 次推理**即可收口，遇到异常（待决审批/提问、stall、error、incomplete）**秒醒**，不会白等满 210s；
+阻塞期间 KV Cache 保持热态，比 `schedule` + 二次唤醒更省。回包看顶层 `wakeReason`：
+`all_completed`（全收口）/ `deadline`（等满预算）/ `urgent_approval` / `urgent_ask` / `urgent_stalled` /
+`urgent_incomplete` / `urgent_error`（异常秒醒，先处理决策再续等）。
+`returnWhen` 三档：`all`（默认，等满共享 deadline）/ `any`（任一路完成或异常即唤醒）/ `all_or_urgent`（推荐，等全部完成但异常秒醒）。
 `dsh_context` 只用来取增量正文：回包出现 `unchanged: true` 说明没有新活动，立即转 `dsh_wait`，不得原地换个体位重试。
 
 **优先增量游标与摘要**：`dsh_context({ sessionId, sinceSeq })` 只取新增正文；单条回包过大时传 `maxMessageChars`
@@ -56,9 +62,11 @@
 - **未知大文件先大纲**：未知大文件（>800 行）或 ≥3 个未知文件，先 1 次 `quick_outline` 再 1 轮并行分段 `read_file`。
 - **广域/重 I/O 外派 DSH**：跨 6+ 文件盲区探索、全盘日志/构建输出/测试日志扫描、批量统计调研，**首轮直接派 DSH** 只回 2–5KB 摘要 + 精确 `file:L1-L2` 指针。
 - **写后零整文件重读**：DSH 改完代码后一律由宿主 `dsh_exec` 末尾附 `git diff --stat` / 关键 diff 验收，严禁 AGY 用 `read_file` 整文件重读刚写完的代码。
+- **单会话对话优先切片**：用户给出 Session ID、要看某会话的「可见输入输出 / 纯对话 / 历史讨论」时，一律 `dsh_quote_session({ sessionId, provider: "auto", view: "dialogue", fromTurn?, toTurn? })`，**禁止直接读原生** `transcript_full.jsonl` / `rollout-*.jsonl` 等日志；`provider:"auto"` 撞多宿主会返回 `AMBIGUOUS_SESSION_ID`，按回包 `candidates` 显式指定 `provider: "dsh"` 或 `provider: "agy"` 重试，不要猜宿主。
+- **工具原始日志才用 evidence**：仅在用户追问某轮的工具调用/命令/输出时切 `view: "evidence"` 并给 `turn`（可加 `maxChars` 限长）；要整段对话仍回 `view: "dialogue"`。
 
 ## 授权与公开进度
 
 首次派发前说明项目路径、写入范围和审批方式。默认使用 workspace-write + ask。不得代用户选择 never 或放宽全局权限。仅上下文、等待和会话查询由本桥钩子自动放行，其他操作交回宿主。先核对 permissionConfirmed 和 prompted，再跟踪回合。
 
-长写入/大任务派发后优先使用 `schedule(DurationSeconds=220)` 默认非阻塞等待 220s 再一次性 `dsh_wait` 收口；同步 `dsh_wait` 的 AGY 客户端上限仍为 150 秒（防 180s MCP 超时断流）。运行中可引用 liveTextPreview 的公开正文或阶段、工具名和字符数。无正文时不要臆测内容。保留派发前 sinceSeq，结束后核对最后回复、文件与测试。
+长写入/大任务派发后**优先单次阻塞式收口**：`dsh_wait({ targets:[...], timeoutSec:210, returnWhen:'all_or_urgent', waitMode:'turn_end' })`（AGY 客户端上限 **240 秒**，单次即可覆盖 210s，无需中途中转）。仅当确实需要跨过 240s 上限时才退回 `schedule(DurationSeconds=220)` 分段等待。运行中可引用 liveTextPreview 的公开正文或阶段、工具名和字符数。无正文时不要臆测内容。保留派发前 sinceSeq，结束后核对最后回复、文件与测试。

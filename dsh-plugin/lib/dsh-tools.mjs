@@ -26,6 +26,9 @@ import {
 import { formatBridgeStatsLine, summarizeBridgeAudit } from './audit-stats.mjs';
 import { checkPluginCodeFreshness } from './code-freshness.mjs';
 import { planChunks } from './chunk-planner.mjs';
+// B4：异步 Job 运行时（agy_run async / agy_status / agy_wait / agy_cancel）。
+import { DEFAULT_JOB_BUDGETS, getSharedRuntime, resolveJobsRoot } from './job-runtime.mjs';
+import { computeEffectiveWaitBudget, normalizeWaitOutcome } from './wait-contract.mjs';
 
 /** 插件根目录（本文件位于 `<root>/lib/dsh-tools.mjs`），供 P-03 代码新鲜度扫描。 */
 const PLUGIN_ROOT = resolvePath(fileURLToPath(new URL('..', import.meta.url)));
@@ -475,9 +478,26 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
     }
   };
 
-  disposers.push(
-    ctx.tools.register(
-      makeTool({
+  // ── B4：共享 JobRuntime ────────────────────────────────────────────────────
+  // 与 `bridge-server.mjs` 必须拿到**同一个实例**（job-runtime 按 jobsRoot 做进程级缓存，
+  // 两边传同一个 root 即可），否则 agy_status 看到的会是另一张 Job 表。
+  // 单测可用 `deps.jobRuntime` 注入独立运行时，完全不碰磁盘。
+  const jobRuntime =
+    deps?.jobRuntime && typeof deps.jobRuntime === 'object'
+      ? deps.jobRuntime
+      : getSharedRuntime({ jobsRoot: resolveJobsRoot(config.jobsRoot) });
+
+  /** 一条 Job 的单行摘要：`agj_xxx | completed | 12.3s | <resultPath>`。 */
+  const formatJobLine = (job) => {
+    const status = String(job?.status ?? 'unknown');
+    const durationMs = Number(job?.durationMs);
+    const duration = Number.isFinite(durationMs) ? `${(durationMs / 1000).toFixed(1)}s` : '-';
+    return `${job?.jobId ?? ''} | ${status} | ${duration} | ${job?.resultPath ?? ''}`;
+  };
+
+  // 异步分支要复用同一套同步执行逻辑，所以把工具规格提成命名常量：
+  // 对象字面量里的方法自引用在 ESM 下不可用（实测 `execute is not defined`）。
+  const agyRunTool = {
         name: 'agy_run',
         description:
           '调用本机 Antigravity（AGY）执行任务或续接会话。默认走后台 ACP（静默免弹框、支持跨回合续接）；按复杂度自动选单模型并锁定会话（simple=Hydrogen-Low / medium=Hydrogen-Medium / complex=Neon-Medium / audit=Carbon-Medium）。engine="cli" 为按需短进程回退（ACP 不支持 jsonSchema/自定义 --settings 时自动回落）；要静默执行请用 acp/cli。非用户明确要求勿传 flagship 或 effort="high"。',
@@ -517,12 +537,118 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
           permissionProfile: { type: 'string', enum: ['collab', 'full', 'workspace', 'bridge-only'], description: '权限档位（默认 workspace：限项目，命令需审批；collab 显式放宽命令与跨区读取；full 显式跨区写入；bridge-only 仅桥接工具）。' },
           maxOutputChars: { type: 'number', description: `返回正文上限（默认 ${defaultMaxOutput}，超长自动落盘）。` },
           timeoutSec: { type: 'number', description: '超时秒数（默认 600）。' },
+          // ── B4：异步 Job 参数（缺省时行为与旧版同步完全一致）──
+          async: {
+            type: 'boolean',
+            description:
+              '后台异步执行（默认 false=同步返回，完全兼容旧行为）。true 时立即返回 { jobId, requestId, taskStatus, reused }，随后用 agy_status 查状态、agy_wait 按预算等待（超时不取消）、agy_cancel 取消。',
+          },
+          requestId: {
+            type: 'string',
+            description: '幂等键（仅 async 模式）：同一 requestId + 同内容重复提交会复用同一个 Job，不同内容则报 IDEMPOTENCY_CONFLICT。',
+          },
+          executionTimeoutSec: {
+            type: 'number',
+            description: `异步 Job 的执行总预算秒数（默认 ${DEFAULT_JOB_BUDGETS.executionTimeoutSec}，超出判 timed_out）。`,
+          },
+          stallTimeoutSec: {
+            type: 'number',
+            description: `异步 Job 的卡死预算秒数（默认 ${DEFAULT_JOB_BUDGETS.stallTimeoutSec}，无活动超出判 timed_out）。`,
+          },
+          waitTimeoutSec: {
+            type: 'number',
+            description: `异步 Job 的默认等待预算秒数（默认 ${DEFAULT_JOB_BUDGETS.waitTimeoutSec}），agy_wait 未显式传 timeoutSec 时用它。`,
+          },
           title: { type: 'string', description: '桌面可见会话标题。' },
         },
         required: ['task'],
         async execute(args, exec) {
           const dshSessionId = callerSessionId(exec);
           if (dshSessionId) store.noteSessionActivity(dshSessionId, true);
+
+          // ── B4：异步 Job 分支 ──────────────────────────────────────────────
+          // 只有显式 `async === true` 才走这里；否则一路同步，行为与旧版 100% 一致。
+          if (args.async === true) {
+            const submitted = jobRuntime.submitJob({
+              provider: 'agy',
+              action: 'run',
+              workspaceRoot: (typeof args.cwd === 'string' && args.cwd.trim()) || process.cwd(),
+              // 同一 AGY 会话只允许一个非终态 Job（物理线程锁），避免并发续接互相踩踏。
+              ...(typeof args.conversationId === 'string' && args.conversationId.trim()
+                ? { threadId: args.conversationId.trim() }
+                : {}),
+              ...(typeof args.requestId === 'string' && args.requestId.trim()
+                ? { requestId: args.requestId.trim() }
+                : {}),
+              prompt: typeof args.task === 'string' ? args.task : '',
+              metadata: {
+                sessionId: dshSessionId,
+                complexity: typeof args.complexity === 'string' ? args.complexity : '',
+                model: typeof args.model === 'string' ? args.model : '',
+                stage: 'agy_run',
+              },
+              budgets: {
+                ...(Number.isFinite(Number(args.executionTimeoutSec))
+                  ? { executionTimeoutSec: Number(args.executionTimeoutSec) }
+                  : {}),
+                ...(Number.isFinite(Number(args.stallTimeoutSec))
+                  ? { stallTimeoutSec: Number(args.stallTimeoutSec) }
+                  : {}),
+                ...(Number.isFinite(Number(args.waitTimeoutSec))
+                  ? { waitTimeoutSec: Number(args.waitTimeoutSec) }
+                  : {}),
+              },
+              // 后台跑的就是同一套同步逻辑：强制 async:false，不会再进本分支。
+              run: async (jobCtx) => {
+                const inner = await agyRunTool.execute({ ...args, async: false }, exec);
+                try {
+                  jobCtx?.touchActivity?.('agy_run 已完成');
+                } catch {
+                  /* 进度回写是旁路 */
+                }
+                return { ok: true, text: inner?.text || '', data: inner?.data || null };
+              },
+            });
+
+            if (submitted?.ok !== true) {
+              const code = submitted?.code || 'SUBMIT_FAILED';
+              return {
+                text: [
+                  `[agy_run 异步提交失败] code=${code}`,
+                  submitted?.detail ? `原因: ${submitted.detail}` : '',
+                  submitted?.busyJobId ? `占用中 Job: ${submitted.busyJobId}` : '',
+                  submitted?.existingJobId ? `既有 Job: ${submitted.existingJobId}` : '',
+                ]
+                  .filter(Boolean)
+                  .join('\n'),
+                data: {
+                  ok: false,
+                  code,
+                  detail: submitted?.detail || '',
+                  existingJobId: submitted?.existingJobId || '',
+                  busyJobId: submitted?.busyJobId || '',
+                },
+              };
+            }
+
+            return {
+              text: [
+                `[agy_run 已提交后台 Job] jobId=${submitted.jobId} taskStatus=${submitted.status}`,
+                `requestId=${submitted.requestId || '(none)'}${submitted.reused === true ? '（幂等复用）' : ''}`,
+                '用 agy_status 查状态、agy_wait 按预算等待（超时不取消任务）、agy_cancel 取消。',
+              ].join('\n'),
+              data: {
+                ok: true,
+                jobId: submitted.jobId,
+                requestId: submitted.requestId || '',
+                taskStatus: submitted.status,
+                reused: submitted.reused === true,
+                resultPath: submitted.resultPath || null,
+                dir: submitted.dir || null,
+              },
+            };
+          }
+
           if (args.conversationId && dshSessionId) {
             store.bindConversation(args.conversationId, dshSessionId);
           }
@@ -867,9 +993,8 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
             },
           };
         },
-      }),
-    ),
-  );
+  };
+  disposers.push(ctx.tools.register(makeTool(agyRunTool)));
 
   disposers.push(
     ctx.tools.register(
@@ -1181,6 +1306,179 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
               acp: acpStats,
               economics: economicsLine,
               freshness,
+            },
+          };
+        },
+      }),
+    ),
+  );
+
+  // ── B4：Job 生命周期工具（agy_status / agy_wait / agy_cancel）──────────────
+  disposers.push(
+    ctx.tools.register(
+      makeTool({
+        name: 'agy_status',
+        description:
+          '查询 agy_run 后台 Job 的状态：传 jobId 查单个（内存优先，回退磁盘 meta.json，支持跨重启查询）；不传则按状态列出最近 Job。只读，不改变任何 Job。',
+        properties: {
+          jobId: { type: 'string', description: '要查询的 Job id（形如 agj_…）。' },
+          status: {
+            type: 'string',
+            description:
+              '列表过滤：queued/starting/running/waiting_input/completed/failed/cancelled/timed_out/orphaned，或 active/terminal。',
+          },
+          limit: { type: 'number', description: '列表最多返回条数（默认 20）。' },
+        },
+        required: [],
+        async execute(args = {}) {
+          const jobId = typeof args.jobId === 'string' ? args.jobId.trim() : '';
+          if (jobId) {
+            const found = jobRuntime.getJob(jobId, { includePrompt: false });
+            if (!found || found.ok === false) {
+              return {
+                text: `[agy_status] 未找到 Job: ${jobId}`,
+                data: { ok: false, code: found?.code || 'JOB_NOT_FOUND', jobId },
+              };
+            }
+            const snapshot = found.job || found;
+            const errorLine =
+              snapshot?.error && typeof snapshot.error === 'object'
+                ? `error: ${snapshot.error.code || ''} ${snapshot.error.message || ''}`.trim()
+                : '';
+            return {
+              text: [`[agy_status] ${formatJobLine(snapshot)}`, errorLine].filter(Boolean).join('\n'),
+              data: { ok: true, jobId: snapshot?.jobId || jobId, taskStatus: snapshot?.status ?? null, job: snapshot },
+            };
+          }
+          const limit = Number.isFinite(Number(args.limit))
+            ? Math.max(1, Math.min(100, Math.floor(Number(args.limit))))
+            : 20;
+          const listed = jobRuntime.listJobs({
+            ...(typeof args.status === 'string' && args.status.trim()
+              ? { status: args.status.trim() }
+              : {}),
+          });
+          const jobs = (Array.isArray(listed) ? listed : []).slice(0, limit);
+          return {
+            text:
+              jobs.length === 0
+                ? '[agy_status] 没有匹配的 Job'
+                : jobs.map((job) => `- ${formatJobLine(job)}`).join('\n'),
+            data: { ok: true, count: jobs.length, jobs },
+          };
+        },
+      }),
+    ),
+  );
+
+  disposers.push(
+    ctx.tools.register(
+      makeTool({
+        name: 'agy_wait',
+        description:
+          '按预算等待 agy_run 后台 Job 收口：终态立即返回；预算用尽返回 waitStatus="timeout"（taskStatus 如实反映是否仍在跑），**绝不取消 Job**。预算按「请求值 → 调用方上限 → 宿主余量」三层收敛。',
+        properties: {
+          jobId: { type: 'string', description: '要等待的 Job id。' },
+          timeoutSec: {
+            type: 'number',
+            description: `本次等待预算秒数（默认取该 Job 的 waitTimeoutSec，再无则 ${DEFAULT_JOB_BUDGETS.waitTimeoutSec}s）。`,
+          },
+        },
+        required: ['jobId'],
+        async execute(args = {}) {
+          const jobId = String(args.jobId || '').trim();
+          const current = jobRuntime.getJob(jobId, { includePrompt: false });
+          const snapshot = current && current.ok !== false ? current.job || current : null;
+          const defaultWaitMs = Number.isFinite(Number(snapshot?.budgets?.waitTimeoutSec))
+            ? Number(snapshot.budgets.waitTimeoutSec) * 1_000
+            : DEFAULT_JOB_BUDGETS.waitTimeoutSec * 1_000;
+          const budget = computeEffectiveWaitBudget({
+            caller: 'dsh',
+            requestedWaitMs: Number.isFinite(Number(args.timeoutSec))
+              ? Math.max(0, Math.floor(Number(args.timeoutSec) * 1_000))
+              : defaultWaitMs,
+          });
+          const waited = await jobRuntime.waitJob(jobId, { timeoutMs: budget.effectiveWaitMs });
+          if (waited?.ok === false) {
+            return {
+              text: `[agy_wait] 失败: ${waited.code || 'WAIT_FAILED'}${waited.reason ? ` (${waited.reason})` : ''}`,
+              data: { ok: false, code: waited.code || 'WAIT_FAILED', jobId, ...budget },
+            };
+          }
+          const result = waited?.job || snapshot;
+          const outcome = normalizeWaitOutcome({
+            running: waited?.taskStatus === 'running' || waited?.taskStatus === 'starting',
+            hasReply: waited?.taskStatus === 'completed',
+            timedOut: waited?.waitStatus === 'timeout',
+            ...(typeof waited?.taskStatus === 'string' ? { taskStatus: waited.taskStatus } : {}),
+          });
+          const waitStatus = waited?.waitStatus || outcome.waitStatus;
+          const taskStatus = waited?.taskStatus ?? result?.status ?? null;
+          return {
+            text: [
+              `[agy_wait] ${jobId} waitStatus=${waitStatus} taskStatus=${taskStatus ?? 'unknown'}`,
+              outcome.isNormalTimeout === true ? '（正常超时：任务仍在后台运行，未被取消）' : '',
+              `等待预算 ${budget.effectiveWaitMs}ms${budget.clamped ? `（请求 ${budget.requestedWaitMs}ms，已收敛: ${budget.clampReason}）` : ''}`,
+              typeof result?.resultPath === 'string' ? `result: ${result.resultPath}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n'),
+            data: {
+              ok: true,
+              jobId,
+              waitStatus,
+              taskStatus,
+              isNormalTimeout: outcome.isNormalTimeout === true,
+              requestedWaitMs: budget.requestedWaitMs,
+              effectiveWaitMs: budget.effectiveWaitMs,
+              clamped: budget.clamped === true,
+              clampReason: budget.clampReason || '',
+              job: result,
+            },
+          };
+        },
+      }),
+    ),
+  );
+
+  disposers.push(
+    ctx.tools.register(
+      makeTool({
+        name: 'agy_cancel',
+        description:
+          '取消运行中的 agy_run 后台 Job：先 abort，再只终止该 Job 自己登记的 PID，原子落盘 cancelled 并释放会话/线程锁。已终态时幂等返回 alreadyTerminal，不会重复杀进程。',
+        properties: {
+          jobId: { type: 'string', description: '要取消的 Job id。' },
+          reason: { type: 'string', description: '取消原因（仅记录，不参与判定）。' },
+        },
+        required: ['jobId'],
+        async execute(args = {}) {
+          const jobId = String(args.jobId || '').trim();
+          const cancelled = jobRuntime.cancelJob(jobId, {
+            ...(typeof args.reason === 'string' && args.reason.trim() ? { reason: args.reason.trim() } : {}),
+          });
+          if (cancelled?.ok !== true) {
+            return {
+              text: `[agy_cancel] 失败: ${cancelled?.code || 'CANCEL_FAILED'} (${jobId})`,
+              data: { ok: false, code: cancelled?.code || 'CANCEL_FAILED', jobId },
+            };
+          }
+          const snapshot = cancelled.job || cancelled;
+          return {
+            text: [
+              `[agy_cancel] ${jobId} → ${snapshot?.status ?? 'cancelled'}`,
+              cancelled.alreadyTerminal === true ? '（该 Job 已是终态，幂等返回；未执行任何终止动作）' : '',
+              cancelled.detached === true ? '（跨进程遗留 Job：只收口磁盘状态，不按 PID 杀进程）' : '',
+            ]
+              .filter(Boolean)
+              .join('\n'),
+            data: {
+              ok: true,
+              jobId,
+              taskStatus: snapshot?.status ?? null,
+              alreadyTerminal: cancelled.alreadyTerminal === true,
+              detached: cancelled.detached === true,
+              job: snapshot,
             },
           };
         },

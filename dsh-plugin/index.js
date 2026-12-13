@@ -16,6 +16,7 @@ import { homedir } from 'node:os';
 import { BridgeStore } from './lib/bridge-store.mjs';
 import { startBridgeServer } from './lib/bridge-server.mjs';
 import { registerDshBridgeTools } from './lib/dsh-tools.mjs';
+import { shutdownAll as shutdownAllJobs } from './lib/job-runtime.mjs';
 import { closeAllCliSessions } from './lib/agy-driver.mjs';
 import { closeAllAcpSessions } from './lib/acp-driver.mjs';
 import {
@@ -46,7 +47,15 @@ export function apply(ctx, rawConfig = {}) {
         ? config.auditFile
         : join(homedir(), '.dsh', 'dsh-agy-bridge-audit.jsonl');
 
-  const store = new BridgeStore({ auditFile });
+  const store = new BridgeStore({
+    auditFile,
+    // B4：DSH 终态对话实时导出（默认开启；config.dialogueExport === false 可关闭）。
+    // 归档失败在 store 内部静默吞掉，绝不影响桥接主链路。
+    dialogueExport: config.dialogueExport !== false,
+    ...(typeof config.dialogueArchiveRoot === 'string' && config.dialogueArchiveRoot.trim()
+      ? { dialogueArchiveRoot: config.dialogueArchiveRoot.trim() }
+      : {}),
+  });
   let activeServer = null;
   let serverError = null;
   let disposed = false;
@@ -78,6 +87,18 @@ export function apply(ctx, rawConfig = {}) {
     closeAllCliSessions();
     void closeAllAcpSessions().catch(() => {});
     store.dispose();
+    // B4：插件停用时兜底收口共享 JobRuntime（bridge-server.close() 一般已先收口，
+    // 这里是「服务未启动/启动失败」路径的唯一清理点）。失败不影响停用流程。
+    try {
+      shutdownAllJobs({
+        reason: 'plugin_dispose',
+        ...(typeof config.jobsRoot === 'string' && config.jobsRoot.trim()
+          ? { jobsRoot: config.jobsRoot.trim() }
+          : {}),
+      });
+    } catch {
+      /* Job 收口失败不影响插件停用 */
+    }
     if (activeServer) {
       void activeServer.close().catch(() => {});
     }

@@ -131,17 +131,17 @@ function withTempDir(prefix) {
   return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-test('resolveColabTarget: 默认 ~/.dsh/colab + title CoLab，可被 config 覆盖', () => {
+test('resolveColabTarget: 默认 ~/.dsh/colab + title BridgeLab，可被 config 覆盖', () => {
   const def = resolveColabTarget({});
   assert.equal(def.path, join(homedir(), '.dsh', 'colab'));
-  assert.equal(def.title, 'CoLab');
+  assert.equal(def.title, 'BridgeLab');
 
   const custom = resolveColabTarget({ colabWorkspacePath: join(tmpdir(), 'x-colab'), colabWorkspaceTitle: 'MyColab' });
   assert.equal(custom.path, resolve(join(tmpdir(), 'x-colab')));
   assert.equal(custom.title, 'MyColab');
 });
 
-test('不传 workspaceId/cwd：默认落到 CoLab 工作区，create 收 { workspaceId } 且不含 cwd', async () => {
+test('不传 workspaceId/cwd：默认落到 BridgeLab 工作区（显式 CoLab 标题仍兼容），create 收 { workspaceId } 且不含 cwd', async () => {
   const { dir, cleanup } = withTempDir('dsh-t4-colab-');
   const colabPath = join(dir, 'colab');
   const registry = createMockWorkspaceRegistry();
@@ -334,7 +334,7 @@ test('T7-1 未注册 cwd 默认自动登记：create 调用一次并绑定非空
     assert.equal(out.ok, true);
     assert.equal(registry.calls.create.length, 1);
     assert.equal(normPath(registry.calls.create[0]), normPath(target));
-    assert.equal(registry.calls.createArgs[0][1], 'my-project', 'create 第二参应为目录名');
+    assert.equal(registry.calls.createArgs[0][1], 'BridgeLab · my-project', 'create 第二参应为 BridgeLab · 目录名');
     assert.ok(out.workspaceId, '自动登记成功时不得返回 workspaceId: null');
     assert.equal(out.workspaceResolution, 'auto-registered');
     assert.equal(out.workspaceAutoRegistered, true);

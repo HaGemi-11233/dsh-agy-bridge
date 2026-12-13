@@ -180,6 +180,10 @@ const TOOLS = [
           description: "Default ask. 'never' explicitly disables prompts.",
         },
         autoRegisterWorkspace: { type: 'boolean', description: 'Auto-register cwd (def true).' },
+        forceNew: {
+          type: 'boolean',
+          description: 'Force a brand-new session instead of reusing an idle bridge session for the same target (def false).',
+        },
         prompt: { type: 'string' },
         wait: { type: 'boolean', description: 'Wait first turn (def false).' },
         timeoutSec: { type: 'number', description: 'Wait (1-300, def 240).' },
@@ -245,7 +249,7 @@ const TOOLS = [
         askId: { type: 'string', description: 'Fetch late ask_* reply.' },
         approvalId: { type: 'string', description: 'Wait apr_* decision.' },
         sinceSeq: { type: 'number', description: 'Baseline seq (def lastSeq).' },
-        timeoutSec: { type: 'number', description: 'Secs (0-150, def 120; 0 checks askId now).' },
+        timeoutSec: { type: 'number', description: 'Secs (0-240, def 120; 0 checks askId now).' },
         stallTimeoutSec: { type: 'number', description: '"stalled" after N idle secs (def 90; 0 off).' },
         waitMode: {
           type: 'string',
@@ -290,7 +294,45 @@ const TOOLS = [
         mode: { type: 'string', enum: ['all'], description: 'Batch mode (def all; only all).' },
         maxConcurrency: { type: 'number', description: 'Batch workers (def 4, max 4).' },
         maxTextCharsPerTarget: { type: 'number', description: 'Batch chars/target (def 8000).' },
+        returnWhen: {
+          type: 'string',
+          enum: ['all', 'any', 'all_or_urgent'],
+          description:
+            "Batch wake policy: all (def, wait out the shared deadline) | any (wake on the first reply or any urgent signal) | all_or_urgent (wait for all replies, but wake at once on an urgent signal: pending approval/ask, stall, error, incomplete). Batch replies carry top-level returnWhen + wakeReason.",
+        },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_quote_session',
+    description:
+      'Read one session by Session ID across the bilateral bridge (DSH / AGY): the human-visible dialogue '
+      + '(view="dialogue", optional fromTurn/toTurn slice) or per-turn tool evidence (view="evidence" + turn). '
+      + 'provider="auto" probes both hosts and refuses an id that matches several instead of guessing; '
+      + 'retry with provider="dsh" or provider="agy" from candidates. Never read native transcript/log files directly.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Session ID to read (DSH or AGY).' },
+        provider: {
+          type: 'string',
+          enum: ['auto', 'dsh', 'agy'],
+          default: 'auto',
+          description: 'Owning host; "auto" probes both and refuses ambiguous ids.',
+        },
+        view: {
+          type: 'string',
+          enum: ['dialogue', 'evidence'],
+          default: 'dialogue',
+          description: 'dialogue = pure human-AI turns; evidence = tool calls/commands/output of one turn.',
+        },
+        fromTurn: { type: 'integer', description: 'First turn to include (dialogue; 1-based).' },
+        toTurn: { type: 'integer', description: 'Last turn to include (dialogue; inclusive).' },
+        turn: { type: 'integer', description: 'Target turn for view="evidence".' },
+        maxChars: { type: 'integer', description: 'Text budget per item/output (optional).' },
+      },
+      required: ['sessionId'],
       additionalProperties: false,
     },
   },
@@ -421,6 +463,176 @@ function withConvId(args) {
 
 /** 协议/策略拒绝（未进入执行阶段）：只有这些才标 isError。 */
 const EXEC_PROTOCOL_ERROR_CODES = new Set(['EXEC_BAD_REQUEST', 'EXEC_DENIED']);
+
+// ── dsh_quote_session：按 Session ID 读会话（双端：DSH / AGY） ────────────────
+/** provider 严格限定双端：只认 auto/dsh/agy，未知值回落到 auto，绝不原样透传。 */
+const QUOTE_PROVIDERS = new Set(['auto', 'dsh', 'agy']);
+const QUOTE_VIEWS = new Set(['dialogue', 'evidence']);
+/** 读会话要翻本地留档，大会话几十 MB：比常规只读路由给更宽的预算。 */
+const QUOTE_BRIDGE_TIMEOUT_MS = 30_000;
+const QUOTE_DEFAULT_TEXT_BUDGET = 1200;
+
+/** 正整数才收；其余（含 0、负数、小数、字符串垃圾）一律返回 undefined，交给服务端默认。 */
+function quoteInt(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+/** 只保留契约 `POST /bridge/quote` 认识的字段；非法枚举/整数直接剔除。 */
+function normalizeQuoteRequest(payload) {
+  const body = {
+    sessionId: typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '',
+    provider: QUOTE_PROVIDERS.has(payload.provider) ? payload.provider : 'auto',
+    view: QUOTE_VIEWS.has(payload.view) ? payload.view : 'dialogue',
+  };
+  for (const key of ['fromTurn', 'toTurn', 'turn']) {
+    const n = quoteInt(payload[key]);
+    if (n !== undefined) body[key] = n;
+  }
+  const maxChars = quoteInt(payload.maxChars);
+  if (maxChars !== undefined) body.maxChars = maxChars;
+  return body;
+}
+
+function quoteClip(value, max = QUOTE_DEFAULT_TEXT_BUDGET) {
+  if (value === undefined || value === null) return '';
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  const s = typeof text === 'string' ? text : String(text);
+  return s.length > max ? `${s.slice(0, max)}… (共 ${s.length} 字符)` : s;
+}
+
+const QUOTE_TEXT_KEYS = ['text', 'content', 'body', 'message', 'value'];
+
+function quoteText(item) {
+  if (typeof item === 'string') return item;
+  if (!item || typeof item !== 'object') return item === undefined ? '' : String(item);
+  for (const key of QUOTE_TEXT_KEYS) {
+    if (typeof item[key] === 'string') return item[key];
+  }
+  return '';
+}
+
+function quoteItemTurn(item, index) {
+  const turn = typeof item === 'object' && item ? quoteInt(item.turn ?? item.turnIndex ?? item.index) : undefined;
+  return turn ?? index + 1;
+}
+
+function quoteItemRole(item) {
+  const role = typeof item === 'object' && item ? (item.role ?? item.speaker ?? item.from) : '';
+  return typeof role === 'string' ? role : '';
+}
+
+/** AMBIGUOUS_SESSION_ID：明确列出候选宿主，并给出可直接复用的重试形状。 */
+function renderQuoteCandidates(candidates, sessionId) {
+  const lines = ['同一 Session ID 命中多个宿主，桥拒绝静默选错（AMBIGUOUS_SESSION_ID）。带 provider 重试：'];
+  (candidates || []).forEach((cand, index) => {
+    if (cand && typeof cand === 'object') {
+      const host = cand.provider || cand.host || 'unknown';
+      const bits = [
+        cand.title,
+        cand.workspace || cand.cwd,
+        cand.turnCount !== undefined ? `${cand.turnCount} 轮` : '',
+        cand.lastActivityAt || cand.updatedAt || '',
+      ].filter((b) => typeof b === 'string' && b.trim() !== '');
+      lines.push(`${index + 1}. provider="${host}"${bits.length > 0 ? ` — ${bits.join(' · ')}` : ''}`);
+    } else if (cand !== undefined && cand !== null) {
+      lines.push(`${index + 1}. ${String(cand)}`);
+    }
+  });
+  lines.push(`重试：dsh_quote_session({ sessionId: "${sessionId}", provider: "dsh" | "agy", ... })`);
+  return lines;
+}
+
+function renderQuoteDialogue(items, budget) {
+  return items.map((item, index) => {
+    const role = quoteItemRole(item);
+    const text = quoteText(item);
+    return `[turn ${quoteItemTurn(item, index)}]${role ? ` ${role}` : ''}: ${
+      text ? quoteClip(text, budget) : '(无正文)'
+    }`;
+  });
+}
+
+/** evidence：兼容 `toolCalls` / `tools` / `calls` 三种聚合，单条则按键值直出。 */
+function renderQuoteEvidence(items, budget) {
+  const lines = [];
+  items.forEach((item, index) => {
+    const head = `[turn ${quoteItemTurn(item, index)}]`;
+    const calls = Array.isArray(item?.toolCalls)
+      ? item.toolCalls
+      : Array.isArray(item?.tools)
+        ? item.tools
+        : Array.isArray(item?.calls)
+          ? item.calls
+          : null;
+    if (calls) {
+      calls.forEach((call, callIndex) => {
+        const name = (call && (call.name || call.tool || call.command)) || `tool#${callIndex + 1}`;
+        lines.push(`${head} ${String(name)}`);
+        const input = call?.input ?? call?.arguments ?? call?.args ?? call?.commandLine;
+        if (input !== undefined) lines.push(`  ↳ 入参: ${quoteClip(input, budget)}`);
+        const output = call?.output ?? call?.result ?? call?.stdout ?? call?.text;
+        if (output !== undefined) lines.push(`  ↳ 输出: ${quoteClip(output, budget)}`);
+        const exitCode = call?.exitCode ?? call?.status;
+        if (exitCode !== undefined) lines.push(`  ↳ 状态: ${quoteClip(exitCode, 200)}`);
+      });
+      return;
+    }
+    const text = quoteText(item);
+    if (text) {
+      lines.push(`${head} ${quoteClip(text, budget)}`);
+      return;
+    }
+    const rest = Object.fromEntries(
+      Object.entries(item && typeof item === 'object' ? item : {}).filter(([key]) => key !== 'turn'),
+    );
+    lines.push(`${head} ${Object.keys(rest).length > 0 ? quoteClip(rest, budget) : '(该轮没有工具证据)'}`);
+  });
+  return lines;
+}
+
+function renderQuoteResult(res, request) {
+  if (!res || typeof res !== 'object') {
+    return `dsh_quote_session 空回包（${request.sessionId}）: ${quoteClip(res, 400) || '(no body)'}`;
+  }
+  const sessionId = res.sessionId || request.sessionId;
+  const provider = res.provider || request.provider;
+  const view = res.view || request.view;
+  const head = `session=${sessionId} · provider=${provider} · view=${view}`;
+  if (res.ok === false) {
+    const lines = [head, `失败: ${res.code || 'UNKNOWN'}${res.error ? ` — ${res.error}` : ''}`];
+    if (Array.isArray(res.candidates) && res.candidates.length > 0) {
+      lines.push(...renderQuoteCandidates(res.candidates, sessionId));
+    }
+    if (res.raw !== undefined) lines.push(`原始回包: ${quoteClip(res.raw, 400)}`);
+    return lines.join('\n');
+  }
+  const lines = [head];
+  const budget = request.maxChars || QUOTE_DEFAULT_TEXT_BUDGET;
+  // 服务端已经渲染好的整段正文优先级最高：原样透出，不二次加工。
+  if (typeof res.text === 'string' && res.text.trim() !== '') {
+    lines.push('', res.text.trim());
+  } else {
+    const items = Array.isArray(res.dialogue)
+      ? res.dialogue
+      : Array.isArray(res.turns)
+        ? res.turns
+        : Array.isArray(res.evidence)
+          ? res.evidence
+          : [];
+    if (items.length === 0) {
+      lines.push('', '(空：该切片没有可见内容)');
+    } else if (view === 'evidence') {
+      lines.push('', ...renderQuoteEvidence(items, budget));
+    } else {
+      lines.push('', ...renderQuoteDialogue(items, budget));
+    }
+  }
+  if (res.manifest && typeof res.manifest === 'object') {
+    lines.push('', `清单: ${quoteClip(res.manifest, 600)}`);
+  }
+  return lines.join('\n');
+}
 
 // renderExecResult 已抽到 ./lib/exec-render.mjs：纯函数零副作用，单测可直接 import，
 // 不必把本文件顶层启动的 stdio 服务器一起拉起来。
@@ -566,12 +778,34 @@ startMcpStdioServer({
       }
       case 'dsh_cancel_turn':
         return await callBridge('/bridge/cancel-turn', { method: 'POST', body: payload, timeoutMs: 15_000 });
+      case 'dsh_quote_session': {
+        const req = normalizeQuoteRequest(payload);
+        if (!req.sessionId) throw new Error('dsh_quote_session 需要非空 sessionId');
+        let res;
+        try {
+          res = await callBridge('/bridge/quote', { method: 'POST', body: req, timeoutMs: QUOTE_BRIDGE_TIMEOUT_MS });
+        } catch (e) {
+          // 冲突/错误可能是 4xx：callBridge 抛错时把结构化 body 挂在 err.body 上
+          // （AMBIGUOUS_SESSION_ID + candidates 就在这里），转成正常回包让模型看到候选宿主，
+          // 而不是只剩一句 "Tool error"。
+          const body = e && typeof e === 'object' ? e.body : null;
+          if (!body || typeof body !== 'object') throw e;
+          res = body;
+        }
+        return {
+          content: [{ type: 'text', text: renderQuoteResult(res, req) }],
+          structuredContent: res,
+          ...(res && res.ok === false ? { isError: true } : {}),
+        };
+      }
       case 'dsh_wait': {
         // P0-A：MCP 侧起始时间戳在发请求前采样，随 body 透传给桥，
         // 响应 `_timing` 就能把「MCP 排队 → 桥接收 → 等待循环 → 返回」串成一条单调链路。
         const startedMonoMs = monoNow();
         const rawSec = Number(payload.timeoutSec);
-        const waitSec = Number.isFinite(rawSec) ? (rawSec <= 0 ? 0 : Math.min(150, Math.max(1, rawSec))) : 120;
+        // V2.1 Bridge Watch：客户端单次阻塞上限放宽到 240s（服务端 300s 单路上限之内），
+        // 让一次推理就能覆盖 210s 阻塞式 dsh_wait，避免中途被 MCP 超时切断。
+        const waitSec = Number.isFinite(rawSec) ? (rawSec <= 0 ? 0 : Math.min(240, Math.max(1, rawSec))) : 120;
         // P1-A：非空 targets 数组 → 走批量入口（一个共享 deadline，N 路不再各自叠加等待）。
         // 单路 `dsh_wait` 完全保持旧行为：只有显式传了非空 targets 才会改道。
         const batchTargets = Array.isArray(payload.targets)
@@ -590,6 +824,15 @@ startMcpStdioServer({
           body.targets = batchTargets;
           if (typeof payload.mode === 'string' && payload.mode.trim()) body.mode = payload.mode.trim();
           else body.mode = 'all';
+          // V2.1 Bridge Watch：returnWhen 只在白名单内透传；非法值删除交给服务端默认，
+          // 避免客户端把拼写错误静默降级成 'all' 却看起来像生效了。
+          const RETURN_WHEN_VALUES = ['all', 'any', 'all_or_urgent'];
+          const returnWhen = typeof payload.returnWhen === 'string' ? payload.returnWhen.trim() : '';
+          if (RETURN_WHEN_VALUES.includes(returnWhen)) body.returnWhen = returnWhen;
+          else delete body.returnWhen;
+        } else {
+          // 单路入口没有批量信封，returnWhen 无意义，直接剔除保持老路径干净。
+          delete body.returnWhen;
         }
         if (Number.isFinite(startedMonoMs)) body.mcpStartedMonoMs = startedMonoMs;
         if (typeof body.traceId !== 'string' || !body.traceId.trim()) body.traceId = randomUUID();
@@ -598,6 +841,9 @@ startMcpStdioServer({
           body,
           timeoutMs,
         });
+        // 回包透传契约：waitStatus / taskStatus / requestedWaitMs / effectiveWaitMs / clamped /
+        // clampReason / isNormalTimeout 等新增字段靠 mergeMcpTiming 的 `...result` 整包带走；
+        // 此处与 mcp-stdio 的兜底 JSON.stringify 都不做字段白名单，禁止在这里挑字段重排。
         return mergeMcpTiming(res, { startedMonoMs, returnedMonoMs: monoNow() });
       }
       case 'dsh_cli_sessions': {
