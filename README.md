@@ -11,7 +11,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Runtime Deps: 0](https://img.shields.io/badge/runtime_deps-0-blue.svg)](#系统架构)
-[![Tests: 340 passing](https://img.shields.io/badge/tests-340_passing-brightgreen.svg)](#安装细节与排障)
+[![Tests: 367 passing](https://img.shields.io/badge/tests-367_passing-brightgreen.svg)](#安装细节与排障)
 [![CI](https://github.com/HaGemi-11233/dsh-agy-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/HaGemi-11233/dsh-agy-bridge/actions/workflows/ci.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/HaGemi-11233/dsh-agy-bridge?label=release)](https://github.com/HaGemi-11233/dsh-agy-bridge/releases)
 [![ToS-Safe: Dual Native Loops](https://img.shields.io/badge/ToS--safe-dual_native_loops-informational.svg)](#合规与安全装甲)
@@ -294,8 +294,9 @@ npm run build:ui
 
 ```bash
 node scripts/doctor.mjs         # 检查环境、软链、回环握手与插件健康度
-npm test                               # 跑全量离线自动化单测（340 项全绿，含 T24 隐私门禁、T28–T30 运行凭证/门禁/批量等待与 T31 内置 progress-rules）
-node scripts/gate-and-sync.mjs --json  # 一键执行：单测 → 风控扫描 → 增量同步已安装插件（支持 --json 结构化摘要与 --snapshot-id）
+npm test                               # 跑全量离线自动化单测（367 项全绿，含 T24 隐私门禁、T25 漂移检测、T27–T30 协议减税/批量等待与 T31 内置 progress-rules）
+node scripts/gate-and-sync.mjs --json  # 一键执行：单测 → 风控扫描 → 增量同步已安装插件（支持 --json 结构化摘要与 --snapshot-id；--skip-sync 仅跑门禁）
+node scripts/install.mjs --dry-run     # 预览安装计划并执行只读 SHA-256 已安装 AGY 客户端漂移检测（自动避让三端桥目录）
 ```
 
 ---
@@ -314,7 +315,7 @@ node scripts/gate-and-sync.mjs --json  # 一键执行：单测 → 风控扫描 
 | **低水位自动降档阈值**             | `5h < 35%` 或 `7d < 20%` → 降档 + 琥珀告警            | `ROUTING_QUOTA_THRESHOLDS`，`tests/t11-routing.test.mjs` |
 | **异步晚到回复回收窗口**           | **10 分钟**（实测 5s 超时、8s 作答同回合接回）        | `DEFAULT_LATE_REPLY_WINDOW_MS`，`tests/t9` / `tests/t22` |
 | **核心包第三方运行时依赖**         | **0 个**                                              | `dsh-plugin/package.json`                                |
-| **自动化单测覆盖**                 | **340 项全绿**                                        | `npm test`（含 `t24` 隐私门禁、`t28–t30` 与 `t31`）     |
+| **自动化单测覆盖**                 | **367 项全绿**                                        | `npm test`（含 `t24` 隐私门禁、`t25` 漂移检测、`t27–t30` 与 `t31`） |
 | **网络监听暴露面**                 | **仅本机回环 `127.0.0.1`**（带 `Host`/`Origin` 校验） | `dsh-plugin/lib/bridge-server.mjs`                       |
 
 ---
@@ -339,11 +340,11 @@ node scripts/gate-and-sync.mjs --json  # 一键执行：单测 → 风控扫描 
 |:------------------------------ |:-------------------------------------------------------------------------------------------------------------------- |
 | `dsh_exec`                     | **零税执行器**：将脚本文件（`.mjs`/`.ps1`/`.sh`）交由本机解释器直跑，0 次 AGY 模型调用，带进程树回收与完整错误诊断。 |
 | `dsh_create_session`           | 创建并绑定 DSH 会话：三级路径自动归组（告别「未分组」），默认 `workspace-write` + `ask`；支持可选 `runId` / `chunkId` 派发前登记 `RunStore` 基线游标，防快速完成漏收与换仓丢现场。 |
-| `dsh_send_message`             | 向指定 DSH 会话发送后续指令（支持 `auto` / `steer` / `queue`）；传 `interrupt: true` 先中止运行中回合再投递（不支持取消时优雅降级为 `steer`）。 |
+| `dsh_send_message`             | 向指定 DSH 会话发送后续指令（正文统一 `text`，兼容 `message`/`prompt` 别名，严格优先级 `text > message > prompt`；支持 `auto` / `steer` / `queue`）；传 `interrupt: true` 先中止运行中回合再投递（不支持取消时优雅降级为 `steer`）。 |
 | `dsh_cancel_turn`              | 主动中止指定 DSH 会话当前运行中的回合（能力探测宿主 `sessionController.cancel`，不支持时返回 `501 / CANCEL_UNSUPPORTED`）。 |
-| `dsh_context`                  | 按需增量读取 DSH 会话上下文（支持 `sinceSeq` 游标与角色过滤，避免全量拉取撑爆窗口）。                                |
+| `dsh_context`                  | 按需增量读取 DSH 会话上下文（支持 `sinceSeq` 游标与角色过滤；同游标无新活动时 LRU 256 去重返回极简 `unchanged: true`；支持 `maxMessageChars` 摘要截断与 `full: true` 全文展开，避免全量拉取撑爆窗口）。 |
 | `dsh_ask` / `dsh_approve`      | 向 DSH 发起阻塞式追问或敏感操作审批（可唤醒空闲会话，超时自动转入 10 分钟晚到回收窗）。                              |
-| `dsh_wait`                     | 等待 DSH 回合完成并取回新增回复，或凭 `ask_*` / `apr_*` 回收晚到答复；支持 `targets` 有界并发批量等待（`mode: "all"`、`POST /bridge/wait-batch`、共享截止时间与断连清理）、`timeoutSec: 0` 立即快照、`runId` / `_timing` 探针，以及 `stallTimeoutSec`（默认 90s，`0` 禁用）卡死早退。 |
+| `dsh_wait`                     | 等待 DSH 回合完成并取回新增回复，或凭 `ask_*` / `apr_*` 回收晚到答复；支持 `targets` 有界并发批量等待（`mode: "all"`、`POST /bridge/wait-batch`、共享截止时间与断连清理）、`waitMode: "turn_end"`（按进度签名续等、冻结才 `stalled`）、`compactUnsettled` 未就绪瘦身、`timeoutSec: 0` 立即快照、`runId` / `_timing` 探针，以及 `stallTimeoutSec`（默认 90s，`0` 禁用）卡死早退。 |
 | `dsh_notify`                   | 向 DSH 非阻塞推送里程碑进度或产物路径。                                                                              |
 | `dsh_cli_sessions`             | 驱动 Antigravity 侧边栏「CLI 会话 (DSH)」原生面板，浏览历史、经济性指标与一键引用。                                  |
 | `PreToolUse` / `PreInvocation` | 原生插件 Hook：`PreToolUse` 仅自动放行本桥上下文、等待和会话查询并在 80%/100% 轮次预算前注入 `runId` 落盘与冷切交接提示；`PreInvocation` 在回合间隙无感注入 DSH 转向指令。 |

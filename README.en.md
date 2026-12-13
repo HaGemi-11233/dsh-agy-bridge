@@ -9,7 +9,7 @@ Both sides keep their full native agent loops—sustaining all-day heavy refacto
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Runtime Deps: 0](https://img.shields.io/badge/runtime_deps-0-blue.svg)](#system-architecture)
-[![Tests: 340 passing](https://img.shields.io/badge/tests-340_passing-brightgreen.svg)](#install-details-and-troubleshooting)
+[![Tests: 367 passing](https://img.shields.io/badge/tests-367_passing-brightgreen.svg)](#install-details-and-troubleshooting)
 [![CI](https://github.com/HaGemi-11233/dsh-agy-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/HaGemi-11233/dsh-agy-bridge/actions/workflows/ci.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/HaGemi-11233/dsh-agy-bridge?label=release)](https://github.com/HaGemi-11233/dsh-agy-bridge/releases)
 [![ToS-Safe: Dual Native Loops](https://img.shields.io/badge/ToS--safe-dual_native_loops-informational.svg)](#compliance-and-security-armor)
@@ -296,8 +296,9 @@ npm run build:ui
 
 ```bash
 node scripts/doctor.mjs         # verify runtime env, symlinks, loopback handshake, and plugin health
-npm test                               # run the full offline automated test suite (340 passing, incl. T24 privacy gate, T28–T30 run-store/gate-summary/wait-batch & T31 progress-rules)
-node scripts/gate-and-sync.mjs --json  # one-shot pipeline: unit tests → risk-control scan → incremental plugin sync (supports --json & --snapshot-id)
+npm test                               # run the full offline automated test suite (367 passing, incl. T24 privacy gate, T25 drift check, T27–T30 wait/context tax-cut & T31 progress-rules)
+node scripts/gate-and-sync.mjs --json  # one-shot pipeline: unit tests → risk-control scan → incremental plugin sync (supports --json, --snapshot-id & --skip-sync)
+node scripts/install.mjs --dry-run     # preview install plan and run read-only SHA-256 AGY client drift check (safely skips tri-bridge installs)
 ```
 
 ---
@@ -316,7 +317,7 @@ All figures below were recorded on the author's machine (2026-12-04) using a sin
 | **Low-quota auto-downgrade thresholds**             | `5h < 35%` or `7d < 20%` → downgrade + amber alert          | `ROUTING_QUOTA_THRESHOLDS`, `tests/t11-routing.test.mjs`                |
 | **Async late-reply recovery window**                | **10 minutes** (5s timeout → 8s reply reclaimed in-turn)    | `DEFAULT_LATE_REPLY_WINDOW_MS`, `tests/t9` / `tests/t22`                |
 | **Core package third-party runtime dependencies**   | **0**                                                       | `dsh-plugin/package.json`                                               |
-| **Automated unit test coverage**                    | **340 passing**                                             | `npm test` (includes `t24` privacy gate, `t28–t30` & `t31`)             |
+| **Automated unit test coverage**                    | **367 passing**                                             | `npm test` (includes `t24` privacy gate, `t25` drift check, `t27–t30` & `t31`) |
 | **Network listener exposure**                       | **Loopback `127.0.0.1` only** (with `Host`/`Origin` checks) | `dsh-plugin/lib/bridge-server.mjs`                                      |
 
 ---
@@ -341,11 +342,11 @@ All figures below were recorded on the author's machine (2026-12-04) using a sin
 |:------------------------------ |:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `dsh_exec`                     | **Zero-tax runner**: executes script files (`.mjs`/`.ps1`/`.sh`) directly via the local interpreter with 0 AGY model calls, full process-tree cleanup, and complete error diagnostics. |
 | `dsh_create_session`           | Create and bind a DSH session: 3-tier path auto-grouping (no more "Ungrouped" clutter), defaulting to `workspace-write` + `ask`; supports optional `runId` / `chunkId` to record pre-dispatch `RunStore` baselines for lossless recovery across rotations. |
-| `dsh_send_message`             | Send follow-up instructions into a target DSH session (`auto` / `steer` / `queue`); pass `interrupt: true` to cancel an active turn first (gracefully falls back to `steer` if host cancel is unsupported). |
+| `dsh_send_message`             | Send follow-up instructions into a target DSH session (`text` primary field, with `message` / `prompt` aliases in `text > message > prompt` precedence; supports `auto` / `steer` / `queue`); pass `interrupt: true` to cancel an active turn first (gracefully falls back to `steer` if host cancel is unsupported). |
 | `dsh_cancel_turn`              | Cancel the currently running turn in a target DSH session (probes host `sessionController.cancel`; returns `501 / CANCEL_UNSUPPORTED` when unavailable).                               |
-| `dsh_context`                  | Incrementally inspect DSH session context on demand (supports `sinceSeq` cursors and role filters to avoid context-window bloat).                                                      |
+| `dsh_context`                  | Incrementally inspect DSH session context on demand (supports `sinceSeq` cursors and role filters; LRU-256 cursor dedupe returns compact `unchanged: true` when idle; optional `maxMessageChars` summary truncation and `full: true` expansion). |
 | `dsh_ask` / `dsh_approve`      | Issue blocking questions or sensitive-action approval requests to DSH (wakes idle sessions; timeouts transition seamlessly into the 10-minute late-reply window).                      |
-| `dsh_wait`                     | Wait for a DSH turn to finish and fetch replies directly, or reclaim timed-out late replies by `ask_*` / `apr_*` ID; supports bounded batch waits via `targets` (`mode: "all"`, `POST /bridge/wait-batch`, shared deadline & disconnect cleanup), `timeoutSec: 0` instant snapshots, `runId` / `_timing` traces, and `stallTimeoutSec` (default `90`, `0` disables) stall early-exit. |
+| `dsh_wait`                     | Wait for a DSH turn to finish and fetch replies directly, or reclaim timed-out late replies by `ask_*` / `apr_*` ID; supports bounded batch waits via `targets` (`mode: "all"`, `POST /bridge/wait-batch`, shared deadline & disconnect cleanup), `waitMode: "turn_end"` (keeps waiting while progress advances, stalls only when frozen), `compactUnsettled` envelope slimming, `timeoutSec: 0` instant snapshots, `runId` / `_timing` traces, and `stallTimeoutSec` (default `90`, `0` disables) stall early-exit. |
 | `dsh_notify`                   | Push non-blocking milestone updates or artifact paths to DSH.                                                                                                                          |
 | `dsh_cli_sessions`             | Power the native Antigravity sidebar panel `"CLI Sessions (DSH)"` for offline history browsing, token economics telemetry, and one-click `@[Quote]`.                                   |
 | `PreToolUse` / `PreInvocation` | Native plugin hooks: `PreToolUse` auto-approves only bridge context, wait and session queries and injects structured `runId` handoff prompts at 80%/100% budget thresholds; `PreInvocation` seamlessly injects queued DSH steering instructions between turns. |
