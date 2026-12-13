@@ -13,8 +13,10 @@
  * 便于单测在 tmpdir 里跑而完全不碰真实 ~/.dsh 与 ~/.gemini。
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import {
   AGY_PLUGIN_LEGACY,
@@ -176,6 +178,126 @@ function planDshUnregistration(pkg) {
 
 function linkPathFor(profileDir) {
   return join(profileDir, 'node_modules', ...DEP_NAME.split('/'));
+}
+
+/* ------------------------------------------------------------------ *
+ * 已安装 AGY 客户端漂移检测（只读，SHA-256 逐文件比对）
+ * ------------------------------------------------------------------ */
+
+/** AGY 侧定义调用契约的关键文件；存在即比对，缺一侧不计为漂移。 */
+export const AGY_CLIENT_KEY_FILES = Object.freeze([
+  'rules/AGENTS.md',
+  'bin/dsh-bridge-mcp.mjs',
+  'bin/lib/bridge-client.mjs',
+  'mcp_config.json',
+]);
+
+/** 三端桥（dsh-agy-codex）安装目录的指纹：命中即整体跳过，绝不覆盖。 */
+const TRI_BRIDGE_MARKERS = Object.freeze(['bin/tri-agy-mcp.mjs', 'bin/tri-codex-mcp.mjs']);
+
+function sha256OrNull(file) {
+  try {
+    return createHash('sha256').update(readFileSync(file)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+function statOrNull(target) {
+  try {
+    return statSync(target);
+  } catch {
+    return null;
+  }
+}
+
+/** 识别目录是否为三端桥（dsh-agy-codex）安装；返回跳过原因或空串。 */
+function detectTriBridgeInstall(dir) {
+  for (const rel of TRI_BRIDGE_MARKERS) {
+    if (existsSync(join(dir, ...rel.split('/')))) return 'tri-bridge-install';
+  }
+  const pkg = readJsonSafe(join(dir, 'package.json'));
+  if (pkg.ok && pkg.value && typeof pkg.value === 'object' && pkg.value.name === '@local/dsh-agy-codex') {
+    return 'tri-bridge-install';
+  }
+  const mcp = readJsonSafe(join(dir, 'mcp_config.json'));
+  if (mcp.ok && JSON.stringify(mcp.value ?? '').includes('dsh-agy-codex')) return 'tri-bridge-install';
+  return '';
+}
+
+/**
+ * 比对「仓库 agy-plugin」与「已安装 AGY 插件目录」关键文件的 SHA-256。
+ *
+ * 纯函数：只读不写，供单测与状态输出共用。目标目录不存在、不是目录、或识别为
+ * 三端桥（dsh-agy-codex）安装时整体安全跳过（`skipped: true` + `reason`），
+ * 既不误报漂移，也不会被安装流程覆盖。
+ *
+ * @param {{ repoRoot?: string, agyTargetDir?: string }} [options]
+ * @returns {{
+ *   ok: boolean, skipped: boolean, reason: string,
+ *   targetDir: string, repoDir: string, files: string[],
+ *   checkedCount: number,
+ *   drifted: Array<{ relPath: string, repoSha: string|null, installedSha: string|null,
+ *                    installedPath: string, repoPath: string, reason: string }>,
+ * }}
+ */
+export function checkInstalledAgyDrift({ repoRoot = REPO_ROOT, agyTargetDir = '' } = {}) {
+  const repoBase = String(repoRoot || '').trim() !== '' ? resolve(String(repoRoot)) : REPO_ROOT;
+  const repoDir = join(repoBase, 'agy-plugin');
+  const targetDir =
+    String(agyTargetDir || '').trim() !== ''
+      ? resolve(String(agyTargetDir))
+      : join(agyHome(), 'config', 'plugins', AGY_PLUGIN_PRIMARY);
+  const base = {
+    targetDir,
+    repoDir,
+    files: [...AGY_CLIENT_KEY_FILES],
+    checkedCount: 0,
+    drifted: [],
+  };
+
+  const stat = statOrNull(targetDir);
+  if (!stat) return { ...base, ok: true, skipped: true, reason: 'not-installed' };
+  if (!stat.isDirectory()) return { ...base, ok: true, skipped: true, reason: 'not-a-directory' };
+  const triReason = detectTriBridgeInstall(targetDir);
+  if (triReason) return { ...base, ok: true, skipped: true, reason: triReason };
+
+  const drifted = [];
+  let checkedCount = 0;
+  for (const relPath of AGY_CLIENT_KEY_FILES) {
+    const installedPath = join(targetDir, ...relPath.split('/'));
+    const repoPath = join(repoDir, ...relPath.split('/'));
+    const installedSha = sha256OrNull(installedPath);
+    const repoSha = sha256OrNull(repoPath);
+    checkedCount += 1;
+    if (installedSha !== null && repoSha !== null && installedSha === repoSha) continue;
+    drifted.push({
+      relPath,
+      repoSha,
+      installedSha,
+      installedPath,
+      repoPath,
+      reason:
+        repoSha === null ? 'repo-source-missing' : installedSha === null ? 'installed-missing' : 'content-mismatch',
+    });
+  }
+  return { ...base, ok: drifted.length === 0, skipped: false, reason: '', checkedCount, drifted };
+}
+
+/** 把漂移检测结果渲染成一行状态（供 install / --dry-run 输出）。 */
+function formatAgyDriftLine(result) {
+  if (result.skipped) {
+    const why =
+      {
+        'not-installed': '目标目录不存在，跳过',
+        'not-a-directory': '目标不是目录，跳过',
+        'tri-bridge-install': '检测到三端桥安装，跳过（不覆盖）',
+      }[result.reason] || `跳过（${result.reason}）`;
+    return `  = ${why}：${toPosix(result.targetDir)}`;
+  }
+  if (result.ok) return `  ✓ 与仓库一致（${result.checkedCount} 个关键文件 SHA-256 匹配）`;
+  const names = result.drifted.map((item) => item.relPath).join('、');
+  return `  ⚠ 出现漂移（${result.drifted.length}/${result.checkedCount} 个关键文件不一致）：${names}`;
 }
 
 function reportLinkResult(link) {
@@ -383,6 +505,11 @@ function install(opts) {
   console.log(`  AGY     : ${toPosix(agyHome())}`);
   console.log(`  profile : ${profile.name}`);
 
+  // 状态输出（--dry-run 同样可见）：已安装的 AGY 客户端是否仍与仓库字节一致。
+  const drift = checkInstalledAgyDrift();
+  console.log('\\n[check] 已安装 AGY 客户端漂移检测（SHA-256 关键文件）');
+  console.log(formatAgyDriftLine(drift));
+
   const agy = detectAgyCli();
   if (agy.ok) console.log(`\n✓ [0/4] agy CLI ${agy.version}`);
   else console.log(`\n⚠ [0/4] 未检测到可用的 agy CLI（${agy.detail}）；AGY 侧插件暂时无法运行，但文件写入照常继续。`);
@@ -580,4 +707,22 @@ async function main() {
   return opts.uninstall ? uninstall(opts) : install(opts);
 }
 
-process.exitCode = await main();
+/** 仅当本文件被当作脚本直接执行时才跑 main()；被单测 import 时保持零副作用。 */
+function isDirectRun() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  const candidates = [];
+  try {
+    candidates.push(pathToFileURL(entry).href);
+  } catch {
+    /* 非法入口路径：当作不是直接执行 */
+  }
+  try {
+    candidates.push(pathToFileURL(realpathSync(entry)).href);
+  } catch {
+    /* 入口不存在（极少见）：只依赖第一候选 */
+  }
+  return candidates.includes(import.meta.url);
+}
+
+if (isDirectRun()) process.exitCode = await main();

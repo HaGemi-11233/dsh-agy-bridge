@@ -93,6 +93,16 @@ const TOOLS = [
         includeMeta: { type: 'boolean', description: 'Include meta (def true without sessionId).' },
         includeSubagents: { type: 'boolean', description: 'Include subagents (def false).' },
         maxTextChars: { type: 'number', description: 'Max chars/msg (200-50000; def 4000, compact 600).' },
+        maxMessageChars: {
+          type: 'number',
+          description:
+            'Incremental summary budget per message (200-50000). Prefer this over maxTextChars; summarized items carry truncated/originalChars.',
+        },
+        full: {
+          type: 'boolean',
+          description:
+            'Opt-in full message bodies (default false). Only set when a summary is not enough; expansion costs context.',
+        },
         compact: { type: 'boolean', description: 'Compact discovery payload (default true when no sessionId).' },
       },
       additionalProperties: false,
@@ -210,17 +220,18 @@ const TOOLS = [
   },
   {
     name: 'dsh_send_message',
-    description: 'Send a prompt into a DSH session (steer or queue).',
+    description: 'Send a prompt into a DSH session (steer or queue). Prefer text; message/prompt are deprecated aliases.',
     inputSchema: {
       type: 'object',
       properties: {
-        text: { type: 'string' },
+        text: { type: 'string', description: 'Prompt body. Canonical field; aliases below are only for old callers.' },
+        message: { type: 'string', description: 'Deprecated alias of text (precedence: text > message > prompt).' },
+        prompt: { type: 'string', description: 'Deprecated alias of text (precedence: text > message > prompt).' },
         sessionId: { type: 'string', description: 'Target session ID. Omit only with a valid conversation binding.' },
         mode: { type: 'string', enum: ['auto', 'steer', 'queue'] },
         interrupt: { type: 'boolean', description: 'Send only after stop is confirmed.' },
         conversationId: { type: 'string' },
       },
-      required: ['text'],
       additionalProperties: false,
     },
   },
@@ -236,6 +247,16 @@ const TOOLS = [
         sinceSeq: { type: 'number', description: 'Baseline seq (def lastSeq).' },
         timeoutSec: { type: 'number', description: 'Secs (0-150, def 120; 0 checks askId now).' },
         stallTimeoutSec: { type: 'number', description: '"stalled" after N idle secs (def 90; 0 off).' },
+        waitMode: {
+          type: 'string',
+          enum: ['legacy', 'turn_end'],
+          description:
+            "legacy (def) keeps the current idle-based stall rule; 'turn_end' only reports stall when the turn is still running but its content froze.",
+        },
+        compactUnsettled: {
+          type: 'boolean',
+          description: 'Drop unresolved empty placeholders from the payload (def true) to keep the reply small.',
+        },
         roles: {
           type: 'array',
           items: { type: 'string', enum: ['user', 'assistant'] },
@@ -488,6 +509,9 @@ startMcpStdioServer({
         if (payload.includeMeta !== undefined) qs.set('includeMeta', String(payload.includeMeta));
         if (payload.includeSubagents !== undefined) qs.set('includeSubagents', String(payload.includeSubagents));
         if (payload.maxTextChars !== undefined) qs.set('maxTextChars', String(payload.maxTextChars));
+        // 增量摘要：maxMessageChars 走 query，full 显式开全文（默认闭合，避免整段回包）。
+        if (payload.maxMessageChars !== undefined) qs.set('maxMessageChars', String(payload.maxMessageChars));
+        if (payload.full !== undefined) qs.set('full', String(payload.full));
         if (payload.compact !== undefined) qs.set('compact', String(payload.compact));
         const suffix = qs.toString() ? `?${qs.toString()}` : '';
         return await callBridge(`/bridge/context${suffix}`, { method: 'GET', timeoutMs: 15_000 });
@@ -530,8 +554,16 @@ startMcpStdioServer({
           ...(EXEC_PROTOCOL_ERROR_CODES.has(res?.code) ? { isError: true } : {}),
         };
       }
-      case 'dsh_send_message':
-        return await callBridge('/bridge/prompt-dsh', { method: 'POST', body: payload, timeoutMs: 25_000 });
+      case 'dsh_send_message': {
+        // 兼容别名：text（规范）> message > prompt；空串等同未提供，三个都空才报协议错。
+        const nonEmpty = (value) => (typeof value === 'string' && value.trim() !== '' ? value : '');
+        const text = nonEmpty(payload.text) || nonEmpty(payload.message) || nonEmpty(payload.prompt);
+        if (!text) throw new Error('dsh_send_message 需要非空 text（message / prompt 仅为兼容别名）');
+        const body = { ...payload, text };
+        delete body.message;
+        delete body.prompt;
+        return await callBridge('/bridge/prompt-dsh', { method: 'POST', body, timeoutMs: 25_000 });
+      }
       case 'dsh_cancel_turn':
         return await callBridge('/bridge/cancel-turn', { method: 'POST', body: payload, timeoutMs: 15_000 });
       case 'dsh_wait': {
@@ -548,6 +580,12 @@ startMcpStdioServer({
         const isBatch = batchTargets.length > 0;
         const timeoutMs = Math.ceil(waitSec * 1000) + 15_000;
         const body = { ...payload, timeoutSec: waitSec, messagesMode: payload.messagesMode || 'final_only' };
+        // waitMode / compactUnsettled 原样透传；非法枚举值直接剔除，交给服务端默认，避免静默误判。
+        const waitMode = payload.waitMode === 'turn_end' || payload.waitMode === 'legacy' ? payload.waitMode : '';
+        if (waitMode) body.waitMode = waitMode;
+        else delete body.waitMode;
+        if (typeof payload.compactUnsettled === 'boolean') body.compactUnsettled = payload.compactUnsettled;
+        else delete body.compactUnsettled;
         if (isBatch) {
           body.targets = batchTargets;
           if (typeof payload.mode === 'string' && payload.mode.trim()) body.mode = payload.mode.trim();

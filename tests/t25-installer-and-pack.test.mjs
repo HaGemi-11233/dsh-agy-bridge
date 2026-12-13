@@ -25,6 +25,9 @@ import { dirname, join } from 'node:path';
 import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+// 纯函数导出：install.mjs 有 entry guard，被 import 时不会执行安装流程。
+import { checkInstalledAgyDrift } from '../scripts/install.mjs';
+
 const REPO = fileURLToPath(new URL('..', import.meta.url));
 const DEP = '@local/dsh-agy-bridge';
 const SANDBOXES = [];
@@ -467,4 +470,116 @@ test('standalone AGY client rejects remote discovery before sending a credential
     if (prev === undefined) delete process.env.DSH_AGY_BRIDGE_FILE;
     else process.env.DSH_AGY_BRIDGE_FILE = prev;
   }
+});
+
+/* ------------------------------------------------------------------ *
+ * checkInstalledAgyDrift：已安装 AGY 客户端 SHA-256 漂移检测
+ * ------------------------------------------------------------------ */
+
+function writeAt(root, rel, content) {
+  const abs = join(root, rel);
+  mkdirSync(dirname(abs), { recursive: true });
+  writeFileSync(abs, content, 'utf8');
+  return abs;
+}
+
+/** 造一个只含 AGY 关键文件的假仓库，返回其根与文件清单。 */
+function fakeAgyRepo(root) {
+  const repo = join(root, 'repo');
+  const files = {
+    'agy-plugin/rules/AGENTS.md': '# rules\n',
+    'agy-plugin/bin/dsh-bridge-mcp.mjs': 'export const a = 1;\n',
+    'agy-plugin/bin/lib/bridge-client.mjs': 'export const b = 2;\n',
+    'agy-plugin/mcp_config.json': '{}\n',
+  };
+  for (const [rel, body] of Object.entries(files)) writeAt(repo, rel, body);
+  return { repo, files };
+}
+
+/** 按 copy 模式把 agy-plugin/* 落进目标目录（去掉 agy-plugin/ 前缀）。 */
+function copyAgyFiles(files, target) {
+  for (const [rel, body] of Object.entries(files)) {
+    writeAt(target, rel.replace(/^agy-plugin\//, ''), body);
+  }
+}
+
+test('t25-14 checkInstalledAgyDrift：关键文件同字节通过', () => {
+  const box = makeSandbox();
+  const { repo, files } = fakeAgyRepo(box.root);
+  const target = join(box.root, 'installed');
+  copyAgyFiles(files, target);
+
+  const res = checkInstalledAgyDrift({ repoRoot: repo, agyTargetDir: target });
+  assert.equal(res.skipped, false);
+  assert.equal(res.ok, true);
+  assert.equal(res.reason, '');
+  assert.equal(res.checkedCount, 4, '四个关键文件都应参与比对');
+  assert.deepEqual(res.drifted, []);
+});
+
+test('t25-15 checkInstalledAgyDrift：改 1 字节即检出漂移', () => {
+  const box = makeSandbox();
+  const { repo, files } = fakeAgyRepo(box.root);
+  const target = join(box.root, 'installed');
+  copyAgyFiles(files, target);
+
+  writeFileSync(join(target, 'rules', 'AGENTS.md'), '# rulez\n', 'utf8'); // 仅 s→z 一个字节
+  const res = checkInstalledAgyDrift({ repoRoot: repo, agyTargetDir: target });
+
+  assert.equal(res.skipped, false);
+  assert.equal(res.ok, false);
+  assert.equal(res.drifted.length, 1, '只应报出被改的那一个文件');
+  assert.equal(res.drifted[0].relPath, 'rules/AGENTS.md');
+  assert.equal(res.drifted[0].reason, 'content-mismatch');
+  assert.equal(res.drifted[0].repoSha.length, 64);
+  assert.equal(res.drifted[0].installedSha.length, 64);
+  assert.notEqual(res.drifted[0].repoSha, res.drifted[0].installedSha);
+});
+
+test('t25-16 checkInstalledAgyDrift：目标目录缺失安全跳过', () => {
+  const box = makeSandbox();
+  const { repo } = fakeAgyRepo(box.root);
+
+  const missing = checkInstalledAgyDrift({ repoRoot: repo, agyTargetDir: join(box.root, 'not-there') });
+  assert.equal(missing.skipped, true);
+  assert.equal(missing.reason, 'not-installed');
+  assert.equal(missing.ok, true, '未安装不算漂移');
+  assert.equal(missing.checkedCount, 0);
+  assert.deepEqual(missing.drifted, []);
+
+  // 默认目标跟随 DSH_BRIDGE_AGY_HOME，不碰真实 ~/.gemini
+  const prev = process.env.DSH_BRIDGE_AGY_HOME;
+  try {
+    process.env.DSH_BRIDGE_AGY_HOME = box.agyHome;
+    const byDefault = checkInstalledAgyDrift({ repoRoot: repo });
+    assert.equal(byDefault.skipped, true);
+    assert.equal(byDefault.reason, 'not-installed');
+    assert.equal(pathKey(byDefault.targetDir), pathKey(join(box.agyHome, 'config', 'plugins', 'dsh-agy-bridge')));
+  } finally {
+    if (prev === undefined) delete process.env.DSH_BRIDGE_AGY_HOME;
+    else process.env.DSH_BRIDGE_AGY_HOME = prev;
+  }
+});
+
+test('t25-17 checkInstalledAgyDrift：三端桥安装目录安全跳过且不覆盖', () => {
+  const box = makeSandbox();
+  const { repo } = fakeAgyRepo(box.root);
+  const target = join(box.root, 'tri-install');
+  writeAt(target, 'bin/tri-agy-mcp.mjs', 'export const tri = 1;\n'); // 三端桥指纹
+  writeAt(target, 'rules/AGENTS.md', '# tri bridge rules\n'); // 与仓库字节不同
+  const before = readFileSync(join(target, 'rules', 'AGENTS.md'), 'utf8');
+
+  const res = checkInstalledAgyDrift({ repoRoot: repo, agyTargetDir: target });
+  assert.equal(res.skipped, true);
+  assert.equal(res.reason, 'tri-bridge-install');
+  assert.equal(res.ok, true, '三端桥目录不得被判成本仓库漂移');
+  assert.deepEqual(res.drifted, []);
+  assert.equal(readFileSync(join(target, 'rules', 'AGENTS.md'), 'utf8'), before, '跳过时不得改写任何文件');
+
+  // package.json name 指纹同样识别
+  const viaPkg = join(box.root, 'tri-install-pkg');
+  writeAt(viaPkg, 'package.json', `${JSON.stringify({ name: '@local/dsh-agy-codex', version: '0.2.0' }, null, 2)}\n`);
+  const pkgRes = checkInstalledAgyDrift({ repoRoot: repo, agyTargetDir: viaPkg });
+  assert.equal(pkgRes.skipped, true);
+  assert.equal(pkgRes.reason, 'tri-bridge-install');
 });

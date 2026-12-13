@@ -447,3 +447,169 @@ test('rejected steer is never retried and stale turn cannot be cancelled', async
     assert.equal(host.calls.cancel.length, 0);
   });
 });
+
+// ── 9. waitMode:'turn_end'：进度签名持续增长 → 不判卡死，继续内部等待 ──────────
+test("dsh_wait waitMode:'turn_end'：进度签名仍在增长时继续等待，不误判 stalled", async () => {
+  const host = makeHost({ running: true, events: [] });
+
+  await withServer({ ctx: host.ctx, config: FAST_CONFIG }, async ({ base, headers, store }) => {
+    store.noteSessionActivity(SESSION_ID, true);
+    // 每 30ms 推进一次 streamedChars：聚合时钟可能静默，但回合内容仍在产出。
+    const kick = setInterval(() => {
+      store.noteProgress(SESSION_ID, 'streaming_text', null, 8);
+    }, 30);
+
+    try {
+      const { status, json } = await postJson(base, headers, '/bridge/wait-turn', {
+        sessionId: SESSION_ID,
+        sinceSeq: 0,
+        timeoutSec: 0.6,
+        stallTimeoutSec: 0.1,
+        waitMode: 'turn_end',
+      });
+
+      assert.equal(status, 200);
+      assert.equal(json.ok, true);
+      assert.equal(json.waitMode, 'turn_end', 'turn_end 模式必须回显 waitMode');
+      assert.notEqual(json.status, 'stalled', '进度仍在增长时不得判卡死');
+      assert.equal(json.status, 'still_running', '增长期间只能被硬 timeout 收口');
+      assert.equal(json.sessionRunning, true);
+      assert.equal(json.messages.length, 0);
+    } finally {
+      clearInterval(kick);
+    }
+  });
+});
+
+// ── 10. waitMode:'turn_end'：进度签名冻结 → 仍在 stallTimeoutSec 内判 stalled ──
+test("dsh_wait waitMode:'turn_end'：进度签名冻结后必须判 stalled（不无限等待）", async () => {
+  const host = makeHost({ running: true, events: [] });
+
+  await withServer({ ctx: host.ctx, config: FAST_CONFIG }, async ({ base, headers, store }) => {
+    store.noteSessionActivity(SESSION_ID, true);
+    // 一次性推进后彻底冻结：签名不再变化。
+    store.noteProgress(SESSION_ID, 'streaming_text', null, 4);
+
+    const startedAt = Date.now();
+    const { json } = await postJson(base, headers, '/bridge/wait-turn', {
+      sessionId: SESSION_ID,
+      sinceSeq: 0,
+      timeoutSec: 30,
+      stallTimeoutSec: 0.1,
+      waitMode: 'turn_end',
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(json.ok, true);
+    assert.equal(json.status, 'stalled', '签名冻结必须判卡死');
+    assert.equal(json.stalled, true);
+    assert.equal(json.waitMode, 'turn_end');
+    assert.ok(Number(json.stalledForSec) >= 0.1, `stalledForSec 应 >= 0.1，实际 ${json.stalledForSec}`);
+    assert.ok(elapsedMs < 5000, `必须在硬超时前早退，实际 ${elapsedMs}ms`);
+  });
+});
+
+// ── 11. 默认 legacy 模式不受 turn_end 影响：冻结行为与旧版一致 ────────────────
+test('dsh_wait 默认 legacy：不传 waitMode 时信封不带 waitMode 字段', async () => {
+  const host = makeHost({ running: true, events: [] });
+
+  await withServer({ ctx: host.ctx, config: FAST_CONFIG }, async ({ base, headers, store }) => {
+    store.noteSessionActivity(SESSION_ID, true);
+    const { json } = await postJson(base, headers, '/bridge/wait-turn', {
+      sessionId: SESSION_ID,
+      sinceSeq: 0,
+      timeoutSec: 30,
+      stallTimeoutSec: 0.1,
+    });
+
+    assert.equal(json.status, 'stalled');
+    assert.equal(json.waitMode, undefined, 'legacy 模式不得新增 waitMode 字段');
+  });
+});
+
+// ── 12. compactUnsettled：未就绪信封瘦身，显式 false 保留完整占位 ─────────────
+test('dsh_wait compactUnsettled：默认省略空占位，显式 false 保留完整字段', async () => {
+  const host = makeHost({
+    running: true,
+    events: [
+      { seq: 1, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'old' }] } }, time: 1 },
+    ],
+  });
+
+  await withServer({ ctx: host.ctx, config: FAST_CONFIG }, async ({ base, headers }) => {
+    // timeoutSec:0 → 立即快照；sinceSeq 越过最后一条 → 未就绪且无消息。
+    const lean = await postJson(base, headers, '/bridge/wait-turn', {
+      sessionId: SESSION_ID,
+      sinceSeq: 5,
+      timeoutSec: 0,
+    });
+    const leanJson = lean.json;
+
+    assert.equal(leanJson.ok, true);
+    assert.equal(leanJson.status, 'still_running');
+    assert.equal(leanJson.messages.length, 0);
+    assert.equal(leanJson.compacted, true, '未就绪且无消息时必须标记 compacted');
+    assert.equal(Object.prototype.hasOwnProperty.call(leanJson, 'ask'), false, '空占位 ask 必须省略');
+    assert.equal(Object.prototype.hasOwnProperty.call(leanJson, 'approval'), false, '空占位 approval 必须省略');
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(leanJson, 'omittedIntermediateCount'),
+      false,
+      'omittedIntermediateCount:0 必须省略',
+    );
+    // 核心字段与 progress 快照一个都不能少。
+    for (const key of [
+      'ok',
+      'status',
+      'sessionId',
+      'sessionRunning',
+      'lastSeq',
+      'elapsedSec',
+      'messages',
+      'running',
+      'timedOut',
+      'phase',
+      'streamedChars',
+    ]) {
+      assert.ok(Object.prototype.hasOwnProperty.call(leanJson, key), `核心字段 ${key} 必须保留`);
+    }
+
+    const full = await postJson(base, headers, '/bridge/wait-turn', {
+      sessionId: SESSION_ID,
+      sinceSeq: 5,
+      timeoutSec: 0,
+      compactUnsettled: false,
+    });
+    const fullJson = full.json;
+
+    assert.equal(fullJson.ok, true);
+    assert.equal(fullJson.status, 'still_running');
+    assert.equal(fullJson.compacted, undefined, '显式关闭时不得带 compacted 标记');
+    assert.equal(fullJson.ask, null);
+    assert.equal(fullJson.approval, null);
+    assert.equal(fullJson.omittedIntermediateCount, 0, '显式关闭时保留完整占位字段');
+    assert.equal(fullJson.messages.length, 0);
+  });
+});
+
+// ── 13. send 别名梯子：严格 text > message > prompt，且优先非空字符串 ────────
+test('dsh_send_message 别名优先级：text > message > prompt', async () => {
+  const host = makeHost({ running: false });
+
+  await withServer({ ctx: host.ctx, config: FAST_CONFIG }, async ({ base, headers }) => {
+    const send = (body) => postJson(base, headers, '/bridge/prompt-dsh', { sessionId: SESSION_ID, ...body });
+    const sentText = () => host.calls.prompt.at(-1)?.content?.[0]?.text;
+
+    const all = await send({ text: 'from-text', message: 'from-message', prompt: 'from-prompt' });
+    assert.equal(all.status, 200);
+    assert.equal(sentText(), 'from-text', 'text 必须压过 message/prompt');
+
+    await send({ message: 'from-message', prompt: 'from-prompt' });
+    assert.equal(sentText(), 'from-message', '缺 text 时 message 优先');
+
+    await send({ prompt: 'from-prompt' });
+    assert.equal(sentText(), 'from-prompt', '只有 prompt 时回落到 prompt');
+
+    await send({ text: '   ', message: 'fallback-message' });
+    assert.equal(sentText(), 'fallback-message', '空白 text 必须让位给非空别名');
+  });
+});

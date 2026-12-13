@@ -562,6 +562,49 @@ function shapeMessagesPayload(messages, mode) {
   };
 }
 
+/**
+ * 等待模式归一化：只有显式 `turn_end` 才改变卡死判定，其余（含拼错/缺省）一律回落 legacy，
+ * 保证老调用方的行为 100% 不变。
+ */
+function normalizeWaitMode(mode) {
+  return typeof mode === 'string' && mode.trim().toLowerCase() === 'turn_end' ? 'turn_end' : 'legacy';
+}
+
+/** send 文本别名梯子：严格 text > message > prompt，且只取第一个「非空字符串」。 */
+function pickSendText(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim() !== '') return value;
+  }
+  return '';
+}
+
+/** maxMessageChars：只认显式正整数；缺省/非法一律视为「不截断」，绝不改变旧返回体。 */
+function normalizeMessageCap(value) {
+  const raw = Number(value);
+  return Number.isInteger(raw) && raw > 0 ? raw : 0;
+}
+
+/**
+ * 未就绪信封的纯空占位字段（只在 running 且无回复无消息时删除）：
+ * 它们不携带任何信息，却每天被轮询上千次。核心字段（ok/status/sessionId/
+ * sessionRunning/lastSeq/elapsedSec/messages/progress 快照）永远保留。
+ */
+const UNSETTLED_PLACEHOLDER_KEYS = ['ask', 'approval', 'omittedIntermediateCount'];
+
+function compactUnsettledEnvelope(payload) {
+  if (!payload || typeof payload !== 'object') return payload;
+  const out = { ...payload };
+  let changed = false;
+  for (const key of UNSETTLED_PLACEHOLDER_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(out, key) && (out[key] === null || out[key] === 0)) {
+      delete out[key];
+      changed = true;
+    }
+  }
+  if (changed) out.compacted = true;
+  return out;
+}
+
 const MCP_TOOLS = [
   {
     name: 'dsh_context',
@@ -585,6 +628,15 @@ const MCP_TOOLS = [
         },
         includeSubagents: { type: 'boolean', description: 'Include subagent sessions in sessions list (default false).' },
         maxTextChars: { type: 'number', description: 'Max chars per message text (200-50000, default 4000).' },
+        maxMessageChars: {
+          type: 'number',
+          description:
+            'Opt-in cap for oversized assistant bodies: truncate text to this many chars and mark truncated/originalChars (omitted keeps the full body).',
+        },
+        full: {
+          type: 'boolean',
+          description: 'Return the full payload: skips maxMessageChars truncation and cursor dedupe (default false).',
+        },
       },
       additionalProperties: false,
     },
@@ -726,7 +778,9 @@ const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        text: { type: 'string', description: 'Message text to send to DSH.' },
+        text: { type: 'string', description: 'Message text to send to DSH (alias 1: highest priority).' },
+        message: { type: 'string', description: 'Alias 2 for text (used when text is missing/empty).' },
+        prompt: { type: 'string', description: 'Alias 3 for text (deprecated spelling, used only as a last resort).' },
         sessionId: { type: 'string', description: 'Target session ID. Omit only with a valid conversation binding.' },
         mode: { type: 'string', enum: ['auto', 'steer', 'queue'], description: 'Delivery mode (default auto).' },
         interrupt: {
@@ -736,7 +790,6 @@ const MCP_TOOLS = [
         },
         conversationId: { type: 'string' },
       },
-      required: ['text'],
       additionalProperties: false,
     },
   },
@@ -759,6 +812,17 @@ const MCP_TOOLS = [
           type: 'number',
           description:
             'Stall early-exit: return status "stalled" when the session stays running with no activity for this many seconds (default 90, range 15-300; 0 disables).',
+        },
+        waitMode: {
+          type: 'string',
+          enum: ['legacy', 'turn_end'],
+          description:
+            'turn_end: while the session is still running, only a frozen progress signature (lastEventAt/lastStreamChunkAt/streamedChars/phase/lastSeq) counts as stalled; advancing progress keeps waiting until turn end or timeout (default legacy).',
+        },
+        compactUnsettled: {
+          type: 'boolean',
+          description:
+            'Drop redundant empty placeholders (ask/approval/omittedIntermediateCount) from an unsettled reply-less envelope; core fields and progress stay (default true).',
         },
         roles: {
           type: 'array',
@@ -1279,6 +1343,42 @@ export async function startBridgeServer(ctx, store, config = {}) {
         ? config.deps.getQuotaSnapshot
         : getCachedAgyUsage;
 
+  // ── 进度签名与 context 游标去重 ────────────────────────────────────────────
+  // 签名只在「回合内容真的推进」时变化：聚合时钟 `lastEventAt` 单独走静默并不等于卡死，
+  // 计数器/阶段还在涨就必须继续等（turn_end 模式据此判定 stalled）。
+  function progressSignature(targetSessionId, running, lastSeq) {
+    const snapshot = store.progressFor(targetSessionId, running === true);
+    return JSON.stringify([
+      store.getLastEventAt(targetSessionId),
+      snapshot?.lastStreamChunkAt ?? null,
+      snapshot?.streamedChars ?? 0,
+      running === true ? snapshot?.phase || 'thinking' : 'idle',
+      Number(lastSeq) || 0,
+    ]);
+  }
+
+  // `/bridge/context` 最近读取签名（LRU 上限 256）：只存签名，绝不落消息原文。
+  const CONTEXT_SIGNATURE_LIMIT = 256;
+  const contextReadSignatures = new Map();
+  function readContextSignature(sessionId) {
+    if (!contextReadSignatures.has(sessionId)) return undefined;
+    const signature = contextReadSignatures.get(sessionId);
+    // 命中即刷新 LRU 顺序。
+    contextReadSignatures.delete(sessionId);
+    contextReadSignatures.set(sessionId, signature);
+    return signature;
+  }
+  function rememberContextSignature(sessionId, signature) {
+    if (!sessionId) return;
+    contextReadSignatures.delete(sessionId);
+    contextReadSignatures.set(sessionId, signature);
+    while (contextReadSignatures.size > CONTEXT_SIGNATURE_LIMIT) {
+      const oldest = contextReadSignatures.keys().next();
+      if (oldest.done) break;
+      contextReadSignatures.delete(oldest.value);
+    }
+  }
+
   async function beginRunChunk(opts = {}) {
     const runId = trimStr(opts.runId);
     const chunkId = trimStr(opts.chunkId);
@@ -1406,6 +1506,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
     includeMeta,
     includeSubagents = false,
     maxTextChars,
+    maxMessageChars,
+    full,
     compact,
   } = {}) {
     const trimmedSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
@@ -1483,6 +1585,52 @@ export async function startBridgeServer(ctx, store, config = {}) {
       }
     }
 
+    // ── 显式 maxMessageChars：只裁超长 assistant 文本 ──────────────────────────
+    // 不传时保持全量（旧行为零变化）；full:true 时跳过截断与去重。
+    const messageCap = normalizeMessageCap(maxMessageChars);
+    const wantFull = parseBoolParam(full, false);
+    if (messageCap > 0 && !wantFull) {
+      recentMessages = recentMessages.map((message) => {
+        const text = typeof message?.text === 'string' ? message.text : '';
+        if (message?.role !== 'assistant' || text.length <= messageCap) return message;
+        return { ...message, text: text.slice(0, messageCap), truncated: true, originalChars: text.length };
+      });
+    }
+
+    // ── 游标去重：同样的 sinceSeq + 同样的进度签名 + 无新消息 → 极简 unchanged ──
+    // 只在「显式数字 sinceSeq + compact !== false + full !== true」时生效；
+    // 无 sessionId / 缺 sinceSeq / 显式 compact:false / full:true 一律保持原行为。
+    const explicitSinceSeq =
+      sinceSeq !== undefined && sinceSeq !== null && sinceSeq !== '' && Number.isFinite(Number(sinceSeq))
+        ? Number(sinceSeq)
+        : null;
+    if (
+      trimmedSessionId &&
+      explicitSinceSeq !== null &&
+      parseBoolParam(compact, true) !== false &&
+      !wantFull
+    ) {
+      const signature = progressSignature(targetSessionId, sessionRunning, lastSeq);
+      if (recentMessages.length === 0 && readContextSignature(targetSessionId) === signature) {
+        rememberContextSignature(targetSessionId, signature);
+        const snapshot = store.progressFor(targetSessionId, sessionRunning);
+        return {
+          ok: true,
+          sessionId: targetSessionId,
+          unchanged: true,
+          sinceSeq: explicitSinceSeq,
+          lastSeq,
+          running: sessionRunning,
+          phase: snapshot?.phase ?? (sessionRunning ? 'thinking' : 'idle'),
+          streamedChars: snapshot?.streamedChars ?? 0,
+          lastActivityAt: snapshot?.lastActivityAt ?? store.getLastEventAt(targetSessionId),
+          messages: [],
+          hint: 'no new activity; use dsh_wait instead of polling dsh_context',
+        };
+      }
+      rememberContextSignature(targetSessionId, signature);
+    }
+
     const base = {
       ok: true,
       activeSessionId: targetSessionId,
@@ -1526,6 +1674,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
     includeSystem = false,
     stallTimeoutSec,
     messagesMode = 'final_only',
+    waitMode = 'legacy',
+    compactUnsettled,
     runId = '',
     chunkId = '',
     traceId = '',
@@ -1539,6 +1689,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
   } = {}) {
     const effectiveMessagesMode = normalizeMessagesMode(messagesMode);
     const withMessagesMode = (list) => shapeMessagesPayload(list, effectiveMessagesMode);
+    // P1-1：waitMode 只在显式 'turn_end' 时改变卡死判定；compactUnsettled 默认开（未就绪瘦身）。
+    const effectiveWaitMode = normalizeWaitMode(waitMode);
+    const wantCompactUnsettled = compactUnsettled !== false;
 
     // ── P0-A：跨层排队时间戳探针 ──
     // traceId 缺省自动生成；各阶段一律用单调时钟，避免墙上时间回拨导致负耗时。
@@ -1709,12 +1862,31 @@ export async function startBridgeServer(ctx, store, config = {}) {
           /* RunStore 是旁路 */
         }
       }
-      return finishWait({
-        ...payload, _timing: timing,
+      // 每条返回路径都必须带上**最新** progress 快照：未就绪（still_running/timeout 且无消息）
+      // 时它就是唯一的进展证据。
+      const merged = {
+        ...payload,
+        _timing: timing,
+        ...(effectiveWaitMode === 'turn_end' ? { waitMode: 'turn_end' } : {}),
         ...store.progressFor(payload.sessionId, payload.sessionRunning),
         running: payload.sessionRunning === true,
         timedOut: ['timeout', 'still_running'].includes(payload.status),
-      });
+      };
+      // P1-1：未就绪且无消息的信封里，空占位字段只增加 token 不携带信息；
+      // 核心字段与 progress 快照一个都不能少。显式 compactUnsettled:false 时保持完整。
+      const unsettledEmpty =
+        (merged.status === 'still_running' || merged.status === 'timeout') &&
+        Array.isArray(merged.messages) &&
+        merged.messages.length === 0;
+      if (unsettledEmpty) {
+        // 未就绪信封的完整形状：显式 compactUnsettled:false 时补齐空占位，默认模式下紧随其后删掉。
+        merged.ask = merged.ask ?? null;
+        merged.approval = merged.approval ?? null;
+        merged.omittedIntermediateCount = merged.omittedIntermediateCount ?? 0;
+      }
+      return finishWait(
+        unsettledEmpty && wantCompactUnsettled ? compactUnsettledEnvelope(merged) : merged,
+      );
     };
 
     // ── 卡死早退（stall early-exit）──
@@ -1738,6 +1910,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
     const effectiveStallSec =
       !Number.isFinite(rawStallSec) || rawStallSec <= 0 ? 0 : Math.min(300, Math.max(minStallSec, rawStallSec));
     const stallTimeoutMs = effectiveStallSec > 0 ? Math.round(effectiveStallSec * 1000) : 0;
+    // P1-1 `turn_end` 围栏：只有该会话仍 running 时，才用「进度签名冻结」替代聚合时钟静默。
+    const turnEndFenceEnabled = () => effectiveWaitMode === 'turn_end' && stallTimeoutMs > 0;
     const waitPollMs = (() => {
       const raw = Number(config.waitPollMs);
       return Number.isFinite(raw) && raw > 0 ? Math.max(10, raw) : 1000;
@@ -1747,6 +1921,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
       return Number.isFinite(raw) && raw > 0 ? Math.max(10, raw) : 5000;
     })();
     let lastActivityAt = startedAt;
+    // turn_end 的静默基线：签名一变就重置，只有「签名完全冻结」累积满 stallTimeoutMs 才判卡死。
+    let fenceSignature = '';
+    let fenceSince = startedAt;
 
     const readLatest = async (baseline) => {
       if (!sessionQuery || typeof sessionQuery.readSession !== 'function') {
@@ -1798,6 +1975,11 @@ export async function startBridgeServer(ctx, store, config = {}) {
     let sawRunning = initialRunning;
 
     const initialDelta = await readLatest(baselineSeq);
+    if (turnEndFenceEnabled()) {
+      // 进入等待时的基线签名；之后只有「整体签名不变」才继续累积静默时间。
+      fenceSignature = progressSignature(targetId, initialRunning, initialDelta.lastSeq);
+      fenceSince = Date.now();
+    }
     if (!initialRunning && initialDelta.messages.length > 0) {
       return finishWithTiming({
         ok: true,
@@ -1871,6 +2053,40 @@ export async function startBridgeServer(ctx, store, config = {}) {
             // 只在「仍 running」时才可能卡死；先按活跃时间戳判断，疑似卡死再补读一次 seq，
             // 避免把「轮询间隙刚到的新事件」误判成卡死。
             lastActivityAt = Math.max(lastActivityAt, store.getLastEventAt(targetId));
+            // P1-1 `turn_end`：聚合时钟静默不等于卡死。签名还在推进就重置静默基线、继续内部
+            // 等待至 turn/end 或硬 timeoutMs；只有签名完全冻结才判 stalled。
+            if (turnEndFenceEnabled()) {
+              const signature = progressSignature(targetId, true, lastSeenSeq);
+              if (signature !== fenceSignature) {
+                // counters/phase 仍在增长：这不是卡死，重置基线继续等。
+                fenceSignature = signature;
+                fenceSince = Date.now();
+                return;
+              }
+              if (Date.now() - fenceSince < stallTimeoutMs) return;
+              // 冻结窗口已满：收口前再补读一次 seq，避免把轮询间隙刚到的新事件误判成卡死。
+              const delta = await readLatest(baselineSeq);
+              if (delta.lastSeq > lastSeenSeq) {
+                lastSeenSeq = delta.lastSeq;
+                lastActivityAt = Date.now();
+                fenceSignature = progressSignature(targetId, true, lastSeenSeq);
+                fenceSince = Date.now();
+                return;
+              }
+              finish({
+                ok: true,
+                status: 'stalled',
+                stalled: true,
+                sessionId: targetId,
+                sessionRunning: true,
+                lastSeq: delta.lastSeq,
+                stalledForSec: Number(((Date.now() - fenceSince) / 1000).toFixed(2)),
+                stallTimeoutSec: effectiveStallSec,
+                elapsedSec: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
+                ...withMessagesMode(delta.messages),
+              });
+              return;
+            }
             if (stallTimeoutMs > 0 && Date.now() - lastActivityAt >= stallTimeoutMs) {
               const delta = await readLatest(baselineSeq);
               if (delta.lastSeq > lastSeenSeq) {
@@ -2096,6 +2312,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
     const includeSystem = body.includeSystem;
     const stallTimeoutSec = body.stallTimeoutSec;
     const messagesMode = normalizeMessagesMode(body.messagesMode);
+    // P1-1：批量入口与单路入口共享同一套等待语义，同时允许 target 级覆盖。
+    const waitMode = normalizeWaitMode(body.waitMode);
+    const bodyCompactUnsettled = body.compactUnsettled;
 
     const controller = new AbortController();
     let clientDisconnected = false;
@@ -2171,6 +2390,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
           includeSystem,
           stallTimeoutSec,
           messagesMode,
+          waitMode: target.waitMode ?? waitMode,
+          compactUnsettled:
+            target.compactUnsettled !== undefined ? target.compactUnsettled : bodyCompactUnsettled,
           runId,
           chunkId,
           traceId: routeTraceId,
@@ -2207,6 +2429,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
           sessionId: trimStr(out?.sessionId) || sessionId,
           ok,
           status: trimStr(out?.status) || (ok ? 'completed' : 'failed'),
+          ...(trimStr(out?.waitMode) ? { waitMode: trimStr(out.waitMode) } : {}),
           sinceSeqUsed: Number.isFinite(Number(out?._timing?.sinceSeqUsed))
             ? Number(out._timing.sinceSeqUsed)
             : null,
@@ -2295,6 +2518,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
       maxConcurrency,
       maxTextCharsPerTarget,
       timeoutSec: Number((waitMs / 1000).toFixed(3)),
+      ...(waitMode === 'turn_end' ? { waitMode } : {}),
       elapsedSec: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
       deadlineReached: Date.now() >= deadlineAt,
       clientDisconnected,
@@ -2502,10 +2726,14 @@ export async function startBridgeServer(ctx, store, config = {}) {
     sessionId = '',
     conversationId = '',
     text = '',
+    message = '',
+    prompt = '',
     mode = 'auto',
     interrupt = false,
   } = {}) {
-    const trimmed = String(text || '').trim();
+    // P0-1 别名梯子，严格 text > message > prompt：`prompt` 是旧拼写，永远不会压过 text。
+    const rawText = pickSendText(text, message, prompt);
+    const trimmed = String(rawText).trim();
     if (!trimmed) {
       return { ok: false, status: 400, error: 'text is required' };
     }
@@ -2587,6 +2815,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
           includeMeta: args.includeMeta,
           includeSubagents: args.includeSubagents,
           maxTextChars: args.maxTextChars,
+          maxMessageChars: args.maxMessageChars,
+          full: args.full,
           compact: args.compact,
         });
       case 'dsh_notify': {
@@ -2721,6 +2951,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
           sessionId: args.sessionId,
           conversationId: args.conversationId,
           text: args.text,
+          message: args.message,
+          prompt: args.prompt,
           mode: args.mode,
           interrupt: args.interrupt === true,
         });
@@ -2744,6 +2976,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
           maxTextChars: args.maxTextChars,
           includeSystem: args.includeSystem,
           stallTimeoutSec: args.stallTimeoutSec,
+          waitMode: args.waitMode,
+          compactUnsettled: args.compactUnsettled,
           messagesMode: normalizeMessagesMode(args.messagesMode),
         });
       default:
@@ -2922,6 +3156,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
         const includeMeta = url.searchParams.get('includeMeta');
         const includeSubagents = url.searchParams.get('includeSubagents');
         const maxTextChars = url.searchParams.get('maxTextChars');
+        const maxMessageChars = url.searchParams.get('maxMessageChars');
+        const full = url.searchParams.get('full');
         const compact = url.searchParams.get('compact');
         return sendJson(
           res,
@@ -2935,6 +3171,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
             includeMeta: includeMeta !== null ? includeMeta : undefined,
             includeSubagents: includeSubagents !== null ? includeSubagents : undefined,
             maxTextChars: maxTextChars !== null && maxTextChars !== '' ? Number(maxTextChars) : undefined,
+            maxMessageChars:
+              maxMessageChars !== null && maxMessageChars !== '' ? Number(maxMessageChars) : undefined,
+            full: full !== null && full !== '' ? full : undefined,
             compact,
           }),
         );
@@ -3118,7 +3357,11 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
       if (url.pathname === '/bridge/prompt-dsh' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        const out = await sendPromptToDsh(body);
+        // P0-1 别名梯子：老 AGY 提示词可能写 message/prompt，严格 text > message > prompt。
+        const out = await sendPromptToDsh({
+          ...body,
+          text: pickSendText(body?.text, body?.message, body?.prompt),
+        });
         return sendJson(res, out.status || (out.ok ? 200 : 400), out);
       }
 

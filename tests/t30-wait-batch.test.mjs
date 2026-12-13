@@ -470,3 +470,96 @@ test('intermediate snapshot never consumes final reply or advances disk cursor',
     assert.equal(read().lastCollectedSeq,4);
   });
 });
+
+// ── 7. waitMode:'turn_end' 批量透传：增长续等、冻结必 stall、结果回显 ──────────
+test("批量 waitMode:'turn_end'：进度增长的路继续等，冻结的路判 stalled", async () => {
+  const host = makeHost({
+    's-live': { running: true },
+    's-frozen': { running: true },
+  });
+
+  await withServer({ ctx: host.ctx, config: FAST_CONFIG }, async ({ base, headers, store }) => {
+    store.noteSessionActivity('s-live', true);
+    store.noteSessionActivity('s-frozen', true);
+    // 只有 s-live 持续推进：s-frozen 的进度签名必须保持冻结。
+    const kick = setInterval(() => {
+      store.noteProgress('s-live', 'streaming_text', null, 4);
+    }, 25);
+
+    try {
+      const { status, json } = await postJson(base, headers, '/bridge/wait-batch', {
+        mode: 'all',
+        timeoutSec: 0.5,
+        stallTimeoutSec: 0.15,
+        waitMode: 'turn_end',
+        maxConcurrency: 2,
+        targets: [
+          { chunkId: 'T-LIVE', sessionId: 's-live', sinceSeq: 0 },
+          { chunkId: 'T-FROZEN', sessionId: 's-frozen', sinceSeq: 0 },
+        ],
+      });
+
+      assert.equal(status, 200);
+      assert.equal(json.ok, true);
+      assert.equal(json.waitMode, 'turn_end', '批量信封必须回显 waitMode');
+      assert.equal(json.results.length, 2);
+
+      const [live, frozen] = json.results;
+      assert.equal(live.chunkId, 'T-LIVE');
+      assert.equal(live.waitMode, 'turn_end', '每路结果必须回显生效的 waitMode');
+      assert.notEqual(live.status, 'stalled', '进度仍在增长的路不得判卡死');
+      assert.ok(
+        ['still_running', 'timeout', 'aborted'].includes(live.status),
+        `增长路应如实在硬 deadline 收口，实际 ${live.status}`,
+      );
+      assert.equal(live.sessionRunning, true);
+      assert.equal(typeof live.streamedChars, 'number', '未就绪结果必须带 progress 快照');
+
+      assert.equal(frozen.chunkId, 'T-FROZEN');
+      assert.equal(frozen.waitMode, 'turn_end');
+      assert.equal(frozen.status, 'stalled', '签名冻结的路必须判 stalled');
+      assert.equal(frozen.stalled, true);
+      assert.equal(frozen.sessionRunning, true);
+
+      assert.equal(json.summary.total, 2);
+      assert.equal(json.summary.stalled, 1);
+    } finally {
+      clearInterval(kick);
+    }
+  });
+});
+
+// ── 8. compactUnsettled 批量透传：默认 true，target 级 false 可覆盖 ───────────
+test('批量 compactUnsettled：默认与 target 级覆盖都不破坏等待结果结构', async () => {
+  const host = makeHost({
+    's-a': { running: true },
+    's-b': { running: true },
+  });
+
+  await withServer({ ctx: host.ctx, config: FAST_CONFIG }, async ({ base, headers }) => {
+    const { status, json } = await postJson(base, headers, '/bridge/wait-batch', {
+      mode: 'all',
+      timeoutSec: 0,
+      stallTimeoutSec: 0,
+      maxConcurrency: 2,
+      targets: [
+        { chunkId: 'C-DEFAULT', sessionId: 's-a', sinceSeq: 0 },
+        { chunkId: 'C-FULL', sessionId: 's-b', sinceSeq: 0, compactUnsettled: false },
+      ],
+    });
+
+    assert.equal(status, 200);
+    assert.equal(json.ok, true);
+    for (const item of json.results) {
+      assert.equal(item.ok, true);
+      assert.equal(typeof item.status, 'string');
+      assert.ok(Array.isArray(item.messages));
+      assert.equal(typeof item.hasTargetReply, 'boolean');
+      assert.equal(item.hasTargetReply, false);
+      // 批量结果永远保留 progress 快照，与单路一致。
+      assert.equal(typeof item.streamedChars, 'number');
+      assert.equal(typeof item.phase, 'string');
+    }
+    assert.equal(json.waitMode, undefined, 'legacy 批量不得新增 waitMode 字段');
+  });
+});

@@ -334,3 +334,159 @@ test('buildQuotaView: 只给水位与重置时间，不做费用换算', () => {
   assert.equal(empty.available, false);
   assert.equal(empty.stale, true);
 });
+
+test('context 游标去重：无新消息且进度不变只回 unchanged，进度变化立刻恢复', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-bridge-dedupe-'));
+  const discoveryFile = join(tmpDir, 'bridge.json');
+  const store = new BridgeStore();
+  const longText = 'A'.repeat(40);
+  const events = [
+    { seq: 1, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: longText }] } }, time: 100 },
+    { seq: 2, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'second' }] } }, time: 200 },
+  ];
+  const mockCtx = {
+    sessionController: {
+      async list() {
+        return { items: [{ sessionId: 's-lru', running: true, origin: 'user' }] };
+      },
+    },
+    sessionQuery: {
+      async readSession() {
+        return { events };
+      },
+    },
+  };
+
+  let srv;
+  try {
+    srv = await startBridgeServer(mockCtx, store, { host: '127.0.0.1', port: 0, discoveryFile });
+    const base = `http://127.0.0.1:${srv.port}`;
+    const headers = { 'x-bridge-secret': srv.secret };
+    store.noteSessionActivity('s-lru', true);
+
+    const readCtx = async (query) => (await fetch(`${base}/bridge/context?${query}`, { headers })).json();
+    const CURSOR = 'sessionId=s-lru&sinceSeq=2&roles=assistant';
+
+    // 1) 首次读取建立签名：有 sessionId + 显式 sinceSeq，但还没有历史签名 → 完整信封。
+    const first = await readCtx(CURSOR);
+    assert.equal(first.ok, true);
+    assert.equal(first.unchanged, undefined);
+    assert.ok(Array.isArray(first.recentMessages));
+
+    // 2) 同游标 + 无新消息 + 签名不变 → 极简 unchanged。
+    const second = await readCtx(CURSOR);
+    assert.equal(second.ok, true);
+    assert.equal(second.unchanged, true);
+    assert.equal(second.sessionId, 's-lru');
+    assert.equal(second.sinceSeq, 2);
+    assert.equal(second.lastSeq, 2);
+    assert.equal(second.running, true);
+    assert.deepEqual(second.messages, []);
+    assert.equal(typeof second.phase, 'string');
+    assert.equal(typeof second.streamedChars, 'number');
+    assert.match(second.hint, /dsh_wait/);
+    assert.equal(second.recentMessages, undefined, 'unchanged 信封必须是极简形状');
+
+    // 3) 进度签名变化（streamedChars 增长）→ 立刻恢复完整信封。
+    store.noteProgress('s-lru', 'streaming_text', null, 12);
+    const moved = await readCtx(CURSOR);
+    assert.equal(moved.unchanged, undefined, '进度变化后不得继续回 unchanged');
+    assert.ok(Array.isArray(moved.recentMessages));
+    assert.ok(moved.streamedChars >= 12);
+
+    // 4) 进度再次稳定 → 去重重新生效（签名被刷新，而不是永久失效）。
+    const settledAgain = await readCtx(CURSOR);
+    assert.equal(settledAgain.unchanged, true);
+
+    // 5) 显式 compact=false / full=true 一律跳过去重。
+    const noCompactA = await readCtx(`${CURSOR}&compact=false`);
+    const noCompactB = await readCtx(`${CURSOR}&compact=false`);
+    assert.equal(noCompactA.unchanged, undefined);
+    assert.equal(noCompactB.unchanged, undefined, 'compact=false 必须保持原行为');
+    const fullA = await readCtx(`${CURSOR}&full=true`);
+    const fullB = await readCtx(`${CURSOR}&full=true`);
+    assert.equal(fullA.unchanged, undefined);
+    assert.equal(fullB.unchanged, undefined, 'full=true 必须跳过去重');
+
+    // 6) maxMessageChars：只裁超长 assistant 文本，并带 truncated/originalChars。
+    const capped = await readCtx('sessionId=s-lru&sinceSeq=0&roles=assistant&maxMessageChars=10');
+    assert.equal(capped.unchanged, undefined);
+    assert.equal(capped.recentMessages.length, 2);
+    assert.equal(capped.recentMessages[0].text.length, 10);
+    assert.equal(capped.recentMessages[0].truncated, true);
+    assert.equal(capped.recentMessages[0].originalChars, 40);
+    assert.equal(capped.recentMessages[1].text, 'second', '未超长的消息不得被改写');
+    assert.equal(capped.recentMessages[1].truncated, undefined);
+
+    // 7) 不传 maxMessageChars 时保持全量（绝不破坏既有行为）。
+    const uncapped = await readCtx('sessionId=s-lru&sinceSeq=0&roles=assistant');
+    assert.equal(uncapped.recentMessages[0].text.length, 40);
+    assert.equal(uncapped.recentMessages[0].truncated, undefined);
+
+    // 8) full=true 跳过截断。
+    const fullText = await readCtx('sessionId=s-lru&sinceSeq=0&roles=assistant&maxMessageChars=10&full=true');
+    assert.equal(fullText.recentMessages[0].text.length, 40);
+    assert.equal(fullText.recentMessages[0].truncated, undefined);
+  } finally {
+    store.dispose();
+    if (srv) await srv.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('MCP dsh_send_message 别名：text > message > prompt，空 text 让位', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-bridge-send-'));
+  const discoveryFile = join(tmpDir, 'bridge.json');
+  const store = new BridgeStore();
+  const sent = [];
+  const mockCtx = {
+    sessionController: {
+      async list() {
+        return { items: [{ sessionId: 's-send', running: false, origin: 'user' }] };
+      },
+      async prompt(request) {
+        sent.push(request);
+        return { ok: true };
+      },
+    },
+    sessionQuery: {
+      async readSession() {
+        return { events: [] };
+      },
+    },
+  };
+
+  let srv;
+  try {
+    srv = await startBridgeServer(mockCtx, store, { host: '127.0.0.1', port: 0, discoveryFile });
+    const headers = { 'x-bridge-secret': srv.secret, 'content-type': 'application/json' };
+    const callTool = async (args) => {
+      const res = await fetch(`http://127.0.0.1:${srv.port}/mcp`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 11,
+          method: 'tools/call',
+          params: { name: 'dsh_send_message', arguments: args },
+        }),
+      });
+      return res.json();
+    };
+    const lastText = () => sent.at(-1)?.content?.[0]?.text;
+
+    const both = await callTool({ sessionId: 's-send', text: 'T-text', message: 'M-message', prompt: 'P-prompt' });
+    assert.equal(both.result.isError, undefined);
+    assert.equal(lastText(), 'T-text');
+
+    await callTool({ sessionId: 's-send', message: 'M-message', prompt: 'P-prompt' });
+    assert.equal(lastText(), 'M-message');
+
+    await callTool({ sessionId: 's-send', prompt: 'P-prompt' });
+    assert.equal(lastText(), 'P-prompt');
+  } finally {
+    store.dispose();
+    if (srv) await srv.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
