@@ -2,6 +2,8 @@
 
 # dsh-agy-bridge
 
+双端桥保留独立安装和旧协议。三端研发主线为同级目录 `dsh-agy-codex`。两仓齐备、Node 22+ 且已安装 Codex CLI 时，在本目录用 `npm run upgrade:tri -- --dry-run` 预览，运行 `npm run upgrade:tri` 切换。切换会备份原 DSH 配置与 AGY 插件。回滚在三端目录执行 `node scripts/install.mjs --rollback-legacy`，Codex 客户端仍保留。
+
 **Google Antigravity ↔ DeepSeek Harness 对等双主控混动桥**
 
 不搞多号池 · 不碰违规反代 · 不阉割原生工具链  
@@ -29,7 +31,11 @@
 | **单账号对等双主控** | DSH 与 AGY 互为 Lead：DSH 侧用 `agy_run` 请 AGY 出架构与审校；AGY 侧通过 **10 个原生 MCP 工具** 将繁重执行甩给 DSH，完成后用 `@[Quote]` 一键吸回原文 |
 | **`dsh_exec` 零税卸载** | 将脚本指针交由本机解释器直跑（**0 次 AGY 模型调用**），绕开高频 Shell 触发的云端 Stage 2/3 风控审计税 |
 | **433B 纯原文换仓** | 每满 4 轮自动落盘约 **433 字节纯原文快照**并授权新会话直读，**严禁模型改写摘要**，从架构上切断二次幻觉 |
-| **轻量语义兜底 & 内置进度条** | `llm-router.mjs` 在无免费源时自动回退 DSH 默认轻量模型（保留 `denyProviders` 硬锁）；内置 `progress-rules`（默认开启，检测到独立版自动避让） |
+| **路由与公开进度** | 默认纯规则。模型分类与默认供应商回退分别授权。内置 `progress-rules` 默认启用，检测到独立版时避让。 |
+
+## 分别安装与授权
+
+一行命令可选。见[双端独立安装、验收与回滚](docs/install-channels.md)。两个市场的上架和索引彼此独立，当前只验证本地包。安装前请核实来源、目标项目与数据范围。默认仅自动放行本桥查询，创建、发送、取消、执行、审批和原生工具沿用宿主确认。模型分类关闭，启用后可能产生额外费用。
 
 ## 极速一行安装
 
@@ -56,7 +62,7 @@ git clone https://github.com/HaGemi-11233/dsh-agy-bridge.git && node dsh-agy-bri
                    │ • 默认常驻 agy acp（NDJSON JSON-RPC）          │ • stdio MCP → 本机 :47821
                    │ • 300s 热窗增量续接（输入 -91%）               │ • dsh_exec 本地解释器直跑脚本
                    │ • 满 4 轮自动落盘 433B 纯原文快照换仓          │   （0 次 AGY 模型调用、0 风控税）
-                   │ • 异常时无状态回退 agy -p stream-json          │ • 后台会话免审改码 + 晚到回复回收
+                   │ • 异常时无状态回退 agy -p stream-json          │ • 后台会话按授权改码 + 晚到回复回收
 ┌──────────────────▼────────────────────────────────────────────────┴──────────────────┐
 │  原生桌面/IDE 循环（架构设计 · UI 审美 · 代码与安全终审）                            │
 │  插件 ~/.gemini/config/plugins/dsh-agy-bridge/                                       │
@@ -156,7 +162,7 @@ Google AI 订阅中的 Antigravity 额度，是一个让人又爱又恨的东西
 1. **脑力活留前台**：在 AGY 里讨论架构、审视 UI，让 AGY 产出一份只读修改计划或多分块 JSON 契约。
 2. **苦力活甩后台**：
    - 遇到构建、跑全量单测、批量扫日志等复杂 Shell？AGY 写好脚本后把绝对路径传给 **`dsh_exec`**，由本机解释器直跑——**仅发生一次工具调用，彻底绕开高频 `run_command` 触发云端 Stage 2/3 风控审查的卡顿与上下文重刷**。
-   - 遇到多文件繁琐改码？AGY 调 `dsh_create_session` / `dsh_send_message` 派给后台吃白菜价额度的 DSH 闭环执行（工作区内自动免审，跨区沙箱硬拦）。
+   - 遇到多文件繁琐改码？AGY 调 `dsh_create_session` / `dsh_send_message` 派给后台吃白菜价额度的 DSH 闭环执行（工作区内按会话策略审批）。
 
 > **无需手动点名，自动按量分流**：插件启用后内置常驻规则（`rules/AGENTS.md`）——同时满足 `≤ 3 个文件`、`≤ 150 行` 且不含新增模块的顺手小改，AGY 会直接就地改完；一旦跨多文件、新增模块或需要跑复杂脚本/全量门禁，**即使你在对话中只字未提 DSH**，AGY 也会自动唤醒后台运行中的 DSH 接手（若想强制指定，顺嘴补一句「交 DSH 跑」即可）。
 
@@ -180,7 +186,7 @@ Google AI 订阅中的 Antigravity 额度，是一个让人又爱又恨的东西
 | **长会话滚雪球 vs 切新会话瞬间失忆**——聊长了每轮重付十万旧 Token；让小模型总结切仓又必出二次幻觉          | **满 4 轮自动纯原文换仓**：落盘 433B 纯原文快照并自动挂载读取权限，斩断上下文膨胀，0 模型摘要失真                    |
 | **多文件并发修改互相覆盖踩踏**——派多个云端子代理既昂贵，又常因路径大小写或先后依赖把仓库改坏              | **`bridge_plan_chunks` 静态防撞锁**：写盘前拦死同名/大小写/斜杠/父子目录重叠与隐式写后读冲突，自动排波次             |
 | **跨端同步提问超时即作废 / 跑偏卡死只能干等**——阻塞等待一超时答案就丢；后台长任务偏航或停滞只能硬等满 4 分钟 | **10 分钟晚到回复回收 + 双向中断转向 + 卡死早退**：超时补答同回合接回；`agy_steer` / `dsh_cancel_turn` / `interrupt` 随时改向或中止，`dsh_wait` 检测停滞自动早退 |
-| **全自动怕删库泄密，半自动弹窗点到手软**——新建后台会话总掉进「未分组」列表，改一行代码弹一次审批框        | **三级路径自动归组 + 工作区内免审 + 凭据硬黑名单**：区内零弹窗，跨区沙箱拦，`.ssh / .aws / .dsh` 全档位读写双禁      |
+| **如何减少反复确认** | 保留默认项目权限，只让本桥自动处理查询。敏感操作保留宿主审批。 |
 
 ---
 
@@ -230,7 +236,7 @@ node dsh-agy-bridge/scripts/install.mjs --profile=desktop   # 多 profile 时按
 全程**无需执行 `npm install`**（侧边栏面板已预构建随包分发，安装脚本仅使用 Node.js 内置模块）：
 
 - 自动备份并幂等写入 DSH profile 注册项，直接建立免联网目录链接（Windows 用 `junction` 免管理员权限，macOS/Linux 用 `dir` symlink）；
-- 自动备份并合并推荐的 AGY 全局放行与高敏路径拒绝规则，将插件资产拷入 `~/.gemini/config/plugins/dsh-agy-bridge`；
+- 保留 AGY 全局权限，将插件资产拷入 `~/.gemini/config/plugins/dsh-agy-bridge`。
 - 按提示**先重启 DSH → 再重载 Antigravity 窗口**即可完成双端握手。
 
 常用运维与排障命令：
@@ -269,7 +275,7 @@ node scripts/install.mjs --uninstall      # 对称干净卸载（保留 *.bak-* 
 ### 2. 安装并配置 Antigravity 侧插件
 
 ```bash
-node scripts/apply-global-permissions.mjs          # 合并全局工具放行与高敏凭据拒绝规则
+node scripts/apply-global-permissions.mjs --dry-run # 仅预览可选宽权限，日常使用无需合并
 node scripts/sync-installed-agy-plugin.mjs --install # 首次创建插件目录并拷入资产
 ```
 
@@ -332,7 +338,7 @@ node scripts/gate-and-sync.mjs --json  # 一键执行：单测 → 风控扫描 
 | 工具 / Hook                    | 作用说明                                                                                                             |
 |:------------------------------ |:-------------------------------------------------------------------------------------------------------------------- |
 | `dsh_exec`                     | **零税执行器**：将脚本文件（`.mjs`/`.ps1`/`.sh`）交由本机解释器直跑，0 次 AGY 模型调用，带进程树回收与完整错误诊断。 |
-| `dsh_create_session`           | 创建并绑定 DSH 会话：三级路径自动归组（告别「未分组」），默认施加工作区内免审（`workspace-write` + `never`）；支持可选 `runId` / `chunkId` 派发前登记 `RunStore` 基线游标，防快速完成漏收与换仓丢现场。 |
+| `dsh_create_session`           | 创建并绑定 DSH 会话：三级路径自动归组（告别「未分组」），默认 `workspace-write` + `ask`；支持可选 `runId` / `chunkId` 派发前登记 `RunStore` 基线游标，防快速完成漏收与换仓丢现场。 |
 | `dsh_send_message`             | 向指定 DSH 会话发送后续指令（支持 `auto` / `steer` / `queue`）；传 `interrupt: true` 先中止运行中回合再投递（不支持取消时优雅降级为 `steer`）。 |
 | `dsh_cancel_turn`              | 主动中止指定 DSH 会话当前运行中的回合（能力探测宿主 `sessionController.cancel`，不支持时返回 `501 / CANCEL_UNSUPPORTED`）。 |
 | `dsh_context`                  | 按需增量读取 DSH 会话上下文（支持 `sinceSeq` 游标与角色过滤，避免全量拉取撑爆窗口）。                                |
@@ -340,7 +346,7 @@ node scripts/gate-and-sync.mjs --json  # 一键执行：单测 → 风控扫描 
 | `dsh_wait`                     | 等待 DSH 回合完成并取回新增回复，或凭 `ask_*` / `apr_*` 回收晚到答复；支持 `targets` 有界并发批量等待（`mode: "all"`、`POST /bridge/wait-batch`、共享截止时间与断连清理）、`timeoutSec: 0` 立即快照、`runId` / `_timing` 探针，以及 `stallTimeoutSec`（默认 90s，`0` 禁用）卡死早退。 |
 | `dsh_notify`                   | 向 DSH 非阻塞推送里程碑进度或产物路径。                                                                              |
 | `dsh_cli_sessions`             | 驱动 Antigravity 侧边栏「CLI 会话 (DSH)」原生面板，浏览历史、经济性指标与一键引用。                                  |
-| `PreToolUse` / `PreInvocation` | 原生插件 Hook：`PreToolUse` 仅自动放行桥自身 MCP 工具并在 80%/100% 轮次预算前注入 `runId` 落盘与冷切交接提示；`PreInvocation` 在回合间隙无感注入 DSH 转向指令。 |
+| `PreToolUse` / `PreInvocation` | 原生插件 Hook：`PreToolUse` 仅自动放行本桥上下文、等待和会话查询并在 80%/100% 轮次预算前注入 `runId` 落盘与冷切交接提示；`PreInvocation` 在回合间隙无感注入 DSH 转向指令。 |
 
 ---
 

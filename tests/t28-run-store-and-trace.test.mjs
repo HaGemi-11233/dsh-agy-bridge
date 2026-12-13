@@ -56,7 +56,11 @@ function makeHost({ running = false, events = [], cwd = '' } = {}) {
     },
   };
 
-  return { ctx: { sessionController, sessionQuery }, state, calls };
+  return { ctx: { sessionController, sessionQuery,
+    agents: { get: id => ({session:{id}}) },
+    permissionPresets: {names:['workspace-write'], set:()=>true, current:()=> 'workspace-write'},
+    approval: {setPolicy:()=>true},
+  }, state, calls };
 }
 
 /** 毫秒级单测口径：轮询与 stall 下限全部压到毫秒量级。 */
@@ -114,6 +118,7 @@ test('P0-A/1 快速完成：首次 dsh_wait 之前回复已在，凭 runId+chunk
       const created = await postJson(base, headers, '/bridge/create-session', {
         runId: RUN_ID,
         chunkId: CHUNK_ID,
+        conversationId: 'new-conversation',
         prompt: 'do the thing',
         wait: false,
       });

@@ -506,7 +506,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
             type: 'string',
             enum: ['ambiguous', 'always', 'off'],
             description:
-              '路由器 LLM 档位（默认 ambiguous：只有规则拿不准才问；always 无条件问；off 纯规则）。续接会话或已显式锁档时自动按 off 处理。',
+              '路由器 LLM 档位（仅在配置 routerLlm=true 时生效；默认不调用模型）。ambiguous：只有规则拿不准才问；always 无条件问；off 纯规则。续接会话或已显式锁档时自动按 off 处理。',
           },
           engine: { type: 'string', enum: ['auto', 'acp', 'cli'], description: '通道（默认 auto → acp；acp 不支持 jsonSchema/自定义 --settings，流前失败自动回退 cli；cli 为按需短进程）。' },
           mode: { type: 'string', enum: ['accept-edits', 'auto', 'plan'], description: 'CLI 模式（默认 accept-edits）。' },
@@ -514,7 +514,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
           cwd: { type: 'string', description: '工作目录（默认继承当前 DSH 会话）。' },
           files: { type: 'array', items: { type: 'string' }, description: '传入给 AGY 的文件/目录路径列表。' },
           addDirs: { type: 'array', items: { type: 'string' }, description: '额外挂载目录（--add-dir）。' },
-          permissionProfile: { type: 'string', enum: ['collab', 'full', 'workspace', 'bridge-only'], description: '权限档位（默认 collab：跨区只读零弹框 + 受控写入 + 凭据黑名单；full 显式跨区写入；workspace 严格沙箱；bridge-only 仅桥接工具）。' },
+          permissionProfile: { type: 'string', enum: ['collab', 'full', 'workspace', 'bridge-only'], description: '权限档位（默认 workspace：限项目，命令需审批；collab 显式放宽命令与跨区读取；full 显式跨区写入；bridge-only 仅桥接工具）。' },
           maxOutputChars: { type: 'number', description: `返回正文上限（默认 ${defaultMaxOutput}，超长自动落盘）。` },
           timeoutSec: { type: 'number', description: '超时秒数（默认 600）。' },
           title: { type: 'string', description: '桌面可见会话标题。' },
@@ -551,14 +551,14 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
             addDirs: args.addDirs,
             model: args.model,
             quota: cachedQuota,
-            useLlm: config.routerLlm !== false,
+            useLlm: config.routerLlm === true,
             llmMode: skipRouterLlm ? 'off' : args.llmMode || config.routerLlmMode || 'ambiguous',
             llm: resolveLlm(),
             llmClassifier: config.llmClassifier,
             llmRoutes: config.routerLlmRoutes,
             llmProviders: config.routerLlmProviders,
             llmDenyProviders: config.routerLlmDenyProviders,
-            llmAllowDefaultFallback: config.routerLlmAllowDefaultFallback !== false,
+            llmAllowDefaultFallback: config.routerLlmAllowDefaultFallback === true,
             llmTimeoutMs: config.routerLlmTimeoutMs,
           });
 
@@ -634,7 +634,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
             cwd: effectiveCwd || undefined,
             files: rotationHandoff ? [...baseFiles, rotationHandoff.file] : baseFiles,
             addDirs: effectiveAddDirs,
-            permissionProfile: args.permissionProfile || config.permissionProfile || 'collab',
+            permissionProfile: args.permissionProfile || config.permissionProfile || 'workspace',
             timeoutSec: args.timeoutSec,
             title: args.title,
             agyBin: config.agyBin,
@@ -655,7 +655,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
                 toolName: toolCall?.name || toolCall?.title || '',
                 command,
                 targetPaths,
-                permissionProfile: args.permissionProfile || config.permissionProfile || 'collab',
+                permissionProfile: args.permissionProfile || config.permissionProfile || 'workspace',
                 cwd: effectiveCwd || process.cwd(),
                 addDirs: effectiveAddDirs,
                 home: homedir(),
@@ -862,6 +862,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
                 steps: routing.steps,
                 routerSource: routing.routerSource || 'rules',
                 ...(routing.llmRoute ? { llmRoute: routing.llmRoute } : {}),
+                ...(routing.routerLlm ? { routerLlm: routing.routerLlm } : {}),
               },
             },
           };
@@ -875,7 +876,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
       makeTool({
         name: 'agy_route',
         description:
-          '只读外派路由建议：按桥接 §8 分工表与免费 DeepSeekFlash 小上下文语义判断（失败静默回退确定性规则）评估任务该由 DSH 本地做、外派 AGY、还是合并委派，并结合当前 5h/7d 配额给出档位/模型与降档提示。不调用 AGY、不改任何状态。',
+          '只读外派路由建议：按桥接 §8 分工表（默认纯规则、0 外发）评估任务该由 DSH 本地做、外派 AGY、还是合并委派，并结合当前 5h/7d 配额给出档位/模型与降档提示。仅当宿主配置 routerLlm=true 且本次显式 useLlm:true 时才调用一次小上下文语义判断（失败静默回退规则；结果标注供应商、模型、是否回退与外发数据类别）。不调用 AGY、不改任何状态。',
         properties: {
           task: { type: 'string', description: '任务正文（越具体越准）' },
           files: { type: 'array', items: { type: 'string' }, description: '涉及的本地文件（可选）' },
@@ -884,13 +885,13 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
           model: { type: 'string', description: '显式模型（传了则不因低配额降档）' },
           useLlm: {
             type: 'boolean',
-            description: '是否允许调用免费 DeepSeekFlash 模型进行小上下文语义路由判断（默认 true；传 false 仅走确定性规则）',
+            description: '是否请求模型语义路由（默认 false，仅走确定性规则）。仅当宿主配置 routerLlm=true 且此处显式传 true 时才生效；传 false 永远纯规则。',
           },
           llmMode: {
             type: 'string',
             enum: ['ambiguous', 'always', 'off'],
             description:
-              'LLM 档位（默认 ambiguous：仅当规则 confidence != high 时才问 LLM；always 无条件问；off 等同 useLlm:false）',
+              'LLM 档位（仅 useLlm:true 且配置 routerLlm=true 时生效；默认纯规则）。ambiguous：仅当规则 confidence != high 时才问；always 无条件问；off 等同 useLlm:false。',
           },
         },
         required: ['task'],
@@ -908,14 +909,14 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
             hint: args.hint,
             model: args.model,
             quota,
-            useLlm: args.useLlm !== false && config.routerLlm !== false,
+            useLlm: args.useLlm === true && config.routerLlm === true,
             llmMode: args.llmMode || config.routerLlmMode || 'ambiguous',
             llm: resolveLlm(),
             llmClassifier: config.llmClassifier,
             llmRoutes: config.routerLlmRoutes,
             llmProviders: config.routerLlmProviders,
             llmDenyProviders: config.routerLlmDenyProviders,
-            llmAllowDefaultFallback: config.routerLlmAllowDefaultFallback !== false,
+            llmAllowDefaultFallback: config.routerLlmAllowDefaultFallback === true,
             llmTimeoutMs: config.routerLlmTimeoutMs,
           });
           return { text: formatRouteAdvice(routing), data: routing };

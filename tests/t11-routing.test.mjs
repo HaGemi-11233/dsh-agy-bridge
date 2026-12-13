@@ -230,6 +230,7 @@ test('routeTaskAsync: 支持免费 DeepSeekFlash 小上下文判断、failover�
     task: '帮我逐项核查这套 token 存储策略会不会泄露给子进程',
     quota: NORMAL_QUOTA,
     llm: mockLlm,
+    useLlm: true,
   });
   assert.equal(r1.routerSource, 'deepseek-flash');
   assert.equal(r1.llmRoute, 'ustc-llm/deepseek-flash');
@@ -237,16 +238,24 @@ test('routeTaskAsync: 支持免费 DeepSeekFlash 小上下文判断、failover�
   assert.equal(r1.complexity, 'audit');
   assert.equal(r1.model, 'gemini-4-carbon-medium');
   assert.deepEqual(attempted, ['opencode-go/deepseek-v4.1-flash', 'ustc-llm/deepseek-flash']);
+  // 可观测：供应商 / 模型 / 是否回退 / 外发数据类别（只有类别，无原文）
+  assert.equal(r1.routerLlm.enabled, true);
+  assert.equal(r1.routerLlm.provider, 'ustc-llm');
+  assert.equal(r1.routerLlm.model, 'deepseek-flash');
+  assert.equal(r1.routerLlm.fallback, false);
+  assert.deepEqual(r1.routerLlm.sentData.categories, ['task-text']);
 
   // 同任务再次调用命中 LRU 缓存（且低配额确定性降档依然生效）
   const r2 = await routeTaskAsync({
     task: '帮我逐项核查这套 token 存储策略会不会泄露给子进程',
     quota: LOW_QUOTA,
     llm: mockLlm,
+    useLlm: true,
   });
   assert.equal(attempted.length, 2, '应命中缓存不重复发流式请求');
   assert.equal(r2.downgraded, true);
   assert.equal(r2.model, 'gemini-4-hydrogen-medium');
+  assert.equal(r2.routerLlm.reason, 'classified-cache');
 
   // LLM 全部报错时静默回退确定性规则
   clearRouterLlmCache();
@@ -258,12 +267,15 @@ test('routeTaskAsync: 支持免费 DeepSeekFlash 小上下文判断、failover�
     },
   };
   const fallback = await routeTaskAsync({
-    task: '跑一遍 npm test 检查结果',
+    task: '帮我看看这个改动有没有什么隐患',
     quota: NORMAL_QUOTA,
     llm: brokenLlm,
+    useLlm: true,
   });
   assert.equal(fallback.routerSource, 'rules');
   assert.equal(fallback.target, 'dsh');
+  assert.equal(fallback.routerLlm.reason, 'llm-unavailable');
+  assert.deepEqual(fallback.routerLlm.sentData.categories, []);
 });
 
 test('llmMode: 默认 ambiguous 只在高置信度规则拿不准时才问 LLM（热路径 0 网络）', async () => {
@@ -294,13 +306,19 @@ test('llmMode: 默认 ambiguous 只在高置信度规则拿不准时才问 LLM�
     '联网搜索一下这个库的官方文档',
   ];
   for (const task of highConfidenceTasks) {
-    const rt = await routeTaskAsync({ task, quota: NORMAL_QUOTA, llm: countingLlm });
+    const rt = await routeTaskAsync({ task, quota: NORMAL_QUOTA, llm: countingLlm, useLlm: true });
     assert.equal(rt.routerSource, 'rules', `不应调用 LLM: ${task}`);
+    assert.equal(rt.routerLlm.reason, 'high-confidence-rules');
   }
   assert.equal(calls, 0, '高置信度任务必须 0 次 LLM 调用');
 
   // 模糊任务（规则 low）：允许问一次
-  const fuzzy = await routeTaskAsync({ task: '帮我看看这个改动有没有什么隐患', quota: NORMAL_QUOTA, llm: countingLlm });
+  const fuzzy = await routeTaskAsync({
+    task: '帮我看看这个改动有没有什么隐患',
+    quota: NORMAL_QUOTA,
+    llm: countingLlm,
+    useLlm: true,
+  });
   assert.equal(fuzzy.routerSource, 'deepseek-flash');
   assert.equal(calls, 1);
 
@@ -310,6 +328,7 @@ test('llmMode: 默认 ambiguous 只在高置信度规则拿不准时才问 LLM�
     quota: NORMAL_QUOTA,
     llm: countingLlm,
     llmMode: 'always',
+    useLlm: true,
   });
   assert.equal(forced.routerSource, 'deepseek-flash');
   assert.equal(calls, 2);
@@ -320,8 +339,10 @@ test('llmMode: 默认 ambiguous 只在高置信度规则拿不准时才问 LLM�
     quota: NORMAL_QUOTA,
     llm: countingLlm,
     llmMode: 'off',
+    useLlm: true,
   });
   assert.equal(off.routerSource, 'rules');
+  assert.equal(off.routerLlm.reason, 'mode-off');
   assert.equal(calls, 2, 'off 档不得再发请求');
 
   assert.equal(normalizeLlmMode('ALWAYS'), 'always');
@@ -379,7 +400,7 @@ test('routeTask: 联网检索/抓网页归 DSH；与复杂推理复合时走 dsh
   assert.deepEqual(combined.steps, ['dsh', 'agy']);
 });
 
-test('resolveFlashRoutes: 普通用户无免费额度时回退 DSH 默认轻量模型（allowDefaultFallback 默认开）', async () => {
+test('resolveFlashRoutes: 默认不探测可能收费的默认 provider；显式 allowDefaultFallback:true 才回退', async () => {
   clearRouterLlmCache();
   const probed = [];
   const llm = {
@@ -398,9 +419,20 @@ test('resolveFlashRoutes: 普通用户无免费额度时回退 DSH 默认轻量�
     },
   };
 
-  const routes = await resolveFlashRoutes(llm);
+  // 默认（未显式开启兜底）：绝不探测 DSH 默认 provider，退回声明的免费首选
+  const byDefault = await resolveFlashRoutes(llm);
+  assert.ok(!probed.includes('listProviders'), '默认不得探测 DSH 已配置的 provider');
+  assert.deepEqual(byDefault, [
+    { provider: 'opencode-go', model: 'deepseek-v4.1-flash' },
+    { provider: 'ustc-llm', model: 'deepseek-flash' },
+    { provider: 'ustc-llm-borrow', model: 'deepseek-flash' },
+  ]);
+
+  // 只有显式 allowDefaultFallback:true 才允许回退 DSH 已配置的轻量模型
+  clearRouterLlmCache();
+  const routes = await resolveFlashRoutes(llm, null, { allowDefaultFallback: true });
   assert.deepEqual(routes, [{ provider: 'deepseek-official', model: 'deepseek-chat', fallback: true }]);
-  assert.ok(probed.includes('deepseek-official'), '应探测 DSH 已配置的 provider');
+  assert.ok(probed.includes('deepseek-official'), '显式开启后才应探测 DSH 已配置的 provider');
   assert.ok(!routes.some((r) => /pro|reason/i.test(r.model)), '兜底必须避开 pro/reasoner 高价慢模型');
 });
 
@@ -481,10 +513,16 @@ test('routeTaskAsync: 首选调用全部失败后兜底 DSH 默认轻量模型',
     task: '帮我看看这个改动有没有什么隐患',
     quota: NORMAL_QUOTA,
     llm,
+    useLlm: true,
+    llmAllowDefaultFallback: true,
   });
   assert.equal(routed.routerSource, 'deepseek-flash');
   assert.equal(routed.llmRoute, 'deepseek-official/deepseek-chat');
   assert.deepEqual(attempted, ['opencode-go/deepseek-v4.1-flash', 'deepseek-official/deepseek-chat']);
+  // 回退必须显式可见：供应商/模型/是否回退，便于判断费用与数据去向
+  assert.equal(routed.routerLlm.provider, 'deepseek-official');
+  assert.equal(routed.routerLlm.model, 'deepseek-chat');
+  assert.equal(routed.routerLlm.fallback, true);
 });
 
 test('routeTaskAsync: llmAllowDefaultFallback:false 时不再兜底，失败静默回退规则', async () => {
@@ -509,6 +547,7 @@ test('routeTaskAsync: llmAllowDefaultFallback:false 时不再兜底，失败静�
     task: '帮我看看这个改动有没有什么隐患',
     quota: NORMAL_QUOTA,
     llm,
+    useLlm: true,
     llmAllowDefaultFallback: false,
   });
   assert.equal(routed.routerSource, 'rules');
@@ -537,9 +576,159 @@ test('routeTaskAsync: 显式 llmDenyProviders 下调用失败不触发兜底', a
     task: '帮我看看这个改动有没有什么隐患',
     quota: NORMAL_QUOTA,
     llm,
+    useLlm: true,
     llmProviders: ['opencode-go'],
     llmDenyProviders: ['ustc-llm'],
   });
   assert.equal(routed.routerSource, 'rules');
   assert.equal(probed, false);
+});
+
+test('默认纯规则：不传 useLlm 时 0 网络，routerLlm 关闭且无外发数据', async () => {
+  clearRouterLlmCache();
+  let modelCalls = 0;
+  let providerProbes = 0;
+  const llm = {
+    async listProviders() {
+      providerProbes += 1;
+      return [{ id: 'deepseek-official' }];
+    },
+    async listModels() {
+      modelCalls += 1;
+      return [{ id: 'deepseek-flash' }];
+    },
+    stream() {
+      modelCalls += 1;
+      return (async function* () {
+        yield { type: 'text-delta', index: 0, text: '{"target":"agy"}' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      })();
+    },
+  };
+
+  const routed = await routeTaskAsync({ task: '帮我看看这个改动有没有什么隐患', quota: NORMAL_QUOTA, llm });
+  assert.equal(routed.routerSource, 'rules');
+  assert.equal(modelCalls, 0, '默认纯规则不得发模型请求');
+  assert.equal(providerProbes, 0, '默认不得探测 provider');
+  assert.equal(routed.routerLlm.enabled, false);
+  assert.equal(routed.routerLlm.reason, 'llm-disabled');
+  assert.deepEqual(routed.routerLlm.sentData.categories, []);
+  assert.match(formatRouteAdvice(routed), /纯规则，未调用模型、0 外发/);
+
+  // 即使 useLlm:true，未显式允许兜底时也绝不探测可能收费的默认 provider
+  clearRouterLlmCache();
+  const noFallbackLlm = {
+    async listProviders() {
+      providerProbes += 1;
+      return [{ id: 'deepseek-official' }];
+    },
+    async listModels() {
+      modelCalls += 1;
+      return [];
+    },
+    stream() {
+      modelCalls += 1;
+      return (async function* () {
+        throw new Error('network down');
+      })();
+    },
+  };
+  const noFallback = await routeTaskAsync({
+    task: '帮我看看这个改动有没有什么隐患',
+    quota: NORMAL_QUOTA,
+    llm: noFallbackLlm,
+    useLlm: true,
+  });
+  assert.equal(noFallback.routerSource, 'rules');
+  assert.equal(providerProbes, 0, '默认不得回退可能收费的默认 provider');
+  assert.equal(noFallback.routerLlm.reason, 'llm-unavailable');
+});
+
+test('显式 denyProviders 是硬限制：显式 routes 与放开兜底都绕不过', async () => {
+  clearRouterLlmCache();
+  const llm = {
+    async listProviders() {
+      return [{ id: 'deepseek-official' }];
+    },
+    async listModels() {
+      return [{ id: 'deepseek-flash' }];
+    },
+    stream() {
+      throw new Error('denied provider must never be called');
+    },
+  };
+
+  // 显式 routes 命中 deny -> 返回空，绝不下发
+  const deniedRoutes = await resolveFlashRoutes(
+    llm,
+    [{ provider: 'deepseek-official', model: 'deepseek-flash' }],
+    { denyProviders: ['deepseek-official'], allowDefaultFallback: true },
+  );
+  assert.deepEqual(deniedRoutes, []);
+
+  // 显式 deny + 放开兜底 -> 仍不探测、不调用被 deny 的 provider
+  clearRouterLlmCache();
+  let probed = false;
+  const probingLlm = {
+    async listProviders() {
+      probed = true;
+      return [{ id: 'deepseek-official' }];
+    },
+    async listModels() {
+      return [];
+    },
+    stream() {
+      throw new Error('must not be called');
+    },
+  };
+  const routed = await routeTaskAsync({
+    task: '帮我看看这个改动有没有什么隐患',
+    quota: NORMAL_QUOTA,
+    llm: probingLlm,
+    useLlm: true,
+    llmAllowDefaultFallback: true,
+    llmDenyProviders: ['deepseek-official'],
+  });
+  assert.equal(routed.routerSource, 'rules');
+  assert.equal(probed, false, '显式 deny 下不得探测默认 provider');
+});
+
+test('路由结果可观测：供应商/模型/是否回退/外发数据类别，且不泄露任务原文', async () => {
+  clearRouterLlmCache();
+  const SECRET = '绝密原文_token_9f3b';
+  const llm = {
+    async listModels(provider) {
+      return provider === 'opencode-go' ? [{ id: 'deepseek-v4.1-flash' }] : [{ id: 'deepseek-flash' }];
+    },
+    stream() {
+      return (async function* () {
+        yield {
+          type: 'text-delta',
+          index: 0,
+          text: '{"target":"agy","complexity":"medium","confidence":"high","steps":["agy"],"reason":"视觉评估"}',
+        };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      })();
+    },
+  };
+  const routed = await routeTaskAsync({
+    task: `${SECRET} 帮我看看这个卡片入场缓动曲线柔不柔和`,
+    files: ['src/Card.vue', 'src/theme.css'],
+    quota: NORMAL_QUOTA,
+    llm,
+    useLlm: true,
+  });
+
+  assert.equal(routed.routerSource, 'deepseek-flash');
+  assert.equal(routed.routerLlm.enabled, true);
+  assert.equal(routed.routerLlm.provider, 'opencode-go');
+  assert.equal(routed.routerLlm.model, 'deepseek-v4.1-flash');
+  assert.equal(routed.routerLlm.fallback, false);
+  assert.deepEqual(routed.routerLlm.sentData.categories, ['task-text', 'file-names', 'file-count']);
+  assert.ok(routed.routerLlm.sentData.chars > 0);
+  // 只回传类别/规模，绝不回显任务原文
+  assert.ok(!JSON.stringify(routed.routerLlm).includes(SECRET), '路由元数据不得泄露任务原文');
+  const advice = formatRouteAdvice(routed);
+  assert.match(advice, /路由器: opencode-go\/deepseek-v4\.1-flash（回退=否；外发数据=task-text, file-names, file-count/);
+  assert.ok(!advice.includes(SECRET));
 });

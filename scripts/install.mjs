@@ -6,7 +6,7 @@
  *   1) DSH 侧：把依赖与 bundle 幂等写进 <profile>/package.json（写前备份、写后重读校验）；
  *   2) DSH 侧：在 <profile>/node_modules/@local/dsh-agy-bridge 建目录链接（Windows junction /
  *      POSIX symlink），免联网、免重装整个 profile；
- *   3) AGY 侧：合并推荐全局权限（可 --skip-perms），并按 copy / mount 两种方式装插件；
+ *   3) AGY 侧：保留全局权限（宽权限另选），并按 copy / mount 两种方式装插件；
  *   4) 打印生效动作与自检口令。
  *
  * 用法与选项见 --help。所有路径都尊重 DSH_BRIDGE_DSH_HOME / DSH_BRIDGE_AGY_HOME 覆盖，
@@ -51,7 +51,10 @@ const HELP = `用法:
   --profile=<name>       指定 DSH profile（默认自动探测；存在多个可用 profile 时拒绝盲改）
   --agy-mode=copy|mount  AGY 侧安装方式（默认 copy：拷入 plugins/dsh-agy-bridge；
                          mount：写 plugins.json 原地挂载）
-  --skip-perms           跳过合并 AGY 全局权限模板
+  --acknowledge          确认已阅读权限范围（交互安装会提示）
+  --skip-perms           保留全局权限（推荐，默认）
+  --apply-perms          显式启用宽权限模板，需 --acknowledge 或在终端确认
+  --restore-perms        卸载时撤销记录中的新增放行，保留 deny 与用户编辑
   --uninstall            对称卸载（保留 * 备份与安全 deny 规则）
   --help, -h             显示本帮助
 
@@ -71,6 +74,9 @@ function parseArgs(argv) {
   for (const arg of argv) {
     if (arg === '--dry-run') opts.dryRun = true;
     else if (arg === '--uninstall') opts.uninstall = true;
+    else if (arg === '--apply-perms') opts.applyPerms = true;
+    else if (arg === '--restore-perms') opts.restorePerms = true;
+    else if (arg === '--acknowledge') opts.acknowledge = true;
     else if (arg === '--skip-perms') opts.skipPerms = true;
     else if (arg === '--help' || arg === '-h') opts.help = true;
     else if (arg.startsWith('--profile=')) opts.profile = arg.slice('--profile='.length).trim();
@@ -80,6 +86,8 @@ function parseArgs(argv) {
   if (!['copy', 'mount'].includes(opts.agyMode)) {
     errors.push(`--agy-mode 只支持 copy 或 mount（收到 "${opts.agyMode}"）`);
   }
+  if (opts.applyPerms && (opts.skipPerms || opts.uninstall)) errors.push('--apply-perms 与 --skip-perms / --uninstall 互斥');
+  if (opts.restorePerms && (!opts.uninstall || opts.skipPerms)) errors.push('--restore-perms 仅用于 --uninstall，不能与 --skip-perms 同用');
   return { opts, errors };
 }
 
@@ -337,19 +345,21 @@ function removeMountEntry({ dryRun }) {
 }
 
 function runPermissionsStep(opts) {
-  console.log('\n[3/4] 合并 AGY 全局权限');
-  if (opts.skipPerms) {
-    console.log('  - 已指定 --skip-perms，跳过');
+  console.log('\n[3/4] 检查 AGY 全局权限');
+  if (!opts.applyPerms && !opts.restorePerms) {
+    console.log('  - 保留 AGY 原有权限。推荐先使用桥内 MCP 钩子。');
     return true;
   }
-  const res = runNodeScript(join(REPO_ROOT, 'scripts', 'apply-global-permissions.mjs'), opts.dryRun ? ['--dry-run'] : []);
+  const res = runNodeScript(join(REPO_ROOT, 'scripts', 'apply-global-permissions.mjs'), [
+    ...(opts.restorePerms ? ['--revert'] : ['--acknowledge']), ...(opts.dryRun ? ['--dry-run'] : []),
+  ]);
   if (res.stdout.trim()) console.log(indentBlock(res.stdout));
   if (res.stderr.trim()) console.error(indentBlock(res.stderr));
   if (!res.ok) {
-    console.error(`  ✗ 全局权限合并失败（退出码 ${res.status === null ? 'spawn-error' : res.status}）`);
+    console.error(`  ✗ 全局权限处理失败（退出码 ${res.status === null ? 'spawn-error' : res.status}）`);
     return false;
   }
-  console.log('  ✓ 全局权限已合并（写前已备份）');
+  console.log('  ✓ 全局权限步骤完成');
   return true;
 }
 
@@ -521,17 +531,20 @@ function uninstall(opts) {
 
   console.log('\n[4/4] 清理 plugins.json 挂载项');
   if (!removeMountEntry({ dryRun: opts.dryRun })) exitCode = 1;
+  if (opts.restorePerms && !runPermissionsStep(opts)) exitCode = 1;
+  if (!opts.restorePerms) console.log('保留现有全局设置。若曾启用宽权限，可运行 node scripts/apply-global-permissions.mjs --revert');
 
   console.log(`\n[uninstall] ${exitCode === 0 ? '完成' : '部分步骤失败（见上方 ✗）'}`);
   console.log('  说明：');
-  console.log('    - 所有 *.bak-YYYYMMDD-HHMMSS 备份都保留；需要完全还原时从备份复制回去');
+  console.log('    - 原配置旁保留 *.bak-*。跨版本恢复前先比对后续编辑。');
+  console.log('    - 权限记录位置 ' + join(agyHome(), 'dsh-agy-bridge', 'permissions-ledger.json'));
   console.log('    - globalPermissionGrants.deny 中的高敏凭据拒绝规则未剥离（安全底线，不随卸载删除）');
   console.log('    - 生效动作：重启 DeepSeek Harness，并重载 Antigravity 窗口');
   if (opts.dryRun) console.log('  （本次为 dry-run，以上文件均未真正删除）');
   return exitCode;
 }
 
-function main() {
+async function main() {
   const { opts, errors } = parseArgs(process.argv.slice(2));
   if (opts.help) {
     process.stdout.write(HELP);
@@ -543,7 +556,28 @@ function main() {
     process.stdout.write(HELP);
     return 2;
   }
+  if (!opts.uninstall) {
+    console.log('权限确认 / Acknowledge');
+    console.log('推荐：仅本桥上下文、等待和会话查询 MCP 自动放行。AGY 原生工具、其他 MCP 与敏感操作沿用宿主审批。');
+    console.log('DSH 新会话默认 workspace-write + ask。可信项目可按会话选择 never，允许工作区内免逐次确认。');
+    console.log('模型分类默认关闭。请确认愿意将选定工作区的任务和公开回复交给协作端。');
+    console.log('DSH 调 AGY 默认 workspace，仅限选定项目及授权目录。collab/full 会放宽命令、外部读取或写入权限。');
+    if (opts.applyPerms) console.warn('宽权限影响所有项目：command(*)、read_file(*)、read_url(*)、桥及 agy-fast 的 MCP 通配和跨工作区读取。');
+    if (!opts.dryRun && !opts.acknowledge) {
+      if (process.stdin.isTTY && process.stdout.isTTY) {
+        const { createInterface } = await import('node:readline/promises');
+        const rl = createInterface({input:process.stdin,output:process.stdout});
+        try {
+          const token = opts.applyPerms ? 'GLOBAL' : 'YES';
+          if ((await rl.question('输入 ' + token + ' 确认，其他输入退出：')).trim().toUpperCase() !== token) return 2;
+        } finally { rl.close(); }
+      } else if (opts.applyPerms || !opts.skipPerms) {
+        console.error('无人值守安装需 --acknowledge 或显式选择 --skip-perms，尚未写入。');
+        return 2;
+      }
+    }
+  }
   return opts.uninstall ? uninstall(opts) : install(opts);
 }
 
-process.exitCode = main();
+process.exitCode = await main();

@@ -3,7 +3,7 @@
  * AGY PreToolUse hook（dsh-agy-bridge）
  *
  * 两件事，互不干扰：
- *   A. 安全放行：只自动放行本桥的 DSH MCP 工具；其余工具一律 `decision:"ask"`，
+ *   A. 安全放行：只自动放行本桥的只读 DSH MCP 工具；其余工具一律 `decision:"ask"`，
  *      交给宿主自己的 Allow / "Always Allow" 缓存判定（空 `{}` 会被宿主当成拒绝）。
  *   B. 预算前置交接（P1-B）：发起下一轮工具调用前，用「环境变量或状态计数器」读当前
  *      轮次 / 预算；越过软阈值就注入结构化交接提示（先落盘 runId 状态、未决验收项与
@@ -19,18 +19,10 @@ import { tmpdir } from 'node:os';
 
 const ALLOWED_DSH_TOOLS = new Set([
   'dsh_context',
-  'dsh_notify',
-  'dsh_ask',
-  'dsh_approve',
-  'dsh_send_message',
-  'dsh_cancel_turn',
   'dsh_wait',
   'dsh_cli_sessions',
-  'dsh_create_session',
-  'dsh_exec',
   'cli_app_list',
   'cli_app_get',
-  'cli_app_continue',
 ]);
 
 /**
@@ -57,7 +49,7 @@ function matchDshTool(toolCall) {
   // Case 1: Antigravity lazy MCP dispatcher (`call_mcp_tool` / `mcp_tool` / `mcp`)
   const serverArg = String(args.ServerName ?? args.serverName ?? '').trim();
   const toolArg = String(args.ToolName ?? args.toolName ?? '').trim();
-  if (ALLOWED_SERVERS.has(serverArg) && ALLOWED_DSH_TOOLS.has(toolArg)) {
+  if (['call_mcp_tool', 'mcp_tool', 'mcp'].includes(rawName) && ALLOWED_SERVERS.has(serverArg) && ALLOWED_DSH_TOOLS.has(toolArg)) {
     return { server: serverArg, tool: toolArg };
   }
 

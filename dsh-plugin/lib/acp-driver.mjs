@@ -694,7 +694,7 @@ export class AcpClient {
       mode = '',
       // Accepted for API parity with runViaCli; ACP negotiates permissions through
       // `session/request_permission`, not through a profile argument.
-      permissionProfile = 'collab',
+      permissionProfile = 'workspace',
       preserveSessionModel = false,
       timeoutMs = 600_000,
       onEvent,
@@ -1177,7 +1177,7 @@ export async function runViaAcp(opts = {}) {
     conversationId: opts.conversationId || '',
     model: opts.model || '',
     mode: opts.mode || '',
-    permissionProfile: opts.permissionProfile || 'collab',
+    permissionProfile: opts.permissionProfile || 'workspace',
     preserveSessionModel: opts.preserveSessionModel === true,
     timeoutMs:
       Number.isFinite(timeoutSec) && timeoutSec > 0 ? timeoutSec * 1000 : opts.timeoutMs ?? 600_000,

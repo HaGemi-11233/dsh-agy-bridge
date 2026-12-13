@@ -19,7 +19,7 @@ export const BRIDGE_TOOL_NAMES = [
   'dsh_create_session',
 ];
 
-export const DEFAULT_PERMISSION_PROFILE = 'collab';
+export const DEFAULT_PERMISSION_PROFILE = 'workspace';
 export const PERMISSION_PROFILES = ['collab', 'full', 'workspace', 'bridge-only'];
 export const DEFAULT_AGY_OUTPUT_DIR = join(homedir(), '.dsh', 'agy-outputs');
 
@@ -71,12 +71,9 @@ const BASE_PERMISSION_ALLOW = [
   'mcp(agy-fast_fast/*)',
 ];
 
-const WORKSPACE_PERMISSION_ALLOW = [
-  'command(*)',
-  'read_url(*)',
-  ...BRIDGE_MCP_ALLOW,
-  'mcp(agy-fast_fast/*)',
-];
+const READ_TOOLS = ['dsh_context', 'dsh_wait', 'dsh_cli_sessions'];
+const WORKSPACE_PERMISSION_ALLOW = ['dsh-agy-bridge_dsh', 'dsh-bridge_dsh'].flatMap(server =>
+  READ_TOOLS.map(tool => 'mcp(' + server + '/' + tool + ')'));
 
 /**
  * Windows 下 AGY 权限引擎先剥盘符再匹配，规则里带 `C:` 会静默失效。
@@ -203,21 +200,9 @@ export function buildCliPermissionArgs(
   const deny = buildPermissionDenyRules();
 
   let settingsObj;
-  if (profile === 'bridge-only') {
+  if (profile === 'bridge-only' || profile === 'workspace') {
     settingsObj = {
-      permissions: {
-        allow: [
-          ...BRIDGE_TOOL_NAMES.map((t) => `mcp(dsh-agy-bridge_dsh/${t})`),
-          ...BRIDGE_TOOL_NAMES.map((t) => `mcp(dsh-bridge_dsh/${t})`),
-        ],
-        deny,
-      },
-    };
-  } else if (profile === 'workspace') {
-    settingsObj = {
-      toolPermission: 'always-proceed',
       allowNonWorkspaceAccess: false,
-      artifactReviewPolicy: 'always-proceed',
       permissions: { allow: [...WORKSPACE_PERMISSION_ALLOW], deny },
     };
   } else {
@@ -242,7 +227,7 @@ export function bridgePermissionArgs(
   return buildCliPermissionArgs(extraArgs, enabled, permissionProfile, options);
 }
 
-const MCP_BRIDGE_MARKERS = ['dsh-agy-bridge_dsh', 'dsh-bridge_dsh', 'agy-fast_fast'];
+
 const READ_TOOL_RE = /^(read|read_file|list|list_dir|glob|grep|search)/i;
 const WRITE_TOOL_RE = /^(write|write_file|edit|create|delete|remove|move|rename|mkdir)/i;
 const COMMAND_TOOL_RE = /^(run_command|command|shell|terminal|exec)/i;
@@ -348,7 +333,8 @@ export function evaluateAcpPermission({
   }
 
   // 2. MCP 工具：桥接白名单放行，其余 MCP 一律问人。
-  if (MCP_BRIDGE_MARKERS.some((marker) => name.includes(marker))) {
+  if (WORKSPACE_PERMISSION_ALLOW.includes(name) ||
+      /^mcp_+(?:dsh-agy-bridge_dsh|dsh-bridge_dsh)_+(?:dsh_context|dsh_wait|dsh_cli_sessions)$/.test(name)) {
     return { decision: 'allow', reason: '桥接 MCP 白名单工具' };
   }
   if (/^mcp/i.test(name)) {

@@ -8,6 +8,7 @@
     "sync:agy": "node scripts/sync-installed-agy-plugin.mjs",
     "apply:agy-perms": "node scripts/apply-global-permissions.mjs",
     "risk:scan": "node scripts/scan-agy-risk-control.mjs",
+    "upgrade:tri": "node scripts/upgrade-to-tri.mjs",
     "install:bridge": "node scripts/install.mjs",
     "uninstall:bridge": "node scripts/install.mjs --uninstall",
     "doctor": "node scripts/doctor.mjs",

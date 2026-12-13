@@ -225,14 +225,14 @@ test('BridgeServer P0 context filtering, incremental mode, subagent filter, and 
   }
 });
 
-test('/bridge/cli/run 默认权限档：未传 collab，显式档位保留', () => {
-  assert.equal(DEFAULT_CLI_RUN_PERMISSION_PROFILE, 'collab');
-  assert.equal(resolveCliRunPermissionProfile(undefined), 'collab');
-  assert.equal(resolveCliRunPermissionProfile({}), 'collab');
-  assert.equal(resolveCliRunPermissionProfile({ permissionProfile: '  ' }), 'collab');
+test('/bridge/cli/run 默认权限档：未传 workspace，显式档位保留', () => {
+  assert.equal(DEFAULT_CLI_RUN_PERMISSION_PROFILE, 'workspace');
+  assert.equal(resolveCliRunPermissionProfile(undefined), 'workspace');
+  assert.equal(resolveCliRunPermissionProfile({}), 'workspace');
+  assert.equal(resolveCliRunPermissionProfile({ permissionProfile: '  ' }), 'workspace');
   assert.equal(resolveCliRunPermissionProfile({ permissionProfile: 'full' }), 'full');
   assert.equal(resolveCliRunPermissionProfile({ permissionProfile: 'workspace' }), 'workspace');
-  assert.equal(resolveCliRunPermissionProfile({ permissionProfile: 'evil' }), 'collab');
+  assert.equal(resolveCliRunPermissionProfile({ permissionProfile: 'evil' }), 'workspace');
 });
 
 test('/bridge/exec：放行只读命令并返回文本，破坏性命令返回 400', async () => {

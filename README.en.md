@@ -28,8 +28,16 @@ Both sides keep their full native agent loops—sustaining all-day heavy refacto
 |:--|:--|
 | **Single-account peer-to-peer dual master** | Either side can lead: DSH invokes `agy_run` for architecture and reviews; AGY uses **10 native MCP tools** to offload heavy execution to DSH and pulls raw results back with a single `@[Quote]` click |
 | **`dsh_exec` zero-tax offloading** | Script pointers execute directly on the local interpreter (**0 AGY model calls**), bypassing the cloud Stage 2/3 audit tax triggered by repeated shell calls |
-| **Lightweight Router Fallback & Built-in `progress-rules`** | `llm-router.mjs` auto-falls back to DSH's default lightweight/flash model when free providers are unavailable (respecting `denyProviders`); built-in `progress-rules` enabled by default with automatic standalone-plugin coexistence detection |
+| **Routing and public progress** | Rules only by default. Model classification and provider fallback require separate opt-ins. Built-in progress rules defer to the standalone plugin. |
 | **433B verbatim rotation** | Every 4 turns, the bridge persists a **~433-byte verbatim snapshot** and mounts it for the fresh session—**model-written summaries are forbidden**, cutting off secondary hallucination by design |
+
+## Separate installation and consent
+
+The installer is optional. Use the [DSH index](https://deepseek-harness.github.io/deepseek-harness/guide/plugin-market) with a pinned commit and path `dsh-plugin` once listed. For [AGY](https://antigravity.google/docs/plugins/), select the extracted plugin directory containing `plugin.json`. Match versions on the same computer and user account. Restart DSH, reload AGY and check `dsh_context`. Only local packages have been verified. Neither marketplace listing is implied.
+
+Review the project, data sent to the peer and write access before delegation. The installer asks for YES. For unattended use, pass `--acknowledge`. Global permissions are preserved. Keep DSH on `workspace-write` plus `ask`, and AGY on the `workspace` profile. Only bridge queries are preapproved. Native tools, other MCP servers and sensitive calls follow host policy. The optional `--apply-perms` requires GLOBAL or `--acknowledge` and grants broad commands, reads, URLs and MCP access across projects. Use `--uninstall --restore-perms` to remove recorded additions while retaining denies and backups.
+
+`routerLlm=true` enables model classification of task excerpts, sample filenames and counts. The advice tool also requires `useLlm:true`. `routerLlmAllowDefaultFallback=true` separately permits a fallback provider. Both may incur fees. AGY wait defaults to 120 seconds, capped at 150. Running previews expose up to 512 public text units. Check deliverables after the turn stops.
 
 ## One-Line Install
 
@@ -156,7 +164,7 @@ No need to change your muscle memory after installing — whether you primarily 
 1. **Keep brainwork in the foreground**: discuss architecture and review UI inside AGY, having AGY produce a read-only modification plan or a multi-chunk JSON contract.
 2. **Offload heavy lifting to the background**:
    - Facing builds, full unit-test suites, or bulk log scans? AGY writes a script and passes its absolute path to **`dsh_exec`**, executed directly by the local interpreter — **a single tool call that completely bypasses the latency and full-context replay of cloud Stage 2/3 risk audits triggered by repeated `run_command` calls**.
-   - Facing tedious multi-file edits? AGY calls `dsh_create_session` / `dsh_send_message` to delegate closed-loop execution to low-cost background DSH (auto-approved inside the workspace, hard-sandboxed outside it).
+   - Facing tedious multi-file edits? AGY calls `dsh_create_session` / `dsh_send_message` to delegate closed-loop execution to low-cost background DSH (subject to workspace approval, hard-sandboxed outside it).
 
 > **Zero-prompt automatic volume routing**: Once enabled, the built-in always-on rule (`rules/AGENTS.md`) handles small quick edits meeting `≤ 3 files`, `≤ 150 lines`, and `no new modules` directly in place; as soon as a task spans more files, adds new modules, or needs complex scripts / full test gates, **AGY automatically wakes background DSH to take over even if you never mention DSH in chat** (to force delegation explicitly, just add *"run via DSH"*).
 
@@ -180,7 +188,7 @@ If you have hit any of these walls during heavy coding sessions, here is why eac
 | **Long-session token snowball vs. fresh-session amnesia**—long chats replay 100k+ stale tokens per turn, while asking a small model to summarize before switching causes secondary hallucination | **Automatic verbatim workspace rotation every 4 turns**: writes a 433B raw-text snapshot and auto-mounts read access—cutting off context bloat with 0 model-summary distortion |
 | **Parallel multi-file edits overwrite each other**—spawning cloud sub-agents is both expensive and prone to breaking repos over path casing or unspoken ordering dependencies | **`bridge_plan_chunks` static anti-collision lock**: catches exact, case-insensitive, slash/backslash, parent/child directory overlaps, and implicit read-after-write hazards before disk writes, scheduling clean waves |
 | **Blocking asks expire into thin air / drifting or stalled runs waste minutes**—once a wait times out the answer is lost; stalled or off-track runs leave you waiting out the full timeout | **10-minute late-reply recovery + bilateral cancel/steer + stall early-exit**: late answers reclaim in-turn; `agy_steer` / `dsh_cancel_turn` / `interrupt` redirect or abort on demand, and `dsh_wait` exits early on stalls |
-| **Full-auto risks wiping secrets; semi-auto buries you in approval popups**—new background sessions land in "Ungrouped", and every edited line triggers another confirmation dialog | **3-tier path auto-grouping + in-workspace auto-approval + hard credential denylist**: zero popups inside the workspace, sandbox blocks outside, and `.ssh / .aws / .dsh` read/write-denied in every profile |
+| **Fewer approval prompts** | Keep project boundaries and approve only routine bridge queries automatically. |
 
 ---
 
@@ -230,7 +238,7 @@ node dsh-agy-bridge/scripts/install.mjs   # if multiple DSH profiles exist local
 **No `npm install` is needed at any point** (the sidebar UI panel ships prebuilt, and every installer script uses Node.js built-in modules only):
 
 - Automatically backs up and idempotently updates your DSH profile registration, creating an offline directory link directly (`junction` on Windows without admin privileges, `dir` symlink on macOS/Linux);
-- Automatically backs up and merges recommended AGY global allow rules and high-sensitivity path deny rules, copying plugin assets into `~/.gemini/config/plugins/dsh-agy-bridge`;
+- Preserve global AGY settings and copy assets into `~/.gemini/config/plugins/dsh-agy-bridge`.
 - Follow the prompt to **restart DSH first → then reload your Antigravity window** to complete the bilateral handshake.
 
 Common maintenance & troubleshooting commands:
@@ -269,7 +277,7 @@ Create a directory link at `<profile>/node_modules/@local/dsh-agy-bridge` pointi
 ### 2. Install and Configure the Antigravity-Side Plugin
 
 ```bash
-node scripts/apply-global-permissions.mjs            # merge global tool allow rules & sensitive credential deny rules
+node scripts/apply-global-permissions.mjs --dry-run   # optional broad grants, preview only
 node scripts/sync-installed-agy-plugin.mjs --install # create plugin directory on first run and copy assets
 ```
 
@@ -332,7 +340,7 @@ All figures below were recorded on the author's machine (2026-12-04) using a sin
 | Tool / Hook                    | Description                                                                                                                                                                            |
 |:------------------------------ |:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `dsh_exec`                     | **Zero-tax runner**: executes script files (`.mjs`/`.ps1`/`.sh`) directly via the local interpreter with 0 AGY model calls, full process-tree cleanup, and complete error diagnostics. |
-| `dsh_create_session`           | Create and bind a DSH session: 3-tier path auto-grouping (no more "Ungrouped" clutter), defaulting to in-workspace auto-approval (`workspace-write` + `never`); supports optional `runId` / `chunkId` to record pre-dispatch `RunStore` baselines for lossless recovery across rotations. |
+| `dsh_create_session`           | Create and bind a DSH session: 3-tier path auto-grouping (no more "Ungrouped" clutter), defaulting to `workspace-write` + `ask`; supports optional `runId` / `chunkId` to record pre-dispatch `RunStore` baselines for lossless recovery across rotations. |
 | `dsh_send_message`             | Send follow-up instructions into a target DSH session (`auto` / `steer` / `queue`); pass `interrupt: true` to cancel an active turn first (gracefully falls back to `steer` if host cancel is unsupported). |
 | `dsh_cancel_turn`              | Cancel the currently running turn in a target DSH session (probes host `sessionController.cancel`; returns `501 / CANCEL_UNSUPPORTED` when unavailable).                               |
 | `dsh_context`                  | Incrementally inspect DSH session context on demand (supports `sinceSeq` cursors and role filters to avoid context-window bloat).                                                      |
@@ -340,7 +348,7 @@ All figures below were recorded on the author's machine (2026-12-04) using a sin
 | `dsh_wait`                     | Wait for a DSH turn to finish and fetch replies directly, or reclaim timed-out late replies by `ask_*` / `apr_*` ID; supports bounded batch waits via `targets` (`mode: "all"`, `POST /bridge/wait-batch`, shared deadline & disconnect cleanup), `timeoutSec: 0` instant snapshots, `runId` / `_timing` traces, and `stallTimeoutSec` (default `90`, `0` disables) stall early-exit. |
 | `dsh_notify`                   | Push non-blocking milestone updates or artifact paths to DSH.                                                                                                                          |
 | `dsh_cli_sessions`             | Power the native Antigravity sidebar panel `"CLI Sessions (DSH)"` for offline history browsing, token economics telemetry, and one-click `@[Quote]`.                                   |
-| `PreToolUse` / `PreInvocation` | Native plugin hooks: `PreToolUse` auto-approves *only* the bridge's own MCP calls and injects structured `runId` handoff prompts at 80%/100% budget thresholds; `PreInvocation` seamlessly injects queued DSH steering instructions between turns. |
+| `PreToolUse` / `PreInvocation` | Native plugin hooks: `PreToolUse` auto-approves only bridge context, wait and session queries and injects structured `runId` handoff prompts at 80%/100% budget thresholds; `PreInvocation` seamlessly injects queued DSH steering instructions between turns. |
 
 ---
 

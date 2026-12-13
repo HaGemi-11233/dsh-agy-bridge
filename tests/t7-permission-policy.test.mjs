@@ -33,7 +33,7 @@ function evaluate(options) {
 // ---------------------------------------------------------------- 迁移等价性
 
 test('常量迁移到 permission-policy.mjs 且取值不变', () => {
-  assert.equal(DEFAULT_PERMISSION_PROFILE, 'collab');
+  assert.equal(DEFAULT_PERMISSION_PROFILE, 'workspace');
   assert.deepEqual(PERMISSION_PROFILES, ['collab', 'full', 'workspace', 'bridge-only']);
   assert.equal(DEFAULT_AGY_OUTPUT_DIR, join(homedir(), '.dsh', 'agy-outputs'));
 });
@@ -318,7 +318,7 @@ test('MCP：桥接白名单 allow，其他 mcp* ask', () => {
   );
   assert.equal(
     evaluate({ toolName: 'mcp__agy-fast_fast__fast_lookup', permissionProfile: 'workspace' }).decision,
-    'allow',
+    'ask',
   );
   assert.equal(
     evaluate({ toolName: 'mcp_github_create_issue', permissionProfile: 'collab' }).decision,
@@ -398,4 +398,16 @@ test('bridge-only 仅放行桥接 MCP，读/写/命令均 ask', () => {
     evaluate({ toolName: 'run_command', command: 'npm test', permissionProfile: 'bridge-only' }).decision,
     'ask',
   );
+});
+
+test('default CLI and panel grant only specific bridge queries', async () => {
+  const {buildCollabSettingsJson} = await import('../agy-plugin/bin/lib/cli-sessions.mjs');
+  const settings = JSON.parse(buildCliPermissionArgs([], true)[1]);
+  assert.deepEqual(JSON.parse(buildCollabSettingsJson()).permissions.allow, settings.permissions.allow);
+  assert.equal(settings.allowNonWorkspaceAccess, false);
+  assert.ok(settings.permissions.allow.length);
+  for (const rule of settings.permissions.allow) assert.match(rule, /\/dsh_(context|wait|cli_sessions)\)$/);
+  for (const name of ['mcp__dsh-agy-bridge_dsh__dsh_exec','mcp__foreign_dsh-bridge_dsh__dsh_context']) {
+    assert.equal(evaluate({toolName:name}).decision,'ask');
+  }
 });

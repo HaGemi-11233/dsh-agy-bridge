@@ -167,7 +167,7 @@ const TOOLS = [
         approvalPolicy: {
           type: 'string',
           enum: ['ask', 'never', 'inherit'],
-          description: "'never' auto-approves (def).",
+          description: "Default ask. 'never' explicitly disables prompts.",
         },
         autoRegisterWorkspace: { type: 'boolean', description: 'Auto-register cwd (def true).' },
         prompt: { type: 'string' },
@@ -215,9 +215,9 @@ const TOOLS = [
       type: 'object',
       properties: {
         text: { type: 'string' },
-        sessionId: { type: 'string' },
+        sessionId: { type: 'string', description: 'Target session ID. Omit only with a valid conversation binding.' },
         mode: { type: 'string', enum: ['auto', 'steer', 'queue'] },
-        interrupt: { type: 'boolean', description: 'Cancel running turn, then deliver (def false).' },
+        interrupt: { type: 'boolean', description: 'Send only after stop is confirmed.' },
         conversationId: { type: 'string' },
       },
       required: ['text'],
@@ -234,7 +234,7 @@ const TOOLS = [
         askId: { type: 'string', description: 'Fetch late ask_* reply.' },
         approvalId: { type: 'string', description: 'Wait apr_* decision.' },
         sinceSeq: { type: 'number', description: 'Baseline seq (def lastSeq).' },
-        timeoutSec: { type: 'number', description: 'Secs (0-300, def 240; 0 checks askId now).' },
+        timeoutSec: { type: 'number', description: 'Secs (0-150, def 120; 0 checks askId now).' },
         stallTimeoutSec: { type: 'number', description: '"stalled" after N idle secs (def 90; 0 off).' },
         roles: {
           type: 'array',
@@ -280,7 +280,8 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string', description: 'Target DSH session ID (optional; defaults to bound/latest).' },
+        expectedTurnId: { type: 'string', description: 'Reject if the host turn has changed.' },
+        sessionId: { type: 'string', description: 'Target session ID. Omit only with a valid conversation binding.' },
         conversationId: { type: 'string' },
         reason: {
           type: 'string',
@@ -538,15 +539,15 @@ startMcpStdioServer({
         // 响应 `_timing` 就能把「MCP 排队 → 桥接收 → 等待循环 → 返回」串成一条单调链路。
         const startedMonoMs = monoNow();
         const rawSec = Number(payload.timeoutSec);
-        const waitSec = Number.isFinite(rawSec) ? (rawSec <= 0 ? 0 : Math.min(300, Math.max(1, rawSec))) : 240;
+        const waitSec = Number.isFinite(rawSec) ? (rawSec <= 0 ? 0 : Math.min(150, Math.max(1, rawSec))) : 120;
         // P1-A：非空 targets 数组 → 走批量入口（一个共享 deadline，N 路不再各自叠加等待）。
         // 单路 `dsh_wait` 完全保持旧行为：只有显式传了非空 targets 才会改道。
         const batchTargets = Array.isArray(payload.targets)
           ? payload.targets.filter((t) => t && typeof t === 'object' && !Array.isArray(t))
           : [];
         const isBatch = batchTargets.length > 0;
-        const timeoutMs = waitSec <= 0 ? (isBatch ? 15_000 : 10_000) : Math.min(315_000, waitSec * 1000 + 10_000);
-        const body = { ...payload, messagesMode: payload.messagesMode || 'final_only' };
+        const timeoutMs = Math.ceil(waitSec * 1000) + 15_000;
+        const body = { ...payload, timeoutSec: waitSec, messagesMode: payload.messagesMode || 'final_only' };
         if (isBatch) {
           body.targets = batchTargets;
           if (typeof payload.mode === 'string' && payload.mode.trim()) body.mode = payload.mode.trim();

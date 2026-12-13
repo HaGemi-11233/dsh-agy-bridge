@@ -88,10 +88,10 @@ function buildCtx(services) {
 }
 
 // T8：permissionPresets / agents / approval 三个服务的 mock。
-// currentPreset 默认返回 'custom'（workspace-write + approval:'never' 组合不在预设表内的预期表现）。
+// currentPreset 默认返回 'custom'（workspace-write + approval:'ask' 组合不在预设表内的预期表现）。
 function createMockPermissionServices({
   presets = ['workspace-write', 'danger-full-access'],
-  currentPreset = 'custom',
+  currentPreset = null,
 } = {}) {
   const calls = { set: [], setPolicy: [] };
   const session = { sessionId: 'sess-1', kind: 'mock-session' };
@@ -113,7 +113,7 @@ function createMockPermissionServices({
         return true;
       },
       current() {
-        return currentPreset;
+        return currentPreset ?? calls.set.at(-1)?.[1];
       },
     },
     approval: {
@@ -248,7 +248,7 @@ test('title 触发 rename；bind:true 后 store.getBoundSession 指向新会话�
     const out = await createDshSession(
       buildCtx({ sessionController: sc, workspaceRegistry: registry }),
       store,
-      { cwd: dir, title: '  T4 Session  ', conversationId: 'conv-1' },
+      { cwd: dir, title: '  T4 Session  ', permissionMode: 'inherit', approvalPolicy: 'inherit', conversationId: 'conv-1' },
     );
 
     assert.equal(out.ok, true);
@@ -280,7 +280,7 @@ test('bind:false 不绑定；prompt + wait 透传 turn 结果', async () => {
     const out = await createDshSession(
       buildCtx({ sessionController: sc, workspaceRegistry: registry }),
       store,
-      { cwd: dir, prompt: 'hello', wait: true, timeoutSec: 5, bind: false, conversationId: 'conv-2' },
+      { cwd: dir, permissionMode: 'inherit', approvalPolicy: 'inherit', prompt: 'hello', wait: true, timeoutSec: 5, bind: false, conversationId: 'conv-2' },
       {
         sendPromptToDsh: async (payload) => {
           prompts.push(payload);
@@ -494,9 +494,9 @@ test('T7-5 去重按 registry 实例隔离：两个注册表的同一路径并�
   }
 });
 
-// —— T8：默认权限免审 + 显式覆盖 + 旧宿主降级 ——
+// —— T8：默认权限询问 + 显式覆盖 + 旧宿主降级 ——
 
-test('T8-4 默认权限：workspace-write + never，set/setPolicy 各调用一次', async () => {
+test('T8-4 默认权限：workspace-write + ask，set/setPolicy 各调用一次', async () => {
   const { dir, cleanup } = withTempDir('dsh-t8-default-');
   const registry = createMockWorkspaceRegistry([{ id: 'ws-1', title: 'reg', path: dir }]);
   const sc = createMockSessionController();
@@ -511,14 +511,14 @@ test('T8-4 默认权限：workspace-write + never，set/setPolicy 各调用一�
 
     assert.equal(out.ok, true);
     assert.equal(out.permissionMode, 'workspace-write');
-    assert.equal(out.approvalPolicy, 'never');
+    assert.equal(out.approvalPolicy, 'ask');
     assert.equal(out.permissionModeApplied, true);
-    assert.equal(out.permissionPreset, 'custom');
+    assert.equal(out.permissionPreset, 'workspace-write');
     assert.equal(perm.calls.set.length, 1);
     assert.equal(perm.calls.set[0][1], 'workspace-write');
     assert.equal(perm.calls.set[0][0], perm.session, 'set 必须收到 Session 对象');
     assert.equal(perm.calls.setPolicy.length, 1);
-    assert.equal(perm.calls.setPolicy[0][1], 'never');
+    assert.equal(perm.calls.setPolicy[0][1], 'ask');
     assert.equal(perm.calls.setPolicy[0][0].session, perm.session, 'setPolicy 必须收到 agent');
     assert.equal('permissionModeNote' in out, false, '正常路径不应带降级说明');
   } finally {
@@ -575,7 +575,7 @@ test('T8-6 旧宿主降级：无 permissionPresets 时会话仍创建成功并�
   }
 });
 
-test('T8 未知预设：不调用 set、仍施加审批策略并记录降级原因', async () => {
+test('T8 未知预设：不调用 set、不施加审批策略并记录降级原因', async () => {
   const { dir, cleanup } = withTempDir('dsh-t8-unknown-');
   const registry = createMockWorkspaceRegistry([{ id: 'ws-1', title: 'reg', path: dir }]);
   const sc = createMockSessionController();
@@ -592,8 +592,8 @@ test('T8 未知预设：不调用 set、仍施加审批策略并记录降级原�
     assert.equal(out.permissionModeApplied, false);
     assert.equal(perm.calls.set.length, 0, '未知预设不得调用 permissionPresets.set');
     assert.match(out.permissionModeNote, /not available/);
-    assert.equal(perm.calls.setPolicy.length, 1, '预设失败不应阻断审批策略');
-    assert.equal(out.approvalPolicy, 'never');
+    assert.equal(perm.calls.setPolicy.length, 0);
+    assert.equal(out.approvalPolicy, null);
   } finally {
     cleanup();
   }
@@ -618,8 +618,8 @@ test('T8-7 审计记录含 workspaceResolution/permissionMode/permissionPreset/a
     assert.ok(audit, '应写入 create_dsh_session 审计');
     assert.equal(audit.workspaceResolution, 'auto-registered');
     assert.equal(audit.permissionMode, 'workspace-write');
-    assert.equal(audit.permissionPreset, 'custom');
-    assert.equal(audit.approvalPolicy, 'never');
+    assert.equal(audit.permissionPreset, 'workspace-write');
+    assert.equal(audit.approvalPolicy, 'ask');
     assert.equal(audit.permissionModeApplied, true);
     assert.equal(audit.workspaceAutoRegistered, true);
   } finally {
@@ -668,7 +668,7 @@ test('T8-8 预设回读必须在审批策略施加之后：组合不再匹配时
         approval,
       }),
       store,
-      { cwd: dir },
+      { cwd: dir, approvalPolicy: 'never' },
     );
 
     assert.equal(out.ok, true);
@@ -681,4 +681,30 @@ test('T8-8 预设回读必须在审批策略施加之后：组合不再匹配时
   } finally {
     cleanup();
   }
+});
+
+test('unconfirmed preset or approval leaves an empty unbound session', async () => {
+  const { dir, cleanup } = withTempDir('policy-check-');
+  try {
+    for (const fault of ['unknown', 'mismatch', 'rejected', 'throw', 'policy-readback']) {
+      const sc = createMockSessionController();
+      const store = createMockStore();
+      const { services } = createMockPermissionServices({
+        presets: ['read-only'], currentPreset: fault === 'mismatch' ? 'workspace-write' : 'read-only',
+      });
+      if (fault === 'rejected') services.permissionPresets.set = () => false;
+      if (fault === 'throw') services.approval.setPolicy = () => { throw Error('rejected'); };
+      if (fault === 'policy-readback') services.approval.getPolicy = () => 'never';
+      const ctx = buildCtx({ ...services, sessionController: sc,
+        workspaceRegistry: createMockWorkspaceRegistry([{id:'ws',path:dir}]) });
+      let sends = 0;
+      const result = await createDshSession(ctx, store, { cwd: dir, conversationId:'bound',
+        prompt:'review', permissionMode: fault === 'unknown' ? 'missing' : 'read-only' },
+        { sendPromptToDsh: () => { sends++; return {ok:true}; } });
+      assert.equal(result.code, 'PERMISSION_NOT_CONFIRMED', fault);
+      assert.equal(result.prompted, false);
+      assert.equal(result.bound, false);
+      assert.equal(sends, 0);
+    }
+  } finally { cleanup(); }
 });

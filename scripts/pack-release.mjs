@@ -6,10 +6,11 @@
  *   1) 双端版本一致性强校验（dsh-plugin/package.json · agy-plugin/plugin.json · 根 package.json）
  *   2) UI 产物新鲜度锁（开发机检测到 esbuild 时自动重建）并校验体积 / 未转义闭合标签
  *   3) 全量单测 + 隐私门禁（node --test，含 t24 指纹扫描）
- *   4) 按白名单归档，产出三类文件到 build/release/v<version>/：
+ *   4) 按白名单归档，产出四类文件到 build/release/v<version>/：
  *        dsh-agy-bridge-v<version>.tar.gz          完整免构建发行包（解压即可 node scripts/install.mjs）
+ *        dsh-plugin-dsh-agy-bridge-v<version>.tar.gz  独立 DSH 组合包
  *        agy-plugin-dsh-agy-bridge-v<version>.zip  纯 agy-plugin 运行时包（解压到 AGY 插件目录）
- *        SHA256SUMS.txt                            两个归档的 SHA-256
+ *        SHA256SUMS.txt                            三个归档的 SHA-256
  *
  * 白名单说明：除计划列出的路径外，额外收入 scripts/lib/*.mjs（安装器/体检器的共享依赖）、
  * pack-release.mjs 自身与 tests/**，保证解压后的发行包内 `npm test`、`npm run release:pack`
@@ -43,6 +44,7 @@ const HELP = `用法: node scripts/pack-release.mjs [选项]
 
 const SCRIPT_FILES = [
   'install.mjs',
+  'upgrade-to-tri.mjs',
   'doctor.mjs',
   'pack-release.mjs',
   'apply-global-permissions.mjs',
@@ -242,6 +244,10 @@ function buildWhitelist(repoRoot) {
     add(rel);
   }
 
+  for (const module of ['host-progress.mjs','wait-contract.mjs','progress-rules/index.mjs']) {
+    const rel = 'dsh-plugin/lib/' + module;
+    if (!existsSync(join(repoRoot,rel))) missing.push(rel);
+  }
   addTree('dsh-plugin/lib', { predicate: (rel, name) => name.endsWith('.mjs') });
   addTree('agy-plugin/bin');
   addTree('agy-plugin/rules', { predicate: (rel, name) => name.endsWith('.md') });
@@ -259,6 +265,7 @@ function buildWhitelist(repoRoot) {
 function archiveNames(version) {
   return {
     tar: `dsh-agy-bridge-v${version}.tar.gz`,
+    dsh: 'dsh-plugin-dsh-agy-bridge-v' + version + '.tar.gz',
     zip: `agy-plugin-dsh-agy-bridge-v${version}.zip`,
     sums: 'SHA256SUMS.txt',
   };
@@ -304,6 +311,10 @@ function stageAndPack({ repoRoot, outRoot, version, files }) {
     );
   }
 
+  const dshPath = join(versionDir, names.dsh);
+  const dshRes = spawnSync(tarBin, ['-czf', dshPath, '-C', join(stageDir, 'dsh-plugin'), '.'], { encoding: 'utf8', windowsHide: true });
+  if (dshRes.status !== 0) problems.push('DSH tar failed: ' + (dshRes.error || dshRes.stderr));
+
   const zipPath = join(versionDir, names.zip);
   const agyStageDir = join(stageDir, 'agy-plugin');
   let zipRes = spawnSync(tarBin, ['--format=zip', '-cf', zipPath, '-C', agyStageDir, '.'], {
@@ -325,11 +336,11 @@ function stageAndPack({ repoRoot, outRoot, version, files }) {
   const sumsPath = join(versionDir, names.sums);
   writeFileSync(
     sumsPath,
-    `${sha256(tarPath)}  ${names.tar}\n${sha256(zipPath)}  ${names.zip}\n`,
+    `${sha256(tarPath)}  ${names.tar}\n${sha256(zipPath)}  ${names.zip}\n${sha256(dshPath)}  ${names.dsh}\n`,
     'utf8',
   );
 
-  const outputs = [tarPath, zipPath, sumsPath].map((abs) => ({
+  const outputs = [tarPath, dshPath, zipPath, sumsPath].map((abs) => ({
     name: basename(abs),
     path: toPosix(abs),
     size: statSync(abs).size,
@@ -347,6 +358,7 @@ function printPlan(files, outRoot, version) {
   const names = archiveNames(version);
   console.log('\n将产出（本次未写入）：');
   console.log(`  ${toPosix(join(outRoot, `v${version}`, names.tar))}   （完整免构建发行包）`);
+  console.log('  ' + names.dsh + ' (DSH)');
   console.log(`  ${toPosix(join(outRoot, `v${version}`, names.zip))}   （纯 agy-plugin 运行时包）`);
   console.log(`  ${toPosix(join(outRoot, `v${version}`, names.sums))}`);
 }
@@ -424,6 +436,7 @@ function main() {
     const names = archiveNames(versionInfo.version);
     result.outputs = [
       { name: names.tar, path: toPosix(join(outRoot, `v${versionInfo.version}`, names.tar)) },
+      { name: names.dsh, path: toPosix(join(outRoot, "v" + versionInfo.version, names.dsh)) },
       { name: names.zip, path: toPosix(join(outRoot, `v${versionInfo.version}`, names.zip)) },
       { name: names.sums, path: toPosix(join(outRoot, `v${versionInfo.version}`, names.sums)) },
     ];

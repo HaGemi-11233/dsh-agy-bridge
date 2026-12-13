@@ -92,6 +92,7 @@ async function withServer({ ctx, config = {}, store = null }, fn) {
     host: '127.0.0.1',
     port: 0,
     discoveryFile: join(tmpDir, 'bridge.json'),
+    runsDir: tmpDir,
     ...config,
   });
   const base = `http://127.0.0.1:${srv.port}`;
@@ -336,7 +337,7 @@ test('批量 all：客户端断开后清理订阅与定时器（无泄漏），�
 // ── 4. timeoutSec=0：立即返回当前快照，不落回 240s ────────────────────────────
 test('单路 timeoutSec=0：立即返回当前快照（<200ms），不静默回落 240s', async () => {
   const host = makeHost({
-    // 已有增量：快照应如实报 completed 且带回消息。
+    // 已有增量：快照应如实报 still_running 且带回消息。
     's-done': {
       running: true,
       events: [
@@ -370,7 +371,8 @@ test('单路 timeoutSec=0：立即返回当前快照（<200ms），不静默回�
     assert.equal(first.status, 200);
     assert.equal(first.json.ok, true);
     assert.equal(first.json.snapshotOnly, true);
-    assert.equal(first.json.status, 'completed');
+    assert.equal(first.json.status, 'still_running');
+    assert.equal(first.json.running, true, 'snapshot completion does not imply turn end');
     assert.equal(first.json.messages.length, 1);
     assert.match(first.json.messages[0].text, /snapshot reply/);
     assert.ok(firstElapsed < 200, `timeoutSec=0 必须立即返回，实际 ${firstElapsed}ms`);
@@ -416,5 +418,55 @@ test('批量接口边界：mode="any" 与超限 targets 明确返回 400', async
     const noTargets = await postJson(base, headers, '/bridge/wait-batch', { mode: 'all', targets: [] });
     assert.equal(noTargets.status, 400);
     assert.equal(noTargets.json.ok, false);
+  });
+});
+
+test('stream metadata survives context and batch snapshots without advancing seq', async () => {
+  const {createProgressSink} = await import('../dsh-plugin/lib/host-progress.mjs');
+  const host = makeHost({live:{running:true}});
+  await withServer({ctx:host.ctx,config:FAST_CONFIG},async ({store,base,headers})=>{
+    store.noteSessionActivity('live',true);
+    const sink = createProgressSink(store);
+    const agent = {session:{id:'live'}};
+    const frame = {type:'chunk',revision:1,chunk:{type:'tool-call-delta',name:'write',argumentsDelta:'private'}};
+    sink.stream({agent,frame});
+    sink.stream({agent,frame});
+    const context = await (await fetch(base+'/bridge/context?sessionId=live',{headers})).json();
+    assert.equal(context.streamedChars,7);
+    assert.equal(context.phase,'streaming_tool_call');
+    const {json} = await postJson(base,headers,'/bridge/wait-batch',{targets:[{sessionId:'live'}],timeoutSec:0});
+    assert.equal(json.results[0].streamedChars,7);
+    assert.equal(json.results[0].running,true);
+    assert.equal(json.results[0].timedOut,true);
+    assert.doesNotMatch(JSON.stringify([context,json]),/private/);
+    sink.stream({agent,frame:{type:'chunk',revision:2,chunk:{type:'text-delta',text:'visible'}}});
+    const target = {sessionId:'live',sinceSeq:0};
+    const single = await postJson(base,headers,'/bridge/wait-turn',{...target,timeoutSec:0});
+    const batch = await postJson(base,headers,'/bridge/wait-batch',{targets:[target],timeoutSec:0});
+    const next = await (await fetch(base+'/bridge/context?sessionId=live',{headers})).json();
+    for (const result of [next,single.json,batch.json.results[0]]) {
+      assert.equal(result.liveTextPreview,'visible');
+      assert.equal(result.lastSeq,0);
+    }
+  });
+});
+
+test('intermediate snapshot never consumes final reply or advances disk cursor', async () => {
+  const host=makeHost({worker:{running:true,replyAtMs:0,replySeq:3,replyText:'draft'}});
+  await withServer({ctx:host.ctx},async ({base,headers,tmpDir})=>{
+    const wait=async ()=> (await postJson(base,headers,'/bridge/wait-batch',{
+      runId:'review',timeoutSec:0,targets:[{sessionId:'worker',chunkId:'A',sinceSeq:0}]})).json;
+    const read=()=>new RunStore({runsDir:tmpDir}).getChunk('review','A');
+    for(let i=0;i<2;i++){
+      const snap=await wait();
+      assert.equal(snap.summary.stillRunning,1);
+      assert.equal(snap.summary.replyReceived,0);
+      assert.equal(read().workerState,'running');
+      assert.equal(read().lastCollectedSeq,0);
+    }
+    Object.assign(host.sessions.get('worker'),{running:false,replySeq:4,replyText:'final'});
+    assert.equal((await wait()).summary.replyReceived,1);
+    assert.equal(read().workerState,'reply_received');
+    assert.equal(read().lastCollectedSeq,4);
   });
 });

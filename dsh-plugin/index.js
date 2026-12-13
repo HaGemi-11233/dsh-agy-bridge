@@ -1,3 +1,4 @@
+import { createProgressSink } from './lib/host-progress.mjs';
 /**
  * @local/dsh-agy-bridge — Host-only Cordis plugin for DeepSeek Harness (DSH).
  *
@@ -82,6 +83,13 @@ export function apply(ctx, rawConfig = {}) {
     }
   }, 'dsh-agy-bridge:lifecycle');
 
+  const progress = createProgressSink(store);
+  try {
+    ctx.on('agent/assistant-stream', progress.stream, { global: true });
+  } catch {
+    // Older hosts send assistant/chunk via session/event instead.
+  }
+
   try {
     ctx.on(
       'agent/status',
@@ -101,10 +109,11 @@ export function apply(ctx, rawConfig = {}) {
     ctx.on(
       'session/event',
       (session, event) => {
-        const sid = session?.id ?? event?.sessionId;
+        const sid = session?.id ?? session?.header?.id ?? event?.sessionId;
         if (typeof sid === 'string' && sid) {
           const running = event?.type === 'turn/start' ? true : event?.type === 'turn/end' ? false : undefined;
           store.noteSessionActivity(sid, running);
+          progress.event(sid, event?.type, event?.data);
         }
       },
       { global: true },

@@ -5,16 +5,17 @@
  * 1. 免费/订阅优先：默认 `opencode-go/deepseek-v4.1-flash` → `ustc-llm/deepseek-flash`
  *    → `ustc-llm-borrow/deepseek-flash`；`deepseek-official` / `deepseek-account` 在默认
  *    deny 名单（`DEFAULT_DENY_PROVIDERS`）里，不会被优先使用。
- *    普通开源用户通常一个免费号都没有，因此新增 `allowDefaultFallback`（默认 true）：
- *    当首选候选全部不可用、且调用方**没有显式**配置 `denyProviders` 时，允许探测 DSH
- *    当前已配置的 provider（`llm.listProviders()` / `llm.getDefaultModel()`），并用
- *    `pickFlashModelId()` 挑轻量/Flash/Chat 模型兜底；显式 deny 名单仍然严格生效，
- *    传 `allowDefaultFallback: false` 可完全关闭该行为并退回静态默认值。
+ *    兜底默认关闭（`allowDefaultFallback` 默认 false）：DSH 里配置的默认 provider 可能按量
+ *    计费，因此**只有显式传 `allowDefaultFallback: true`**（配置项
+ *    `routerLlmAllowDefaultFallback`）时才允许探测 `llm.listProviders()` /
+ *    `llm.getDefaultModel()` 并用 `pickFlashModelId()` 挑轻量模型；显式 `denyProviders`
+ *    对首选、显式 routes 与兜底一律硬拦（优先于兜底开关）。
  * 2. 严格小上下文：任务文本截断在 <=1000 字符（头 750 + 尾 250），仅附文件数量与后缀摘要。
  * 3. 有界快判（默认 4500ms 超时）+ LRU 缓存（64 条 / 5 分钟 TTL，避免 `agy_route` -> `agy_run` 重复请求）。
  * 4. 任何异常、限流或坏 JSON 一律静默返回 `null`，由调用方无缝回退到确定性规则 `routeTask()`。
+ * 5. 结果可观测：返回 `llmProvider` / `llmModel` / `llmFallback` / `llmSentData`
+ *    （仅数据类别、标签与字符数，绝不回传任务原文）。
  */
-
 export const DEFAULT_ROUTER_LLM_TIMEOUT_MS = 4500;
 export const MAX_ROUTER_TASK_CHARS = 1000;
 const ROUTER_CACHE_LIMIT = 64;
@@ -115,6 +116,33 @@ export function buildRouterPromptPayload({ task = '', files = [], addDirs = [] }
       filesSample: fileSample,
       addDirCount: cleanDirs.length,
     }),
+  };
+}
+
+/** 路由器可能外发的数据类别（只描述类别与规模，绝不包含原文）。 */
+const SENT_DATA_LABELS = Object.freeze({
+  'task-text': '任务正文摘要（≤1000 字符，超出则头 750 + 尾 250）',
+  'file-names': '文件名样本（至多 8 个 basename）',
+  'file-count': '文件数量',
+  'dir-count': '附加目录数量',
+});
+
+/**
+ * 汇总「这次会把哪几类数据发给路由器模型」。
+ * 返回值只含类别 id、中文标签、是否截断与字符数，调用方可直接展示而不泄露原文。
+ */
+export function describeRouterSentData(payload = {}) {
+  const categories = [];
+  if (Number(payload.totalTaskChars) > 0 || String(payload.snippet || '').trim()) {
+    categories.push('task-text');
+  }
+  if (Number(payload.fileCount) > 0) categories.push('file-names', 'file-count');
+  if (Number(payload.addDirCount) > 0) categories.push('dir-count');
+  return {
+    categories,
+    labels: categories.map((id) => SENT_DATA_LABELS[id] || id),
+    truncated: Boolean(payload.truncated),
+    chars: typeof payload.promptText === 'string' ? payload.promptText.length : 0,
   };
 }
 
@@ -340,14 +368,24 @@ async function probeDefaultRoutes(llm, { excludeProviders = null } = {}) {
 export async function resolveFlashRoutes(
   llm,
   explicitRoutes = null,
-  { providers = DEFAULT_ROUTER_PROVIDERS, denyProviders = null, allowDefaultFallback = true } = {},
+  { providers = DEFAULT_ROUTER_PROVIDERS, denyProviders = null, allowDefaultFallback = false } = {},
 ) {
+  const denyExplicit = denyProviders !== null && denyProviders !== undefined;
+  const deny = normalizeProviderSet(denyProviders, DEFAULT_DENY_PROVIDERS);
+  const fallbackEnabled = allowDefaultFallback === true;
+
+  // 显式 routes 是调用方自选，但显式 denyProviders 仍是硬限制（永远优先）。
   if (Array.isArray(explicitRoutes) && explicitRoutes.length > 0) {
     const cleaned = explicitRoutes
       .filter((r) => r && typeof r.provider === 'string' && typeof r.model === 'string')
       .map((r) => ({ provider: r.provider.trim(), model: r.model.trim() }))
       .filter((r) => r.provider && r.model);
-    if (cleaned.length > 0) return cleaned;
+    if (cleaned.length > 0) {
+      const allowed = denyExplicit
+        ? cleaned.filter((r) => !deny.has(r.provider.toLowerCase()))
+        : cleaned;
+      return allowed.length > 0 ? allowed : [];
+    }
   }
 
   const now = Date.now();
@@ -359,8 +397,6 @@ export async function resolveFlashRoutes(
     return discoveredRoutesCache.routes;
   }
 
-  const denyExplicit = denyProviders !== null && denyProviders !== undefined;
-  const deny = normalizeProviderSet(denyProviders, DEFAULT_DENY_PROVIDERS);
   const wanted = Array.isArray(providers) && providers.length > 0 ? providers : DEFAULT_ROUTER_PROVIDERS;
   const defaultModelByProvider = new Map(DEFAULT_FLASH_ROUTES.map((r) => [r.provider, r.model]));
 
@@ -386,9 +422,9 @@ export async function resolveFlashRoutes(
     }
   }
 
-  // 免费首选全部不可用：普通用户兜底探测 DSH 自身已配置的 provider。
-  // 显式 denyProviders / 显式 routes / allowDefaultFallback:false 时一律跳过。
-  if (allowDefaultFallback !== false && !denyExplicit) {
+  // 免费首选全部不可用：默认**不**探测 DSH 自身已配置的 provider（可能按量计费）。
+  // 只有显式 allowDefaultFallback === true，且调用方没有给显式 denyProviders 时才放开。
+  if (fallbackEnabled && !denyExplicit) {
     const fallbackRoutes = await probeDefaultRoutes(llm, { excludeProviders: wanted });
     if (fallbackRoutes.length > 0) return fallbackRoutes;
   }
@@ -437,7 +473,9 @@ export function clearRouterLlmCache() {
 
 /**
  * 使用 DeepSeekFlash 对任务摘要做一次小上下文语义分流。
- * 成功返回 `{ ...decision, llmRoute }`；不可用/超时/解析失败一律返回 `null`。
+ * 成功返回 `{ ...decision, llmRoute, llmProvider, llmModel, llmFallback, llmSentData }`；
+ * 不可用/超时/解析失败一律返回 `null`。
+ * 兜底探测默认关闭，只有 `allowDefaultFallback === true` 才允许碰 DSH 默认 provider。
  */
 export async function classifyWithDeepSeekFlash({
   task = '',
@@ -448,7 +486,7 @@ export async function classifyWithDeepSeekFlash({
   routes = null,
   providers = DEFAULT_ROUTER_PROVIDERS,
   denyProviders = null,
-  allowDefaultFallback = true,
+  allowDefaultFallback = false,
   timeoutMs = DEFAULT_ROUTER_LLM_TIMEOUT_MS,
   useCache = true,
 } = {}) {
@@ -459,7 +497,9 @@ export async function classifyWithDeepSeekFlash({
   }
 
   const payload = buildRouterPromptPayload({ task: trimmed, files, addDirs });
-  const cacheKey = makeCacheKey(payload);
+  const sentData = describeRouterSentData(payload);
+  // A cached answer must not outlive changes to provider or fallback consent.
+  const cacheKey = makeCacheKey(payload) + JSON.stringify([routes, providers, denyProviders, allowDefaultFallback === true, typeof llmClassifier]);
   if (useCache) {
     const cached = getCachedDecision(cacheKey);
     if (cached) return { ...cached, cached: true };
@@ -478,7 +518,16 @@ export async function classifyWithDeepSeekFlash({
           ? parseRouterLlmDecision(JSON.stringify(raw))
           : parseRouterLlmDecision(raw);
       if (!parsed) return null;
-      const out = { ...parsed, llmRoute: String(raw?.llmRoute || 'custom/deepseek-flash') };
+      const routeLabel = String(raw?.llmRoute || 'custom/deepseek-flash');
+      const slash = routeLabel.indexOf('/');
+      const out = {
+        ...parsed,
+        llmRoute: routeLabel,
+        llmProvider: slash > 0 ? routeLabel.slice(0, slash) : 'custom',
+        llmModel: slash > 0 ? routeLabel.slice(slash + 1) : routeLabel,
+        llmFallback: false,
+        llmSentData: sentData,
+      };
       if (useCache) setCachedDecision(cacheKey, out);
       return out;
     } catch {
@@ -496,19 +545,19 @@ export async function classifyWithDeepSeekFlash({
     : DEFAULT_ROUTER_LLM_TIMEOUT_MS;
 
   const denyExplicit = denyProviders !== null && denyProviders !== undefined;
-  const denySet = Array.isArray(routes) ? new Set() : normalizeProviderSet(denyProviders, DEFAULT_DENY_PROVIDERS);
+  const denySet = normalizeProviderSet(denyProviders, DEFAULT_DENY_PROVIDERS);
   const wantedSet = normalizeProviderSet(providers, DEFAULT_ROUTER_PROVIDERS);
+  const fallbackEnabled = allowDefaultFallback === true;
   const attempted = new Set();
   const attemptedProviders = new Set();
 
   /** 试一条路由：`ok` 拿到决策、`error` 可换号、`protocol` 立即停、`skip` 跳过。 */
-  const attemptRoute = async (route, { isFallback = false } = {}) => {
+  const attemptRoute = async (route, { isFallback = false, enforceDeny = true } = {}) => {
     const provider = String(route?.provider || '').trim();
     const model = String(route?.model || '').trim();
     const key = `${provider.toLowerCase()}/${model.toLowerCase()}`;
     if (!provider || !model || attempted.has(key)) return { verdict: 'skip' };
-    const skipByDeny = isFallback && !denyExplicit ? false : denySet.has(provider.toLowerCase());
-    if (skipByDeny) return { verdict: 'skip' };
+    if (enforceDeny && denySet.has(provider.toLowerCase())) return { verdict: 'skip' };
     attempted.add(key);
     attemptedProviders.add(provider);
     const signal = AbortSignal.timeout(boundedTimeout);
@@ -530,7 +579,17 @@ export async function classifyWithDeepSeekFlash({
       const text = await consumeLlmStreamText(llm.stream(reqOptions));
       const parsed = parseRouterLlmDecision(text);
       if (!parsed) return { verdict: 'protocol' };
-      return { verdict: 'ok', decision: { ...parsed, llmRoute: `${provider}/${model}` } };
+      return {
+        verdict: 'ok',
+        decision: {
+          ...parsed,
+          llmRoute: `${provider}/${model}`,
+          llmProvider: provider,
+          llmModel: model,
+          llmFallback: Boolean(isFallback),
+          llmSentData: sentData,
+        },
+      };
     } catch {
       // 超时 / 422 预算耗尽 / 429 限流 -> 尝试下一条候选号
       return { verdict: 'error' };
@@ -538,9 +597,12 @@ export async function classifyWithDeepSeekFlash({
   };
 
   for (const route of candidateRoutes) {
-    const isFallbackRoute = allowDefaultFallback !== false && !denyExplicit && !Array.isArray(routes)
-      && !wantedSet.has(String(route?.provider || '').trim().toLowerCase());
-    const outcome = await attemptRoute(route, { isFallback: isFallbackRoute });
+    const providerKey = String(route?.provider || '').trim().toLowerCase();
+    const isFallbackRoute = route?.fallback === true || !wantedSet.has(providerKey);
+    // 显式 denyProviders 对所有候选硬拦；默认 deny 名单只约束「自动探测的首选候选」，
+    // 显式 routes 与显式放开的兜底 provider 视为调用方选择。
+    const enforceDeny = denyExplicit || (!isFallbackRoute && !Array.isArray(routes));
+    const outcome = await attemptRoute(route, { isFallback: isFallbackRoute, enforceDeny });
     if (outcome.verdict === 'ok') {
       const out = outcome.decision;
       if (useCache) setCachedDecision(cacheKey, out);
@@ -550,14 +612,14 @@ export async function classifyWithDeepSeekFlash({
     if (outcome.verdict === 'protocol') return null;
   }
 
-  // 首选候选全部调用失败：普通用户再兜底一次 DSH 已配置的轻量模型。
-  // 显式 routes / 显式 denyProviders / allowDefaultFallback:false 时保持旧行为。
-  if (allowDefaultFallback !== false && !denyExplicit && !Array.isArray(routes)) {
+  // 首选候选全部调用失败：只有显式 allowDefaultFallback === true 时才兜底一次
+  // DSH 已配置的轻量模型（可能按量计费，故默认关闭）；显式 routes / 显式 deny 下不兜底。
+  if (fallbackEnabled && !denyExplicit && !Array.isArray(routes)) {
     const fallbackRoutes = await probeDefaultRoutes(llm, {
       excludeProviders: [...attemptedProviders],
     });
     for (const route of fallbackRoutes) {
-      const outcome = await attemptRoute(route, { isFallback: true });
+      const outcome = await attemptRoute(route, { isFallback: true, enforceDeny: false });
       if (outcome.verdict === 'ok') {
         const out = outcome.decision;
         if (useCache) setCachedDecision(cacheKey, out);

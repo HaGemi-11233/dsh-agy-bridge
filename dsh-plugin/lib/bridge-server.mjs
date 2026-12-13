@@ -1,3 +1,4 @@
+import { runOrdered, waitStatus } from './wait-contract.mjs';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
@@ -38,10 +39,10 @@ import {
 const MAX_BODY_BYTES = 1024 * 1024;
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 
-export const DEFAULT_CLI_RUN_PERMISSION_PROFILE = 'collab';
+export const DEFAULT_CLI_RUN_PERMISSION_PROFILE = 'workspace';
 
 /**
- * `/bridge/cli/run` 的默认权限档：未显式传时统一 collab，
+ * `/bridge/cli/run` 的默认权限档：未显式传时统一 workspace，
  * 避免 MCP App 的 CLI 会话默认落到 full 全盘写。
  */
 export function resolveCliRunPermissionProfile(body) {
@@ -670,7 +671,7 @@ const MCP_TOOLS = [
           type: 'string',
           enum: ['ask', 'never', 'inherit'],
           description:
-            "Optional approval policy: 'never' auto-approves workspace-scoped work, 'ask' restores prompts, 'inherit' leaves it untouched; omitted falls back to the bridge config defaultSessionApprovalPolicy (never).",
+            "Optional approval policy: 'never' auto-approves workspace-scoped work, 'ask' restores prompts, 'inherit' leaves it untouched; omitted falls back to the bridge config defaultSessionApprovalPolicy (ask).",
         },
         autoRegisterWorkspace: {
           type: 'boolean',
@@ -726,12 +727,12 @@ const MCP_TOOLS = [
       type: 'object',
       properties: {
         text: { type: 'string', description: 'Message text to send to DSH.' },
-        sessionId: { type: 'string', description: 'Target DSH session ID (optional; defaults to bound/latest).' },
+        sessionId: { type: 'string', description: 'Target session ID. Omit only with a valid conversation binding.' },
         mode: { type: 'string', enum: ['auto', 'steer', 'queue'], description: 'Delivery mode (default auto).' },
         interrupt: {
           type: 'boolean',
           description:
-            'Hard-interrupt first: cancel the running turn, wait for it to leave running, then deliver (default false). Falls back to plain steer when the host cannot cancel.',
+            'Hard-interrupt first: cancel the running turn, wait for it to leave running, then deliver (default false). Replacement is blocked until stop is confirmed.',
         },
         conversationId: { type: 'string' },
       },
@@ -778,7 +779,8 @@ const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string', description: 'Target DSH session ID (optional; defaults to bound/latest).' },
+        expectedTurnId: { type: 'string', description: 'Reject if the host turn has changed.' },
+        sessionId: { type: 'string', description: 'Target session ID. Omit only with a valid conversation binding.' },
         conversationId: { type: 'string' },
         reason: {
           type: 'string',
@@ -805,7 +807,8 @@ async function promptNewSession(ctx, { sessionId = '', conversationId = '', text
     content: [{ type: 'text', text: trimmed }],
   };
   try {
-    await sessionController.prompt(request, AbortSignal.timeout(20_000));
+    const receipt = await sessionController.prompt(request, AbortSignal.timeout(20_000));
+    if (promptRejected(receipt)) return rejectedPrompt();
     return { ok: true, accepted: true, sessionId, mode: request.mode, requestId: request.requestId };
   } catch (err) {
     return { ok: false, status: 409, error: err?.message || String(err) };
@@ -880,7 +883,15 @@ async function basicWaitForTurn(
 
 // T8 默认权限：会话创建后再施加预设与审批策略（sessionController.create 不接受权限字段）。
 const DEFAULT_SESSION_PERMISSION_MODE = 'workspace-write';
-const DEFAULT_SESSION_APPROVAL_POLICY = 'never';
+function promptRejected(receipt) {
+  return receipt === false || receipt?.ok === false || receipt?.accepted === false || receipt?.success === false;
+}
+
+function rejectedPrompt() {
+  return { ok: false, accepted: false, status: 409, code: 'PROMPT_REJECTED', error: 'PROMPT_REJECTED' };
+}
+
+const DEFAULT_SESSION_APPROVAL_POLICY = 'ask';
 
 function isKnownPermissionPreset(permissionPresets, mode) {
   if (!permissionPresets || !mode) return false;
@@ -945,7 +956,12 @@ async function applySessionPermissions(ctx, sessionId, { permissionMode, approva
     notes.push('agent session unavailable; permission preset not applied');
   } else {
     try {
-      await permissionPresets.set(agent.session, permissionMode);
+      const result = await permissionPresets.set(agent.session, permissionMode);
+      if (promptRejected(result)) throw new Error('preset rejected');
+      if (typeof permissionPresets.current === 'function' &&
+          readCurrentPermissionPreset(permissionPresets, agent.session) !== permissionMode) {
+        throw new Error('preset readback mismatch');
+      }
       applied = true;
     } catch (err) {
       notes.push(`permissionPresets.set failed: ${err?.message || String(err)}`);
@@ -955,13 +971,19 @@ async function applySessionPermissions(ctx, sessionId, { permissionMode, approva
   let effectiveApproval = null;
   if (approvalSkipped) {
     if (approvalPolicy === 'inherit') notes.push('approvalPolicy=inherit skipped');
+  } else if (!modeSkipped && !applied) {
+    notes.push('approval skipped after preset failure');
   } else if (!approval || typeof approval.setPolicy !== 'function') {
     notes.push('approval service unavailable');
   } else if (!agent) {
     notes.push('agent unavailable; approval policy not applied');
   } else {
     try {
-      await approval.setPolicy(agent, approvalPolicy);
+      const result = await approval.setPolicy(agent, approvalPolicy);
+      if (promptRejected(result)) throw new Error('policy rejected');
+      if (typeof approval.getPolicy === 'function' && await approval.getPolicy(agent) !== approvalPolicy) {
+        throw new Error('approval readback mismatch');
+      }
       effectiveApproval = approvalPolicy;
     } catch (err) {
       notes.push(`approval.setPolicy failed: ${err?.message || String(err)}`);
@@ -977,7 +999,10 @@ async function applySessionPermissions(ctx, sessionId, { permissionMode, approva
     preset = permissionMode;
   }
 
-  return { applied, preset, approvalPolicy: effectiveApproval, note: notes.join('; ') };
+  const verified = (modeSkipped || (applied && (preset === permissionMode ||
+    (preset === 'custom' && effectiveApproval !== null)))) && (approvalSkipped || effectiveApproval === approvalPolicy);
+  if (!verified && !notes.length) notes.push('final permission readback mismatch');
+  return { applied, verified, preset, approvalPolicy: effectiveApproval, note: notes.join('; ') };
 }
 
 /**
@@ -1100,12 +1125,13 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
     return { ok: false, status: 502, error: 'sessionController.create returned no sessionId' };
   }
 
-  // T8：权限必须在 create 之后、会话已存在时施加；失败只降级不改创建结果。
+  // T8：权限必须在 create 之后、会话已存在时施加；失败保留空会话，不绑定或派发。
   const permission = await applySessionPermissions(ctx, newSessionId, {
     permissionMode: wantPermissionMode,
     approvalPolicy: wantApprovalPolicy,
   });
 
+  if (!permission.verified) deps.blockSession?.(newSessionId);
   let appliedTitle = '';
   const title = trimStr(opts.title);
   if (title && typeof sessionController.rename === 'function') {
@@ -1128,7 +1154,7 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
     /* ignore */
   }
 
-  const bound = Boolean(bind && conversationId);
+  const bound = Boolean(permission.verified && bind && conversationId);
   if (bound) {
     try {
       store.bindConversation(conversationId, newSessionId);
@@ -1160,7 +1186,9 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
   let prompted = false;
   let promptError = '';
   let turnResult = null;
-  if (prompt) {
+  if (prompt && !permission.verified) {
+    promptError = 'PERMISSION_NOT_CONFIRMED';
+  } else if (prompt) {
     const sendPrompt =
       typeof deps.sendPromptToDsh === 'function'
         ? deps.sendPromptToDsh
@@ -1202,7 +1230,10 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
   }
 
   return {
-    ok: true,
+    ok: !promptError,
+    permissionConfirmed: permission.verified,
+    requestedApprovalPolicy: wantApprovalPolicy,
+    ...(promptError ? { status: 409, code: promptError, error: permission.note || promptError } : {}),
     sessionId: newSessionId,
     workspaceId: resolvedWorkspaceId || null,
     cwd: resolvedCwd || null,
@@ -1248,40 +1279,13 @@ export async function startBridgeServer(ctx, store, config = {}) {
         ? config.deps.getQuotaSnapshot
         : getCachedAgyUsage;
 
-  /** 采样某会话当前最大事件序号（派发前基线用）。 */
-  async function sampleSessionLastSeq(targetId = '') {
-    const sessionQuery = getService(ctx, 'sessionQuery');
-    if (!targetId || !sessionQuery || typeof sessionQuery.readSession !== 'function') return 0;
-    try {
-      const data = await sessionQuery.readSession(targetId);
-      const shaped = summarizeSessionEvents(data?.events, { limit: 1 });
-      const lastSeq = Number(shaped?.lastSeq);
-      return Number.isFinite(lastSeq) && lastSeq > 0 ? Math.floor(lastSeq) : 0;
-    } catch {
-      return 0;
-    }
-  }
-
-  /**
-   * P0-A 反例 1 的正解：`baselineSeq` 必须在 prompt 发出**之前**采样。
-   * 新会话（无 targetSessionId 可解析）基线为 0，避免把首轮回复当成历史而漏收。
-   */
   async function beginRunChunk(opts = {}) {
     const runId = trimStr(opts.runId);
     const chunkId = trimStr(opts.chunkId);
     if (!runId || !chunkId) return null;
-    const explicitSessionId = trimStr(opts.sessionId);
-    const explicitConversationId = trimStr(opts.conversationId);
-    // 只有调用方**显式点名**了已有会话才采样基线；新建会话一律 0，
-    // 否则会把同宿主上别的会话的 lastSeq 误当基线而漏收首轮回复。
-    const resolved =
-      explicitSessionId || explicitConversationId
-        ? store.resolveTargetSessionId({
-            sessionId: explicitSessionId,
-            conversationId: explicitConversationId,
-          })
-        : '';
-    const baselineSeq = resolved ? await sampleSessionLastSeq(resolved) : 0;
+    // create always allocates a new session, including when rebinding a conversation.
+    const resolved = '';
+    const baselineSeq = 0;
     runStore.beginChunk({
       runId,
       chunkId,
@@ -1293,12 +1297,14 @@ export async function startBridgeServer(ctx, store, config = {}) {
     return { runId, chunkId, sessionId: resolved, baselineSeq };
   }
 
+  const blockedSessions = new Set();
   async function createSession(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
     // 顺序不可交换：先登记分块 + 采样基线，再派发 prompt。
     const pendingChunk = await beginRunChunk(opts).catch(() => null);
     const out = await createDshSession(ctx, store, opts, {
       config,
+      blockSession: id => blockedSessions.add(id),
       defaultSessionPermissionMode: config.defaultSessionPermissionMode,
       defaultSessionApprovalPolicy: config.defaultSessionApprovalPolicy,
       sendPromptToDsh,
@@ -1320,7 +1326,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
       // 这里只在仍是 dispatched 时补 running，绝不降级已收口状态。
       const current = runStore.getChunk(pendingChunk.runId, pendingChunk.chunkId);
       if (!current || current.workerState === 'dispatched') {
-        runStore.setWorkerState(pendingChunk.runId, pendingChunk.chunkId, 'running');
+        runStore.setWorkerState(pendingChunk.runId, pendingChunk.chunkId, !out.ok ? 'failed' : out.prompted ? 'running' : 'dispatched');
       }
     } catch {
       /* RunStore 是旁路，登记失败不影响建会话结果 */
@@ -1350,6 +1356,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
         sessions = filtered.slice(0, 20).map((item) => ({
           sessionId: item.sessionId,
           cwd: item.cwd || '',
+          turnId: item.turnId || '',
           running: item.running === true,
           updatedAt: item.updatedAt ?? null,
           origin: item.origin ?? null,
@@ -1479,6 +1486,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     const base = {
       ok: true,
       activeSessionId: targetSessionId,
+      ...store.progressFor(targetSessionId, sessionRunning),
       sessionRunning,
       lastSeq,
       recentMessages,
@@ -1693,7 +1701,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
             chunkId: traceChunkId,
             lastSeq: Number(payload?.lastSeq) || 0,
             status: String(payload?.status || ''),
-            hasReply: Array.isArray(payload?.messages) && payload.messages.length > 0,
+            hasReply: !payload.sessionRunning && Array.isArray(payload?.messages) && payload.messages.length > 0,
             sessionId: String(payload?.sessionId || ''),
             traceId: timing.traceId,
           });
@@ -1701,7 +1709,12 @@ export async function startBridgeServer(ctx, store, config = {}) {
           /* RunStore 是旁路 */
         }
       }
-      return finishWait({ ...payload, _timing: timing });
+      return finishWait({
+        ...payload, _timing: timing,
+        ...store.progressFor(payload.sessionId, payload.sessionRunning),
+        running: payload.sessionRunning === true,
+        timedOut: ['timeout', 'still_running'].includes(payload.status),
+      });
     };
 
     // ── 卡死早退（stall early-exit）──
@@ -1798,14 +1811,14 @@ export async function startBridgeServer(ctx, store, config = {}) {
     }
 
     // ── P1-A：显式零等待 / 预算已耗尽 → 立即单次快照，绝不进入长等待循环 ──
-    // 语义：把「此刻能看到什么」如实返回，状态三分（有增量=completed / 仍跑=still_running /
+    // 语义：把「此刻能看到什么」如实返回，状态三分（已停有增量=completed / 仍跑=still_running /
     // 已停且无增量=timeout），绝不虚报完成，也绝不再回落 240s。
     const snapshotOnly = explicitZeroWait || waitMs <= 0;
     if (snapshotOnly) {
       return finishWithTiming({
         ok: true,
         status:
-          initialDelta.messages.length > 0 ? 'completed' : initialRunning ? 'still_running' : 'timeout',
+          waitStatus(initialRunning, initialDelta.messages.length > 0),
         snapshotOnly: true,
         sessionId: targetId,
         sessionRunning: initialRunning,
@@ -1857,6 +1870,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
             sawRunning = true;
             // 只在「仍 running」时才可能卡死；先按活跃时间戳判断，疑似卡死再补读一次 seq，
             // 避免把「轮询间隙刚到的新事件」误判成卡死。
+            lastActivityAt = Math.max(lastActivityAt, store.getLastEventAt(targetId));
             if (stallTimeoutMs > 0 && Date.now() - lastActivityAt >= stallTimeoutMs) {
               const delta = await readLatest(baselineSeq);
               if (delta.lastSeq > lastSeenSeq) {
@@ -1966,7 +1980,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
         const delta = await readLatest(baselineSeq);
         finish({
           ok: true,
-          status: running ? 'still_running' : delta.messages.length > 0 ? 'completed' : 'timeout',
+          status: waitStatus(running, delta.messages.length > 0),
           sessionId: targetId,
           sessionRunning: running,
           lastSeq: delta.lastSeq,
@@ -2114,8 +2128,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     );
     deadlineTimer.unref?.();
 
-    const results = new Array(rawTargets.length).fill(null);
-    let cursor = 0;
+    let results;
 
     const runOneTarget = async (raw, index) => {
       const target = raw && typeof raw === 'object' ? raw : {};
@@ -2167,7 +2180,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
         });
 
         const rawMessages = Array.isArray(out?.messages) ? out.messages : [];
-        const hasTargetReply = rawMessages.length > 0;
+        const hasTargetReply = !out?.sessionRunning && rawMessages.length > 0;
         const capped = capMessagesBudget(rawMessages, maxTextCharsPerTarget);
         const ok = out?.ok !== false;
 
@@ -2197,6 +2210,10 @@ export async function startBridgeServer(ctx, store, config = {}) {
           sinceSeqUsed: Number.isFinite(Number(out?._timing?.sinceSeqUsed))
             ? Number(out._timing.sinceSeqUsed)
             : null,
+          ...store.progressFor(out?.sessionId || sessionId, out?.sessionRunning),
+          running: out?.running === true,
+          timedOut: out?.timedOut === true,
+          lastSeq: out?.lastSeq ?? null,
           nextSeq: Number.isFinite(Number(out?.lastSeq)) ? Number(out.lastSeq) : null,
           hasTargetReply,
           elapsedSec: Number.isFinite(Number(out?.elapsedSec)) ? Number(out.elapsedSec) : elapsed(),
@@ -2218,19 +2235,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
       }
     };
 
-    const worker = async () => {
-      for (;;) {
-        const index = cursor;
-        cursor += 1;
-        if (index >= rawTargets.length) return;
-        // 逐路 catch 已内建；外层 allSettled 是第二道保险（防 worker 自身意外抛错）。
-        results[index] = await runOneTarget(rawTargets[index], index);
-      }
-    };
-
     try {
-      const workerCount = Math.max(1, Math.min(maxConcurrency, rawTargets.length));
-      await Promise.allSettled(Array.from({ length: workerCount }, () => worker()));
+      results = await runOrdered(rawTargets, maxConcurrency, runOneTarget);
     } finally {
       clearTimeout(deadlineTimer);
       for (const fn of detachClientClose) fn();
@@ -2374,30 +2380,44 @@ export async function startBridgeServer(ctx, store, config = {}) {
     }
   }
 
-  async function cancelDshTurn({ sessionId = '', conversationId = '', reason = '' } = {}) {
+  // Never select the most recent session for mutations.
+  const missingTarget = async () => {
+    let candidates = [];
+    try {
+      const list = await getService(ctx, 'sessionController').list({}, AbortSignal.timeout(2000));
+      candidates = list.items.slice(0, 20).map(({sessionId, workspaceId, cwd, title, running, turnId}) =>
+        ({sessionId, workspaceId, cwd, title, running, turnId}));
+    } catch { /* no target can be inferred from a failed list */ }
+    return { candidates, ok: false, status: 409, code: 'TARGET_REQUIRED',
+    error: 'Specify sessionId or bind this conversation first.' };
+  };
+  const unknownState = sessionId => ({ ok: false, status: 409, code: 'SESSION_STATE_UNKNOWN',
+    sessionId, cancelled: false, error: 'Cannot confirm session state. Refresh before retrying.' });
+
+  async function confirmedSession(id) {
+    try {
+      const list = await getService(ctx, 'sessionController').list({}, AbortSignal.timeout(2000));
+      const item = list?.items?.find(s => s.sessionId === id);
+      return typeof item?.running === 'boolean' ? item : null;
+    } catch { return null; }
+  }
+
+  async function confirmedRunning(id) {
+    return (await confirmedSession(id))?.running ?? null;
+  }
+
+  async function cancelDshTurn({ expectedTurnId = '', sessionId = '', conversationId = '', reason = '' } = {}) {
     const sessionController = getService(ctx, 'sessionController');
     const agents = getService(ctx, 'agents');
 
-    // 与 sendPromptToDsh 同款的目标解析：显式 sessionId → conversationId 绑定 → 最近活跃。
-    let targetId = store.resolveTargetSessionId({ sessionId, conversationId });
-    let sessions = [];
-    try {
-      if (sessionController && typeof sessionController.list === 'function') {
-        const listed = await sessionController.list({}, AbortSignal.timeout(4000));
-        sessions = Array.isArray(listed?.items) ? listed.items : [];
-      }
-    } catch {
-      /* ignore */
-    }
-    if (!targetId) {
-      targetId = sessions.find((s) => s.running)?.sessionId || sessions[0]?.sessionId || '';
-    }
-    if (!targetId) {
-      return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', error: 'No active or recent DSH session found' };
-    }
-    if (conversationId) store.bindConversation(conversationId, targetId);
-
-    const wasRunning = await isSessionRunning(targetId, sessions.length ? sessions : null);
+    const targetId = trimStr(sessionId) || store.getBoundSession(conversationId);
+    if (!targetId) return missingTarget();
+    const current = await confirmedSession(targetId);
+    if (expectedTurnId && current?.turnId !== expectedTurnId) return {
+      ok: false, status: 409, code: 'TURN_CHANGED', cancelled: false, error: 'Refresh the target turn.'
+    };
+    const wasRunning = current?.running ?? null;
+    if (wasRunning === null) return unknownState(targetId);
     const cancelTarget = detectCancelTarget({ sessionController, agents, targetId });
 
     if (!cancelTarget) {
@@ -2453,7 +2473,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
       };
     }
 
-    const stillRunning = await isSessionRunning(targetId);
+    const rejected = receipt === false || receipt?.ok === false || receipt?.accepted === false ||
+      receipt?.cancelled === false || receipt?.success === false;
+    const stillRunning = await confirmedRunning(targetId);
     store.recordAudit({
       type: 'cancel_turn',
       sessionId: targetId,
@@ -2464,7 +2486,10 @@ export async function startBridgeServer(ctx, store, config = {}) {
     });
     return {
       ok: true,
-      cancelled: true,
+      cancelled: !rejected && stillRunning === false,
+      ...(rejected ? { ok: false, status: 409, code: 'CANCEL_REJECTED', error: 'Host rejected cancellation' }
+        : stillRunning === null ? unknownState(targetId)
+        : stillRunning ? { status: 202, pending: true, code: 'CANCEL_PENDING' } : {}),
       sessionId: targetId,
       method: cancelTarget.method,
       wasRunning: true,
@@ -2489,71 +2514,30 @@ export async function startBridgeServer(ctx, store, config = {}) {
       return { ok: false, status: 503, error: 'DSH sessionController service is unavailable' };
     }
 
-    let targetId = store.resolveTargetSessionId({ sessionId, conversationId });
-    let sessions = [];
-    try {
-      const listed = await sessionController.list({}, AbortSignal.timeout(4000));
-      sessions = Array.isArray(listed?.items) ? listed.items : [];
-    } catch {
-      /* ignore */
-    }
-    if (!targetId) {
-      targetId = sessions.find((s) => s.running)?.sessionId || sessions[0]?.sessionId || '';
-    }
-    if (!targetId) {
-      return { ok: false, status: 404, error: 'No active or recent DSH session found' };
-    }
-
-    if (conversationId) store.bindConversation(conversationId, targetId);
-
-    const matched = sessions.find((s) => s.sessionId === targetId);
-    let isRunningNow = matched?.running === true || store.sessionState.get(targetId)?.running === true;
-
-    // 硬中断投递：先取消当前回合，等它真正退出 running 之后再投递新消息。
-    // 宿主不支持取消（或取消失败）时优雅降级为普通 steer，绝不阻断消息投递。
-    let interrupted = false;
-    let cancelMethod = '';
-    let interruptFallbackReason = '';
+    const targetId = trimStr(sessionId) || store.getBoundSession(conversationId);
+    if (!targetId) return missingTarget();
+    if (blockedSessions.has(targetId)) return { ok: false, status: 409, code: 'PERMISSION_NOT_CONFIRMED',
+      error: 'Create a new session with a supported permission policy.' };
+    const initial = await confirmedSession(targetId);
+    let isRunningNow = initial?.running ?? null;
+    if (isRunningNow === null && (interrupt || !trimStr(sessionId))) return unknownState(targetId);
+    const interruptMeta = {};
     if (interrupt === true && isRunningNow) {
-      const cancelRes = await cancelDshTurn({ sessionId: targetId, conversationId, reason: 'interrupt_before_send' });
-      if (cancelRes?.ok) {
-        cancelMethod = String(cancelRes.method || '');
-        const rawWaitMs = Number(config.interruptWaitMs);
-        const waitMs = Number.isFinite(rawWaitMs) && rawWaitMs >= 0 ? rawWaitMs : 3000;
-        const rawPollMs = Number(config.interruptPollMs);
-        const pollMs = Number.isFinite(rawPollMs) && rawPollMs > 0 ? Math.max(10, rawPollMs) : 200;
-        const deadline = Date.now() + waitMs;
-        let exited = false;
-        for (;;) {
-          if ((await isSessionRunning(targetId)) !== true) {
-            exited = true;
-            break;
-          }
-          const remaining = deadline - Date.now();
-          if (remaining <= 0) break;
-          await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remaining)));
-        }
-        if (exited) {
-          interrupted = true;
-          isRunningNow = false;
-        } else {
-          // 取消指令已下发但回合仍未退出：降级 steer，把新消息插进运行中的回合。
-          interrupted = true;
-          interruptFallbackReason = 'CANCEL_WAIT_TIMEOUT';
-          isRunningNow = true;
-        }
-      } else {
-        interruptFallbackReason = cancelRes?.code || cancelRes?.error || 'CANCEL_FAILED';
+      const result = await cancelDshTurn({ sessionId: targetId, expectedTurnId: initial.turnId, reason: 'interrupt_before_send' });
+      if (!result.ok) return { ...result, accepted: false };
+      const deadline = Date.now() + Math.max(0, Number(config.interruptWaitMs ?? 3000));
+      isRunningNow = result.stillRunning;
+      while (isRunningNow && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(deadline - Date.now(),
+          Math.max(10, Number(config.interruptPollMs) || 200))));
+        isRunningNow = await confirmedRunning(targetId);
       }
+      if (isRunningNow === null) return unknownState(targetId);
+      if (isRunningNow) return { ok: false, accepted: false, status: 409, code: 'CANCEL_WAIT_TIMEOUT',
+        sessionId: targetId, error: 'Still running. Replacement was not sent.' };
+      interruptMeta.interrupted = !result.alreadyIdle;
+      interruptMeta.cancelMethod = result.method;
     }
-
-    const interruptMeta = interrupt === true
-      ? {
-          interrupted,
-          ...(cancelMethod ? { cancelMethod } : {}),
-          ...(interruptFallbackReason ? { interruptFallbackReason } : {}),
-        }
-      : {};
 
     const requested = mode === 'steer' ? 'steer' : mode === 'queue' ? 'queue' : isRunningNow ? 'steer' : 'queue';
 
@@ -2565,14 +2549,15 @@ export async function startBridgeServer(ctx, store, config = {}) {
     };
 
     try {
-      await sessionController.prompt(request, AbortSignal.timeout(20_000));
+      const receipt = await sessionController.prompt(request, AbortSignal.timeout(20_000));
+      if (promptRejected(receipt)) return rejectedPrompt();
       store.recordAudit({
         type: 'prompt_dsh',
         sessionId: targetId,
         conversationId: String(conversationId || ''),
         mode: requested,
         requestId: request.requestId,
-        textPreview: trimmed.slice(0, 160),
+        textLength: trimmed.length,
       });
       return {
         ok: true,
@@ -2583,47 +2568,10 @@ export async function startBridgeServer(ctx, store, config = {}) {
         ...interruptMeta,
       };
     } catch (err) {
-      if (requested !== 'steer') {
-        const errMsg = err?.message || String(err);
-        store.recordAudit({
-          type: 'prompt_dsh_failed',
-          sessionId: targetId,
-          conversationId: String(conversationId || ''),
-          mode: requested,
-          error: errMsg,
-        });
-        return { ok: false, status: 409, error: errMsg };
-      }
-      try {
-        await sessionController.prompt({ ...request, mode: 'queue' }, AbortSignal.timeout(20_000));
-        store.recordAudit({
-          type: 'prompt_dsh',
-          sessionId: targetId,
-          conversationId: String(conversationId || ''),
-          mode: 'queue',
-          fallbackFrom: 'steer',
-          requestId: request.requestId,
-          textPreview: trimmed.slice(0, 160),
-        });
-        return {
-          ok: true,
-          accepted: true,
-          sessionId: targetId,
-          mode: 'queue',
-          requestId: request.requestId,
-          ...interruptMeta,
-        };
-      } catch (inner) {
-        const errMsg = inner?.message || String(inner);
-        store.recordAudit({
-          type: 'prompt_dsh_failed',
-          sessionId: targetId,
-          conversationId: String(conversationId || ''),
-          mode: 'queue',
-          error: errMsg,
-        });
-        return { ok: false, status: 409, error: errMsg };
-      }
+      // A transport failure can follow acceptance. Never retry with a second mode.
+      const error = err?.message || String(err);
+      store.recordAudit({type:'prompt_dsh_failed', sessionId:targetId, mode:requested, error});
+      return {ok:false, accepted:false, status:409, code:'PROMPT_UNCONFIRMED', error};
     }
   }
 
@@ -2646,9 +2594,6 @@ export async function startBridgeServer(ctx, store, config = {}) {
         const message = String(args.message || '').trim();
         if (!title || !message) {
           return { isError: true, error: 'title and message are required' };
-        }
-        if (args.conversationId && args.sessionId) {
-          store.bindConversation(args.conversationId, args.sessionId);
         }
         const entry = store.addNotification({
           conversationId: args.conversationId,
@@ -2784,6 +2729,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
           sessionId: args.sessionId,
           conversationId: args.conversationId,
           reason: args.reason,
+          expectedTurnId: args.expectedTurnId,
         });
       case 'dsh_wait':
         // ask_/apr_ 前缀分流统一由 waitForTurn 处理，MCP 与 REST 共用同一实现。

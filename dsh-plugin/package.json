@@ -1,7 +1,7 @@
 {
   "name": "@local/dsh-agy-bridge",
   "version": "0.2.6",
-  "private": true,
+  "private": false,
   "type": "module",
   "description": "Bilateral MCP & HTTP bridge between DeepSeek Harness (DSH) and Antigravity (AGY).",
   "license": "MIT",
@@ -20,7 +20,7 @@
   "files": [
     "index.js",
     "cordis.patch.yml",
-    "lib/*.mjs"
+    "lib/**/*.mjs"
   ],
   "dsh": {
     "bundle": {

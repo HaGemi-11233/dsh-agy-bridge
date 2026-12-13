@@ -1,3 +1,4 @@
+import { progressSnapshot, updateProgress } from './host-progress.mjs';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -13,6 +14,8 @@ const DEFAULT_LATE_REPLY_WINDOW_MS = 10 * 60_000;
 const DEFAULT_NOTIFICATION_TTL_MS = 10 * 60_000;
 const DEFAULT_MAX_AUDIT_BYTES = 5 * 1024 * 1024;
 const AUDIT_ROTATE_EVERY = 50;
+/** 公开正文 live 预览上限（T31）：只保留尾部、只存内存、回合结束即清空。 */
+const LIVE_TEXT_MAX_CHARS = 512;
 
 const FORGED_BOUNDARY_TAG_RE = /<(\/?)\s*(untrusted_agy_payload|system-reminder)(?=[\s/>]|$)/gi;
 const ASCII_CONTROL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
@@ -431,6 +434,29 @@ export class BridgeStore {
     return this.reverseBindings.get(sessionId.trim());
   }
 
+  progressTurn(id) {
+    const session = this.sessionState.get(id);
+    return session?.running ? (session.progressTurn ??= Symbol()) : null;
+  }
+
+  noteProgress(id, phase, name, chars = null) {
+    updateProgress(this.sessionState.get(id), phase, name, chars);
+  }
+
+  // Only the public text tail survives between frames. Revisions are checked by the sink.
+  notePublicText(id, text) {
+    const session = this.sessionState.get(id);
+    if (!session?.running || typeof text !== 'string' || !text) return false;
+    const progress = session.progress ??= { streamedChars: 0 };
+    progress.liveTextPreview = ((progress.liveTextPreview || '') + text.slice(-LIVE_TEXT_MAX_CHARS)).slice(-LIVE_TEXT_MAX_CHARS);
+    return true;
+  }
+
+  progressFor(id, running) {
+    const session = this.sessionState.get(id) ?? {};
+    return progressSnapshot({ ...session, running: running ?? session.running });
+  }
+
   noteSessionActivity(sessionId, running) {
     if (typeof sessionId !== 'string' || !sessionId.trim()) return;
     const id = sessionId.trim();
@@ -440,10 +466,13 @@ export class BridgeStore {
     // lastEventAt：最近一次「收到该会话活动」的单调时间戳，供 waitForTurn 的卡死早退判定；
     // updatedAt 语义保持原样（每次 note 都会刷新），两者分开以便调用方区分「状态变更」与「有事件」。
     const nextState = {
+      progressTurn: running === true && !prev.running ? Symbol() : prev.progressTurn,
+      progress: running === true && !prev.running ? undefined : prev.progress,
       running: typeof running === 'boolean' ? running : Boolean(prev.running),
       updatedAt: now,
       lastEventAt: now,
     };
+    if (!nextState.running && nextState.progress) delete nextState.progress.liveTextPreview;
     this.sessionState.set(id, nextState);
     trimMapBySize(this.sessionState, MAX_MAP_ENTRIES);
     for (const listener of this.sessionListeners) {

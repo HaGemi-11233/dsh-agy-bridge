@@ -195,7 +195,7 @@ test('agy_steer: broadcast:true 显式广播（user 模式）', async () => {
   }
 });
 
-test('agy_run: permissionProfile 枚举含 collab（默认档位）', () => {
+test('agy_run: permissionProfile 枚举含 collab（显式档位）', () => {
   const store = makeStore();
   const { tools, dispose } = registerTools(store);
   try {
@@ -410,6 +410,7 @@ test('agy_route: 支持 useLlm 与 llmClassifier 配置注入', async () => {
     store,
     serverInfo: () => ({ host: '127.0.0.1', port: 1, discoveryFile: 'mock' }),
     config: {
+      routerLlm: true,
       llmClassifier: async () => ({
         target: 'agy',
         complexity: 'complex',
@@ -422,7 +423,9 @@ test('agy_route: 支持 useLlm 与 llmClassifier 配置注入', async () => {
   });
   try {
     const routeTool = tools.get('agy_route');
-    const viaLlm = await routeTool.execute({ task: '看看这个卡片入场缓动曲线柔不柔和' });
+    const byDefault = await routeTool.execute({ task: '看看这个卡片入场缓动曲线柔不柔和' });
+    assert.equal(byDefault.data.routerSource, 'rules');
+    const viaLlm = await routeTool.execute({ useLlm:true, task: '看看这个卡片入场缓动曲线柔不柔和' });
     assert.equal(viaLlm.data.routerSource, 'deepseek-flash');
     assert.equal(viaLlm.data.target, 'agy');
     assert.equal(viaLlm.data.model, 'gemini-4-neon-medium');

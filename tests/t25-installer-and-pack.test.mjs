@@ -121,6 +121,9 @@ function fakeRepo(root, { dshVersion = '1.2.3', agyVersion = '1.2.3', rootVersio
   write('dsh-plugin/package.json', JSON.stringify({ name: DEP, version: dshVersion }, null, 2));
   write('dsh-plugin/index.js', 'export default {};\n');
   write('dsh-plugin/cordis.patch.yml', '- insert: []\n');
+  for (const module of ['host-progress.mjs','wait-contract.mjs','progress-rules/index.mjs']) {
+    write('dsh-plugin/lib/' + module, 'export {};');
+  }
   write('dsh-plugin/lib/a.mjs', 'export const a = 1;\n');
   write('agy-plugin/plugin.json', JSON.stringify({ name: 'dsh-agy-bridge', version: agyVersion }, null, 2));
   write('agy-plugin/mcp_config.json', '{}\n');
@@ -135,6 +138,7 @@ function fakeRepo(root, { dshVersion = '1.2.3', agyVersion = '1.2.3', rootVersio
     'install.mjs',
     'doctor.mjs',
     'pack-release.mjs',
+    'upgrade-to-tri.mjs',
     'apply-global-permissions.mjs',
     'sync-installed-agy-plugin.mjs',
     'gate-and-sync.mjs',
@@ -307,10 +311,10 @@ test('t25-7 pack-release --dry-run 枚举白名单且不落盘', () => {
   assert.ok(!report.files.includes('docs/archive/skip.md'), 'docs/archive 必须排除');
   assert.ok(!report.files.some((rel) => rel.startsWith('node_modules/')), 'node_modules 必须排除');
 
-  assert.equal(report.outputs.length, 3);
+  assert.equal(report.outputs.length, 4);
   assert.deepEqual(
     report.outputs.map((item) => item.name),
-    ['dsh-agy-bridge-v1.2.3.tar.gz', 'agy-plugin-dsh-agy-bridge-v1.2.3.zip', 'SHA256SUMS.txt'],
+    ['dsh-agy-bridge-v1.2.3.tar.gz', 'dsh-plugin-dsh-agy-bridge-v1.2.3.tar.gz', 'agy-plugin-dsh-agy-bridge-v1.2.3.zip', 'SHA256SUMS.txt'],
   );
   assert.ok(!existsSync(outDir), 'dry-run 不得创建输出目录');
 });
@@ -344,7 +348,7 @@ test('t25-9 多个 profile 且未指定 --profile 时拒绝盲改', () => {
   assert.equal(readFileSync(join(webDir, 'package.json'), 'utf8'), beforeWeb, '歧义时不得写入任何 profile');
 });
 
-test('t25-11 pack-release 真实打包：两个归档 + SHA256SUMS，中间目录被清理', () => {
+test('t25-11 pack-release 真实打包：三个归档 + SHA256SUMS，中间目录被清理', () => {
   const sandbox = makeSandbox();
   const repo = join(sandbox.root, 'fake-repo');
   const outDir = join(sandbox.root, 'fake-out');
@@ -360,11 +364,11 @@ test('t25-11 pack-release 真实打包：两个归档 + SHA256SUMS，中间目�
   assert.equal(report.tests.pass, 1);
 
   const versionDir = join(outDir, 'v1.2.3');
-  const names = ['dsh-agy-bridge-v1.2.3.tar.gz', 'agy-plugin-dsh-agy-bridge-v1.2.3.zip', 'SHA256SUMS.txt'];
+  const names = ['dsh-agy-bridge-v1.2.3.tar.gz', 'dsh-plugin-dsh-agy-bridge-v1.2.3.tar.gz', 'agy-plugin-dsh-agy-bridge-v1.2.3.zip', 'SHA256SUMS.txt'];
   for (const name of names) assert.ok(existsSync(join(versionDir, name)), `应产出 ${name}`);
 
   const sums = readFileSync(join(versionDir, 'SHA256SUMS.txt'), 'utf8').trim().split(/\r?\n/);
-  assert.equal(sums.length, 2, 'SHA256SUMS 应恰好两行');
+  assert.equal(sums.length, 3, 'SHA256SUMS 应恰好三行');
   for (const line of sums) {
     const [hash, name] = line.split(/\s+/);
     const actual = createHash('sha256').update(readFileSync(join(versionDir, name))).digest('hex');
@@ -395,8 +399,12 @@ test('t25-12 全局权限合并受 DSH_BRIDGE_AGY_HOME 隔离（不写真实 ~/.
     'utf8',
   );
 
-  // 故意不传 --skip-perms：权限合并必须落在沙箱 AGY 根目录里。
-  const res = runScript(sandbox, 'install.mjs', ['--profile=desktop']);
+  const before = readFileSync(configFile, 'utf8');
+  assert.equal(runScript(sandbox, 'install.mjs', ['--profile=desktop', '--apply-perms']).status, 2);
+  assert.equal(runScript(sandbox, 'apply-global-permissions.mjs', []).status, 1);
+  assert.equal(runScript(sandbox, 'install.mjs', ['--profile=desktop', '--acknowledge']).status, 0);
+  assert.equal(readFileSync(configFile, 'utf8'), before);
+  const res = runScript(sandbox, 'install.mjs', ['--profile=desktop', '--apply-perms', '--acknowledge']);
   assert.equal(res.status, 0, res.out);
 
   const config = JSON.parse(readFileSync(configFile, 'utf8'));
@@ -409,6 +417,33 @@ test('t25-12 全局权限合并受 DSH_BRIDGE_AGY_HOME 隔离（不写真实 ~/.
     readdirSync(join(sandbox.agyHome, 'config')).some((name) => name.startsWith('config.json.bak-')),
     '写前必须备份 config.json',
   );
+  grants.allow.push('custom');
+  writeFileSync(configFile, JSON.stringify(config));
+  assert.equal(runScript(sandbox, 'install.mjs', ['--profile=desktop', '--uninstall', '--restore-perms']).status, 0);
+  const restored = JSON.parse(readFileSync(configFile)).userSettings;
+  assert.deepEqual(restored.globalPermissionGrants.allow, ['read_file(*)', 'custom']);
+  assert.deepEqual(restored.globalPermissionGrants.deny, grants.deny);
+  assert.equal(restored.nonWorkspaceFileAccessPolicy, undefined);
+});
+
+test('t25-13 invalid settings or ledger cannot overwrite existing files', () => {
+  const box = makeSandbox();
+  const config = join(box.agyHome, 'config', 'config.json');
+  writeFileSync(config, '{}');
+  mkdirSync(join(box.agyHome, 'antigravity-cli'), { recursive: true });
+  const cli = join(box.agyHome, 'antigravity-cli', 'settings.json');
+  writeFileSync(cli, JSON.stringify({ permissions: { allow: false } }));
+  const run = flag => runScript(box, 'apply-global-permissions.mjs', [flag]).status;
+  assert.equal(run('--acknowledge'), 1);
+  assert.equal(readFileSync(config, 'utf8'), '{}');
+  writeFileSync(cli, '{}');
+  assert.equal(run('--acknowledge'), 0);
+  const ledger = join(box.agyHome, 'dsh-agy-bridge', 'permissions-ledger.json');
+  const original = JSON.parse(readFileSync(ledger));
+  for (const patch of [{file: join(box.root,'foreign')}, {createdFields:[{path:'permissions.deny'}]}]) {
+    writeFileSync(ledger, JSON.stringify({schema:1, entries:[{...original.entries[0], ...patch}]}));
+    assert.equal(run('--revert'), 1);
+  }
 });
 
 test('t25-10 三个入口 --help 退出码为 0', () => {
@@ -417,5 +452,19 @@ test('t25-10 三个入口 --help 退出码为 0', () => {
     const res = runScript(sandbox, script, ['--help']);
     assert.equal(res.status, 0, `${script} --help 应退出 0：${res.out}`);
     assert.match(res.stdout, /用法/);
+  }
+});
+
+test('standalone AGY client rejects remote discovery before sending a credential', async () => {
+  const {readBridgeDiscovery} = await import('../agy-plugin/bin/lib/bridge-client.mjs');
+  const file = join(makeSandbox().root,'invalid.json');
+  writeFileSync(file, JSON.stringify({host:'remote.invalid',port:1234,secret:'dummy'}));
+  const prev = process.env.DSH_AGY_BRIDGE_FILE;
+  try {
+    process.env.DSH_AGY_BRIDGE_FILE = file;
+    assert.equal(readBridgeDiscovery().code,'NON_LOOPBACK_DISCOVERY');
+  } finally {
+    if (prev === undefined) delete process.env.DSH_AGY_BRIDGE_FILE;
+    else process.env.DSH_AGY_BRIDGE_FILE = prev;
   }
 });

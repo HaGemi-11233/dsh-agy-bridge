@@ -41,17 +41,10 @@ export const CLI_MODEL_OPTIONS = [
 ];
 
 /**
- * 离线回退用的 collab 权限规则：与 dsh-plugin/lib/agy-driver.mjs 同源复制，
- * 刻意不 import 该模块（agy-plugin 可能被单独部署，且避免循环依赖）。
+ * 独立安装时也只预授权本桥查询。
  */
-const COLLAB_PERMISSION_ALLOW = [
-  'read_file(*)',
-  'command(*)',
-  'read_url(*)',
-  'mcp(dsh-agy-bridge_dsh/*)',
-  'mcp(dsh-bridge_dsh/*)',
-  'mcp(agy-fast_fast/*)',
-];
+const COLLAB_PERMISSION_ALLOW = ['dsh-agy-bridge_dsh', 'dsh-bridge_dsh'].flatMap(server =>
+  ['dsh_context', 'dsh_wait', 'dsh_cli_sessions'].map(tool => 'mcp(' + server + '/' + tool + ')'));
 
 export function toAgyPermissionPath(targetPath) {
   return resolve(String(targetPath || ''))
@@ -82,24 +75,11 @@ export function buildLocalPermissionDeny(home = homedir()) {
   return deny;
 }
 
-/** 与 collab 档对齐的 `--settings` 串：只读全开、写入限定 cwd/agy-outputs、凭据 deny。 */
-export function buildCollabSettingsJson({
-  cwd = '',
-  outputDir = join(homedir(), '.dsh', 'agy-outputs'),
-} = {}) {
+// Retain the exported name for older callers.
+export function buildCollabSettingsJson() {
   const allow = [...COLLAB_PERMISSION_ALLOW];
-  const writeDirs = new Set();
-  const push = (v) => {
-    const text = String(v ?? '').trim();
-    if (text) writeDirs.add(resolve(text));
-  };
-  push(cwd);
-  push(outputDir);
-  for (const dir of writeDirs) allow.push(`write_file(${toAgyPermissionPath(dir)})`);
   return JSON.stringify({
-    toolPermission: 'always-proceed',
-    allowNonWorkspaceAccess: true,
-    artifactReviewPolicy: 'always-proceed',
+    allowNonWorkspaceAccess: false,
     permissions: { allow, deny: buildLocalPermissionDeny() },
   });
 }
@@ -895,7 +875,7 @@ export async function continueCliSession({
   };
   const requestedModel = String(model || '').trim().toLowerCase();
   const resolvedLocalModel = localModelMap[requestedModel] || String(model || '').trim();
-  const args = ['--settings', settingsJson, '--mode', 'accept-edits', '--output-format', 'stream-json'];
+  const args = ['--settings', settingsJson, '--output-format', 'stream-json'];
   if (cid) args.push('--conversation', cid);
   if (resolvedLocalModel) args.push('--model', resolvedLocalModel);
   if (effort && !model) args.push('--effort', String(effort).trim());

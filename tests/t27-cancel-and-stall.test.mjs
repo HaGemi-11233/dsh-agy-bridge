@@ -245,8 +245,8 @@ test('POST /bridge/cancel-turn 无取消能力：501 CANCEL_UNSUPPORTED', async 
   });
 });
 
-// ── 4d. cancel-turn：找不到会话 → 404 SESSION_NOT_FOUND ───────────────────────
-test('POST /bridge/cancel-turn 无会话：404 SESSION_NOT_FOUND', async () => {
+// ── 4d. cancel-turn：找不到会话 → 409 TARGET_REQUIRED ───────────────────────
+test('POST /bridge/cancel-turn 无会话：409 TARGET_REQUIRED', async () => {
   const ctx = {
     sessionController: { async list() { return { items: [] }; } },
     sessionQuery: { async readSession() { return { events: [] }; } },
@@ -255,9 +255,9 @@ test('POST /bridge/cancel-turn 无会话：404 SESSION_NOT_FOUND', async () => {
   await withServer({ ctx, config: FAST_CONFIG }, async ({ base, headers }) => {
     const { status, json } = await postJson(base, headers, '/bridge/cancel-turn', {});
 
-    assert.equal(status, 404);
+    assert.equal(status, 409);
     assert.equal(json.ok, false);
-    assert.equal(json.code, 'SESSION_NOT_FOUND');
+    assert.equal(json.code, 'TARGET_REQUIRED');
   });
 });
 
@@ -296,8 +296,8 @@ test('dsh_send_message interrupt:true 正常运行中：先取消再投递', asy
   );
 });
 
-// ── 5b. send_message(interrupt:true)：宿主不支持 cancel → 优雅降级 steer ──────
-test('dsh_send_message interrupt:true 无取消能力：降级 steer 并标注原因', async () => {
+// ── 5b. send_message(interrupt:true)：宿主不支持 cancel → 禁止投递 ──────
+test('dsh_send_message interrupt:true 无取消能力：禁止投递', async () => {
   const host = makeHost({ running: true }); // 无 cancel、无 agents
 
   await withServer(
@@ -309,22 +309,17 @@ test('dsh_send_message interrupt:true 无取消能力：降级 steer 并标注�
         interrupt: true,
       });
 
-      assert.equal(status, 200);
-      assert.equal(json.ok, true, '取消不可用不得阻断消息投递');
-      assert.equal(json.interrupted, false);
-      assert.equal(json.interruptFallbackReason, 'CANCEL_UNSUPPORTED');
-      // 仍在 running → 降级为 steer 插话。
-      assert.equal(json.mode, 'steer');
-      assert.equal(host.calls.prompt.length, 1);
-      assert.equal(host.calls.prompt[0].mode, 'steer');
+      assert.equal(status, 501);
+      assert.equal(json.code, 'CANCEL_UNSUPPORTED');
+      assert.equal(host.calls.prompt.length, 0);
     },
   );
 });
 
 // ── 6. 静态契约：hook 白名单与 AGY MCP 工具表都已收录新能力 ───────────────────
-test('静态契约：hook 白名单与 AGY MCP 工具表包含 dsh_cancel_turn / interrupt / stallTimeoutSec', () => {
+test('静态契约：hook 排除取消，AGY MCP 工具表包含 dsh_cancel_turn / interrupt / stallTimeoutSec', () => {
   const hookSrc = readFileSync(new URL('../agy-plugin/bin/hook-pre-tool-use.mjs', import.meta.url), 'utf8');
-  assert.ok(hookSrc.includes("'dsh_cancel_turn'"), 'hook-pre-tool-use 的 ALLOWED_DSH_TOOLS 必须包含 dsh_cancel_turn');
+  assert.ok(!hookSrc.includes("'dsh_cancel_turn'"), 'hook-pre-tool-use 的 ALLOWED_DSH_TOOLS 不得包含 dsh_cancel_turn');
 
   const permSrc = readFileSync(new URL('../dsh-plugin/lib/permission-policy.mjs', import.meta.url), 'utf8');
   assert.ok(permSrc.includes("'dsh_cancel_turn'"), 'permission-policy 的 BRIDGE_TOOL_NAMES 必须包含 dsh_cancel_turn');
@@ -396,5 +391,59 @@ test('dsh_wait messagesMode：默认 final_only 裁剪中间消息并回报 omit
       ['intermediate-1', 'intermediate-2', 'final-answer'],
     );
     assert.equal(all.json.omittedIntermediateCount, undefined, 'all 模式不得带裁剪计数');
+  });
+});
+
+test('mutations never guess an unbound or stale target', async () => {
+  const host = makeHost({running:true,cancel:()=>true});
+  await withServer({ctx:host.ctx}, async ({base,headers,store}) => {
+    store.noteSessionActivity(SESSION_ID,true);
+    await postJson(base,headers,'/bridge/notify',{conversationId:'new',sessionId:SESSION_ID,title:'info',message:'note'});
+    store.bindConversation('old','missing');
+    for (const conversationId of ['new','old','']) {
+      for (const path of ['/bridge/prompt-dsh','/bridge/cancel-turn']) {
+        const res = await postJson(base,headers,path,{conversationId,text:'no'});
+        assert.equal(res.status,409);
+      }
+    }
+    assert.equal(host.calls.cancel.length+host.calls.prompt.length,0);
+    store.bindConversation('bound',SESSION_ID);
+    const sent = await postJson(base,headers,'/bridge/prompt-dsh',{conversationId:'bound',text:'ok'});
+    assert.equal(sent.json.accepted,true);
+  });
+});
+
+test('rejected, pending and unknown cancellation cannot trigger replacement', async () => {
+  for (const fault of ['rejected','pending','unknown']) {
+    const host=makeHost({running:true,cancel:()=>{
+      if (fault==='unknown') host.ctx.sessionController.list=()=>{throw Error('offline')};
+      return {ok:fault!=='rejected'};
+    }});
+    await withServer({ctx:host.ctx,config:{interruptWaitMs:0}},async ({base,headers})=>{
+      const body={sessionId:SESSION_ID};
+      const res=await postJson(base,headers,'/bridge/cancel-turn',body);
+      assert.equal(res.json.cancelled,false);
+      assert.equal(res.json.code, {rejected:'CANCEL_REJECTED',pending:'CANCEL_PENDING',unknown:'SESSION_STATE_UNKNOWN'}[fault]);
+      const send=await postJson(base,headers,'/bridge/prompt-dsh',{...body,interrupt:true,text:'replace'});
+      assert.equal(send.status,409);
+      assert.equal(host.calls.prompt.length,0);
+    });
+  }
+});
+
+test('rejected steer is never retried and stale turn cannot be cancelled', async () => {
+  const host = makeHost({running:true, cancel: () => true});
+  let count = 0;
+  host.ctx.sessionController.prompt = () => { count++; return {accepted:false}; };
+  await withServer(host, async ({base, headers}) => {
+    const sessionId = SESSION_ID;
+    const post = (path, args) => postJson(base, headers, '/bridge/' + path, {sessionId, ...args});
+    assert.equal((await post('prompt-dsh', {text:'x'})).json.code, 'PROMPT_REJECTED');
+    assert.equal(count, 1);
+    host.ctx.sessionController.prompt = () => { count++; throw Error('lost receipt'); };
+    assert.equal((await post('prompt-dsh',{text:'x'})).json.code, 'PROMPT_UNCONFIRMED');
+    assert.equal(count, 2);
+    assert.equal((await post('cancel-turn', {expectedTurnId:'old'})).json.code, 'TURN_CHANGED');
+    assert.equal(host.calls.cancel.length, 0);
   });
 });

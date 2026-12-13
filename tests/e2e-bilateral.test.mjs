@@ -314,7 +314,7 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'agy-co
     // 4. AGY -> DSH: dsh_send_message -> sessionController.prompt (never agent.inject)
     const sendRes = await mcpClient.request('tools/call', {
       name: 'dsh_send_message',
-      arguments: { text: 'Please review PR #42', mode: 'auto' },
+      arguments: { sessionId: 'dsh-sess-1', text: 'Please review PR #42', mode: 'auto' },
     });
     assert.equal(sendRes.result.isError, undefined);
     assert.equal(host.prompted.length, 1);

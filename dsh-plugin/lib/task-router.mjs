@@ -203,6 +203,42 @@ function pickAgyModel({ complexity, model, quotaState }) {
   };
 }
 
+const EMPTY_SENT_DATA = Object.freeze({
+  categories: Object.freeze([]),
+  labels: Object.freeze([]),
+  chars: 0,
+  truncated: false,
+});
+
+/**
+ * 路由器可观测信息：默认纯规则时 `enabled:false` 且 `sentData` 为空；
+ * 只有真正调用模型分类时才带 provider / model / fallback 与外发数据类别。
+ * 注意：这里只放类别与规模，任何情况下都不回传任务原文。
+ */
+function rulesRouterInfo(reason = 'rules-only') {
+  return {
+    enabled: false,
+    source: 'rules',
+    provider: '',
+    model: '',
+    fallback: false,
+    sentData: EMPTY_SENT_DATA,
+    reason,
+  };
+}
+
+function llmRouterInfo(decision) {
+  return {
+    enabled: true,
+    source: 'deepseek-flash',
+    provider: decision.llmProvider || '',
+    model: decision.llmModel || '',
+    fallback: decision.llmFallback === true,
+    sentData: decision.llmSentData || EMPTY_SENT_DATA,
+    reason: decision.cached ? 'classified-cache' : 'classified',
+  };
+}
+
 /**
  * 判定一个任务应该由 DSH 本地做、外派 AGY、还是合并委派。
  *
@@ -354,6 +390,7 @@ export function routeTask({
     reason,
     steps,
     routerSource: 'rules',
+    routerLlm: rulesRouterInfo('rules-only'),
     quota: quotaState,
     matches: {
       dsh: dshKinds,
@@ -366,8 +403,10 @@ export function routeTask({
 }
 
 /**
- * 异步路由判定：允许调用免费 DeepSeekFlash 模型进行小上下文语义判断，
+ * 异步路由判定：默认**纯规则**（0 网络）；只有调用方显式 `useLlm: true`（生产路径由
+ * `config.routerLlm === true` 门控）才尝试小上下文语义判断。
  * 配额降档与显式 model 豁免仍由确定性逻辑把关；LLM 不可用或超时静默回退 `routeTask()`。
+ * 兜底探测默认关闭，只有显式 `llmAllowDefaultFallback: true` 才允许碰可能计费的默认 provider。
  */
 export async function routeTaskAsync({
   task = '',
@@ -376,26 +415,34 @@ export async function routeTaskAsync({
   hint = '',
   model = '',
   quota = null,
-  useLlm = true,
+  useLlm = false,
   llm = null,
   llmClassifier = null,
   llmRoutes = null,
   llmProviders = null,
   llmDenyProviders = null,
-  llmAllowDefaultFallback = true,
+  llmAllowDefaultFallback = false,
   llmTimeoutMs,
   llmMode = 'ambiguous',
 } = {}) {
   const base = routeTask({ task, files, addDirs, hint, model, quota });
   const normalizedHint = String(hint || '').trim().toLowerCase();
-  const effectiveLlmMode = useLlm === false ? 'off' : normalizeLlmMode(llmMode);
-  if (ROUTE_TARGETS.includes(normalizedHint) || effectiveLlmMode === 'off') {
-    return base;
+  const llmEnabled = useLlm === true;
+  const effectiveLlmMode = llmEnabled ? normalizeLlmMode(llmMode) : 'off';
+
+  // 默认纯规则：没有显式 useLlm:true（由 config.routerLlm === true 门控）就绝不发模型请求。
+  if (!llmEnabled) return { ...base, routerLlm: rulesRouterInfo('llm-disabled') };
+  // 调用方显式 hint 已定案，或档位 off：0 网络。
+  if (ROUTE_TARGETS.includes(normalizedHint)) {
+    return { ...base, routerLlm: rulesRouterInfo('explicit-hint') };
+  }
+  if (effectiveLlmMode === 'off') {
+    return { ...base, routerLlm: rulesRouterInfo('mode-off') };
   }
   // 默认档（ambiguous）：确定性规则已经高置信度定案时不再花一次 LLM 请求，
   // 高置信度信号（shell/测试/浏览器/看图/联网/生图/审美/架构/审计）全部 0 网络直出。
   if (effectiveLlmMode === 'ambiguous' && base.confidence === 'high') {
-    return base;
+    return { ...base, routerLlm: rulesRouterInfo('high-confidence-rules') };
   }
   const decision = await classifyWithDeepSeekFlash({
     task,
@@ -406,10 +453,10 @@ export async function routeTaskAsync({
     routes: llmRoutes,
     providers: llmProviders,
     denyProviders: llmDenyProviders,
-    allowDefaultFallback: llmAllowDefaultFallback !== false,
+    allowDefaultFallback: llmAllowDefaultFallback === true,
     timeoutMs: llmTimeoutMs,
   });
-  if (!decision) return base;
+  if (!decision) return { ...base, routerLlm: rulesRouterInfo('llm-unavailable') };
 
   const target = decision.target;
   const steps = Array.isArray(decision.steps) && decision.steps.length > 0 ? decision.steps : [target];
@@ -442,6 +489,7 @@ export async function routeTaskAsync({
     rule: `DeepSeekFlash 小上下文语义路由 (${decision.llmRoute}) + §8 分工表`,
     reason: decision.reason || base.reason,
     routerSource: 'deepseek-flash',
+    routerLlm: llmRouterInfo(decision),
     llmRoute: decision.llmRoute,
   };
 }
@@ -478,6 +526,17 @@ export function formatRouteAdvice(route = {}) {
     }
   }
   lines.push(`- 依据: ${route.rule || '—'}`);
+  const router = route.routerLlm;
+  if (router?.enabled) {
+    const cats = Array.isArray(router.sentData?.categories) ? router.sentData.categories : [];
+    const sent = cats.length > 0 ? cats.join(', ') : '无';
+    const chars = Number(router.sentData?.chars) > 0 ? `，约 ${router.sentData.chars} 字符` : '';
+    lines.push(
+      `- 路由器: ${router.provider || '?'}/${router.model || '?'}（回退=${router.fallback ? '是' : '否'}；外发数据=${sent}${chars}）`,
+    );
+  } else {
+    lines.push(`- 路由器: 纯规则，未调用模型、0 外发（${router?.reason || 'llm-disabled'}）`);
+  }
   if (route.reason) lines.push(`- 判断: ${route.reason}`);
   if (Array.isArray(route.steps) && route.steps.length > 1) {
     lines.push(`- 分步: ${route.steps.map((s) => s.toUpperCase()).join(' → ')}`);

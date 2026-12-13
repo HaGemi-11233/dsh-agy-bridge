@@ -27,6 +27,8 @@ import {
   observeAssistant,
 } from '../dsh-plugin/lib/progress-rules/state.mjs';
 import { findForbiddenProhibition } from '../dsh-plugin/lib/progress-rules/templates.mjs';
+import { BridgeStore } from '../dsh-plugin/lib/bridge-store.mjs';
+import { createProgressSink } from '../dsh-plugin/lib/host-progress.mjs';
 
 function resetActiveFlag() {
   try {
@@ -292,4 +294,74 @@ test('t31-6 可选硬闸：streak 达标后按步原子拦截静默步的工具�
   const repeated = await emitWaterfall(rig, 'tools/pre-execute', { agent: { session }, name: 'ops_bash' });
   assert.equal(repeated.kind, 'deny', '同一步的并发调用必须同样被拦（原子）');
   dispose();
+});
+
+/** 真实 sink + store：运行期 liveTextPreview 只收 text-delta，尾部≤512，空闲为空。 */
+test('t31-7 liveTextPreview 仅收公开正文、尾部≤512、空闲为空', () => {
+  resetActiveFlag();
+  const store = new BridgeStore({ auditFile: '' });
+  try {
+    const sink = createProgressSink(store);
+    const id = 'session-live-preview';
+    const agent = { session: { id } };
+    const frame = (revision, chunk) => ({ agent, frame: { type: 'chunk', revision, chunk } });
+
+    // 回合未开始：text-delta 也不得产生预览，字段为空（null 或 undefined）。
+    sink.stream(frame(0, { type: 'text-delta', text: '空闲期必须丢弃' }));
+    assert.equal(store.progressFor(id).liveTextPreview ?? null, null);
+
+    store.noteSessionActivity(id, true);
+    // 推理与工具参数不得进入预览（只有 text-delta 有入径）。
+    sink.stream(frame(1, { type: 'reasoning-delta', text: 'THINK-SECRET' }));
+    sink.stream(frame(2, { type: 'tool-call-delta', name: 'ops_bash', argumentsDelta: '{"command":"SECRET"}' }));
+    assert.equal(store.progressFor(id).liveTextPreview ?? null, null, '推理/工具参数不得泄漏到预览');
+
+    sink.stream(frame(3, { type: 'text-delta', text: '公开正文' }));
+    assert.equal(store.progressFor(id).liveTextPreview, '公开正文');
+
+    const long = 'x'.repeat(900);
+    sink.stream(frame(4, { type: 'text-delta', text: long }));
+    const preview = store.progressFor(id).liveTextPreview;
+    assert.equal(typeof preview, 'string');
+    assert.ok(preview.length <= 512, `预览必须≤512，实际 ${preview.length}`);
+    assert.equal(preview, `公开正文${long}`.slice(-512), '只保留最新正文尾部');
+
+    // 回合结束即清空；结束后的迟到帧不得复活预览。
+    store.noteSessionActivity(id, false);
+    assert.equal(store.progressFor(id).liveTextPreview ?? null, null);
+    sink.stream(frame(9, { type: 'text-delta', text: '迟到帧' }));
+    assert.equal(store.progressFor(id).liveTextPreview ?? null, null, '空闲期不得复活预览');
+    store.noteSessionActivity(id, true);
+    sink.stream(frame(0, {type:'text-delta',text:'next'}));
+    assert.equal(store.progressFor(id).liveTextPreview, 'next');
+  } finally {
+    store.dispose();
+  }
+});
+
+/** 重复 revision 由 sink 丢弃；不同 revision 的相同文本必须保留（正文确实重复）。 */
+test('t31-8 重复 revision 去重，不同 revision 相同文本保留', () => {
+  const store = new BridgeStore({ auditFile: '' });
+  try {
+    const sink = createProgressSink(store);
+    const id = 'session-live-dedupe';
+    const agent = { session: { id } };
+    const frame = (revision, text) => ({ agent, frame: { type: 'chunk', revision, chunk: { type: 'text-delta', text } } });
+
+    store.noteSessionActivity(id, true);
+    sink.stream(frame(0, '第一次'));
+    assert.equal(store.progressFor(id).liveTextPreview, '第一次');
+
+    sink.stream(frame(0, '重复帧'));
+    assert.equal(store.progressFor(id).liveTextPreview, '第一次', '同 revision 重复帧必须丢弃');
+
+    sink.stream(frame(-1, '迟到帧'));
+    assert.equal(store.progressFor(id).liveTextPreview, '第一次', '更小 revision 的迟到帧必须丢弃');
+
+    sink.stream(frame(1, '相同'));
+    sink.stream(frame(2, '相同'));
+    assert.equal(store.progressFor(id).liveTextPreview, '第一次相同相同', '不同 revision 的相同文本必须保留');
+  } finally {
+    store.dispose();
+  }
 });

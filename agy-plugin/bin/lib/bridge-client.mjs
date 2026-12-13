@@ -19,7 +19,10 @@ export function readBridgeDiscovery() {
       return { ok: false, code: 'INVALID_DISCOVERY', file, error: 'Bridge discovery file is malformed' };
     }
     const host = typeof data.host === 'string' && data.host ? data.host : '127.0.0.1';
-    return { ok: true, file, host, port: data.port, secret: data.secret, data };
+    if (!['127.0.0.1','localhost','::1','[::1]'].includes(host)) {
+      return {ok:false, code:'NON_LOOPBACK_DISCOVERY', error:'Bridge must be local'};
+    }
+    return { ok: true, file, host:host === '::1' ? '[::1]' : host, port: data.port, secret: data.secret, data };
   } catch (e) {
     return {
       ok: false,
@@ -45,6 +48,7 @@ export async function callBridge(path, { method = 'GET', body, timeoutMs = 15_00
   const init = {
     method,
     headers,
+    redirect: 'error',
     signal: AbortSignal.timeout(timeoutMs),
   };
   if (body !== undefined) {

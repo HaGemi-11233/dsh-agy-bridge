@@ -7,4 +7,4 @@
         portFallback: true
         injectPromptContext: true
         defaultSessionPermissionMode: "workspace-write"
-        defaultSessionApprovalPolicy: "never"
+        defaultSessionApprovalPolicy: "ask"
