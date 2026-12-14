@@ -264,9 +264,10 @@ export class BridgeStore {
   /**
    * B4：把一条 DSH 终态消息（user / assistant）实时追加进该会话的对话归档。
    *
-   * 反向对照三端桥 `bridge-store.mjs` 的 `#exportTerminalTurn`：调用点只在「消息已终态」时
-   * 发生，且整条链路是**旁路** —— 归档写失败只返回 `{ ok: false }`，绝不抛异常、
-   * 绝不阻塞等待主路径。`appendDshDialogueTurn` 自身对 `seq` 幂等（DUPLICATE_SEQ），
+   * 调用点只在「消息已终态」时发生，且整条链路是**旁路** —— 归档写失败只返回
+   * `{ ok: false, skipped: true }`，绝不抛异常、绝不阻塞等待主路径。写入按
+   * `sessionId` 串行排队（见 `#exportTerminalTurn`），保证同一会话的对话顺序与
+   * `seq` 一致；`appendDshDialogueTurn` 自身对 `seq` 幂等（DUPLICATE_SEQ），
    * 因此重复采样同一回合不会写出重复条目。
    *
    * @param {string} sessionId
@@ -284,30 +285,56 @@ export class BridgeStore {
     }
     const text = typeof message?.text === 'string' ? message.text : '';
     if (text.trim() === '') return { ok: false, skipped: true, reason: 'CONTENT_EMPTY' };
+    this.#exportTerminalTurn(id, {
+      ...(this.dialogueArchiveRoot ? { archiveRoot: this.dialogueArchiveRoot } : {}),
+      provider: 'dsh',
+      sessionId: id,
+      role,
+      content: text,
+      ...(typeof message.title === 'string' && message.title.trim() ? { title: message.title.trim() } : {}),
+      ...(typeof message.workspaceRoot === 'string' && message.workspaceRoot.trim()
+        ? { workspaceRoot: message.workspaceRoot.trim() }
+        : {}),
+      ...(Number.isFinite(Number(message.seq)) ? { seq: Number(message.seq) } : {}),
+    });
+    return { ok: true, queued: true, sessionId: id };
+  }
+
+  /**
+   * 把一条终态消息排进该会话的导出队列：同一 `sessionId` 严格串行（先入先出），
+   * 不同会话互不阻塞。任何写入失败都在队列内被吞掉 —— 归档是旁路，绝不改变
+   * 主路径的返回值或时序。
+   *
+   * @param {string} sessionId
+   * @param {Record<string, any>} payload
+   */
+  #exportTerminalTurn(sessionId, payload) {
     try {
-      return (
-        appendDshDialogueTurn({
-          ...(this.dialogueArchiveRoot ? { archiveRoot: this.dialogueArchiveRoot } : {}),
-          provider: 'dsh',
-          sessionId: id,
-          role,
-          content: text,
-          ...(typeof message.title === 'string' && message.title.trim()
-            ? { title: message.title.trim() }
-            : {}),
-          ...(typeof message.workspaceRoot === 'string' && message.workspaceRoot.trim()
-            ? { workspaceRoot: message.workspaceRoot.trim() }
-            : {}),
-          ...(Number.isFinite(Number(message.seq)) ? { seq: Number(message.seq) } : {}),
-        }) || { ok: false, reason: 'EXPORT_FAILED' }
-      );
-    } catch (error) {
-      // 归档必须永远静默失败：这条路径在等待回合的收口里。
-      return {
-        ok: false,
-        reason: 'EXPORT_FAILED',
-        error: error instanceof Error ? error.message : String(error),
-      };
+      if (!this._dialogueExportQueues) this._dialogueExportQueues = new Map();
+      const prev = this._dialogueExportQueues.get(sessionId) || Promise.resolve();
+      const next = prev
+        .then(() => appendDshDialogueTurn(payload))
+        .catch(() => {
+          /* 归档必须永远静默失败：这条路径在等待回合的收口里。 */
+        })
+        .finally(() => {
+          if (this._dialogueExportQueues?.get(sessionId) === next) {
+            this._dialogueExportQueues.delete(sessionId);
+          }
+        });
+      this._dialogueExportQueues.set(sessionId, next);
+    } catch {
+      /* 排队本身也不允许影响主路径 */
+    }
+  }
+
+  /**
+   * 等所有在途归档写落地（关停与测试用）。空队列时立即 resolve。
+   */
+  async flushDialogueExports() {
+    if (!this._dialogueExportQueues || this._dialogueExportQueues.size === 0) return;
+    while (this._dialogueExportQueues.size > 0) {
+      await Promise.allSettled([...this._dialogueExportQueues.values()]);
     }
   }
 

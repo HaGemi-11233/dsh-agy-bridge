@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { callBridge } from './lib/bridge-client.mjs';
 import { renderExecResult } from './lib/exec-render.mjs';
+import { compactResponse, isVerboseResponse } from './lib/sparse-response.mjs';
 import * as cliSessionsModule from './lib/cli-sessions.mjs';
 import {
   continueCliSession,
@@ -310,7 +311,11 @@ const TOOLS = [
       'Read one session by Session ID across the bilateral bridge (DSH / AGY): the human-visible dialogue '
       + '(view="dialogue", optional fromTurn/toTurn slice) or per-turn tool evidence (view="evidence" + turn). '
       + 'provider="auto" probes both hosts and refuses an id that matches several instead of guessing; '
-      + 'retry with provider="dsh" or provider="agy" from candidates. Never read native transcript/log files directly.',
+      + 'retry with provider="dsh" or provider="agy" from candidates. Never read native transcript/log files directly. '
+      + 'A dialogue reply carries its full text exactly once, inside content; structuredContent drops text/turns '
+      + 'as a slim index (all other business fields kept) — pass verbose:true to restore the complete payload. '
+      + 'When the reply is truncated, continue from nextLine (read_file StartLine) or nextTurn (fromTurn); '
+      + 'never use returnedRange.toTurn+1.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -331,8 +336,84 @@ const TOOLS = [
         toTurn: { type: 'integer', description: 'Last turn to include (dialogue; inclusive).' },
         turn: { type: 'integer', description: 'Target turn for view="evidence".' },
         maxChars: { type: 'integer', description: 'Text budget per item/output (optional).' },
+        verbose: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Restore the full structuredContent (including text/turns; default drops them since content already carries the text once).',
+        },
       },
       required: ['sessionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_dialogue_library',
+    description:
+      'Browse/search the bilateral dialogue archive index (DSH + AGY) through the DSH bridge. '
+      + 'action="list" pages indexed sessions (optional provider/status/time filters), '
+      + 'action="search" runs full-text search over recorded turns (query is required and enforced locally: '
+      + 'a missing query never reaches the bridge), action="status" reports library + sync-scheduler health. '
+      + 'Read-only: never triggers a sync/export. Responses are sparse by default; pass verbose:true for the raw payload.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'search', 'status'],
+          default: 'list',
+          description: 'list = indexed sessions; search = full-text query; status = library/scheduler health.',
+        },
+        query: { type: 'string', description: 'Search text (required for action="search"; checked locally).' },
+        providers: {
+          type: 'array',
+          items: { type: 'string', enum: ['dsh', 'agy'] },
+          description: 'Filter by owning host.',
+        },
+        sessionIds: { type: 'array', items: { type: 'string' }, description: 'Restrict a search to these sessions.' },
+        role: { type: 'string', enum: ['user', 'assistant'], description: 'Restrict a search to one speaker.' },
+        status: { type: 'array', items: { type: 'string' }, description: 'list only: index status filter.' },
+        searchableOnly: { type: 'boolean', description: 'list only: hide entries without searchable text.' },
+        sinceMs: { type: 'number', description: 'Only entries/turns at or after this epoch ms.' },
+        untilMs: { type: 'number', description: 'Only entries/turns at or before this epoch ms.' },
+        limit: { type: 'number', description: 'Page size (server default applies when omitted).' },
+        cursor: { type: 'string', description: 'Opaque cursor from a previous page.' },
+        maxMatchesPerSession: { type: 'number', description: 'search only: cap on hits per session.' },
+        caseSensitive: { type: 'boolean', description: 'search only: case-sensitive matching.' },
+        scope: {
+          type: 'string',
+          enum: ['current', 'allowed', 'all'],
+          description: 'Workspace visibility scope (default allowed when no currentWorkspace is given).',
+        },
+        currentWorkspace: { type: 'string', description: 'Workspace to scope the query to.' },
+        callerRoots: { type: 'array', items: { type: 'string' }, description: 'Narrow (never widen) the caller view.' },
+        jobId: { type: 'string', description: 'status only: report one sync job.' },
+        verbose: { type: 'boolean', default: false, description: 'Return the full unsimplified payload.' },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_dialogue_sync',
+    description:
+      'Trigger an asynchronous dialogue-library sync through the DSH bridge (writes/refreshes the archive index). '
+      + 'Returns 202 + jobId immediately; poll progress with dsh_dialogue_library(action="status", jobId="..."). '
+      + 'A forced re-index is never exposed to callers: the client strips any force field before the request.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        providers: {
+          type: 'array',
+          items: { type: 'string', enum: ['dsh', 'agy'] },
+          description: 'Limit the run to these hosts.',
+        },
+        sinceMs: { type: 'number', description: 'Only scan entries at or after this epoch ms.' },
+        limit: { type: 'number', description: 'Max entries to scan this run.' },
+        concurrency: { type: 'number', description: 'Parallel scan concurrency.' },
+        verbose: { type: 'boolean', default: false, description: 'Return the full unsimplified payload.' },
+      },
+      required: [],
       additionalProperties: false,
     },
   },
@@ -456,6 +537,24 @@ const TOOLS = [
   },
 ];
 
+// ── 稀疏回传（默认开启） ─────────────────────────────────────────────────────
+/**
+ * 每个工具都接受同一个可选开关 `verbose`：`true` 时回包保持完整、不做稀疏裁剪
+ * （也可用环境变量 `DSH_BRIDGE_VERBOSE_RESPONSE=1` 全局打开）。这里统一补进 schema，
+ * 免得各工具逐个漏写：`additionalProperties: false` 的工具若不带该字段，调用方
+ * 合法地传 verbose 反而会被判成非法参数。
+ */
+for (const tool of TOOLS) {
+  const props = tool?.inputSchema?.properties;
+  if (props && typeof props === 'object' && !Object.prototype.hasOwnProperty.call(props, 'verbose')) {
+    props.verbose = {
+      type: 'boolean',
+      default: false,
+      description: 'Return the full unsimplified payload (default false: sparse).',
+    };
+  }
+}
+
 function withConvId(args) {
   const cid = args.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '';
   return cid ? { ...args, conversationId: cid } : { ...args };
@@ -470,7 +569,20 @@ const QUOTE_PROVIDERS = new Set(['auto', 'dsh', 'agy']);
 const QUOTE_VIEWS = new Set(['dialogue', 'evidence']);
 /** 读会话要翻本地留档，大会话几十 MB：比常规只读路由给更宽的预算。 */
 const QUOTE_BRIDGE_TIMEOUT_MS = 30_000;
+/** 对话库 list/search 要扫索引分页，给与 quote 同级的读预算。 */
+const DIALOGUE_LIBRARY_TIMEOUT_MS = 30_000;
 const QUOTE_DEFAULT_TEXT_BUDGET = 1200;
+
+/**
+ * `structuredContent` 黑名单：成功 dialogue 回包的正文只保留在 `content` 一份。
+ *
+ * 桥的 `/bridge/quote` 回包里 `text` 是整段正文（可能十几 KB），`turns` 是逐轮元数据 +
+ * 正文引用。两者同时进 `content` 与 `structuredContent` 会让同一份正文在 MCP 回包里出现
+ * 两遍（体积翻倍）。这里**只剔除这两个键**，其余业务字段（returnedRange / totalTurns /
+ * nextLine / nextTurn / dialoguePath / reused / degraded …）全部保留。
+ */
+const QUOTE_STRUCTURED_DROP_KEYS = new Set(['text', 'turns']);
+
 
 /** 正整数才收；其余（含 0、负数、小数、字符串垃圾）一律返回 undefined，交给服务端默认。 */
 function quoteInt(value) {
@@ -591,6 +703,61 @@ function renderQuoteEvidence(items, budget) {
   return lines;
 }
 
+/**
+ * dialogue 视图的成功回包头部：`[<provider>] <sessionId> · dialogue · turns a–b of n`
+ * 加一行 `dialoguePath`（按实际存在字段拼接，缺的段直接不出现）。
+ */
+function quoteDialogueHead(res, request) {
+  const sessionId = res.sessionId || request.sessionId || '(unknown)';
+  const provider = res.provider || request.provider || 'unknown';
+  const segments = [`[${provider}] ${sessionId}`, 'dialogue'];
+  const range = res.returnedRange && typeof res.returnedRange === 'object' ? res.returnedRange : {};
+  const fromTurn = quoteInt(range.fromTurn ?? res.fromTurn);
+  const toTurn = quoteInt(range.toTurn ?? res.toTurn);
+  const totalTurns = quoteInt(res.totalTurns);
+  if (fromTurn !== undefined && toTurn !== undefined) {
+    segments.push(
+      totalTurns !== undefined ? `turns ${fromTurn}–${toTurn} of ${totalTurns}` : `turns ${fromTurn}–${toTurn}`,
+    );
+  }
+  const head = [segments.join(' · ')];
+  const dialoguePath = typeof res.dialoguePath === 'string' ? res.dialoguePath.trim() : '';
+  if (dialoguePath !== '') head.push(dialoguePath);
+  return { head, sessionId, provider, dialoguePath };
+}
+
+/**
+ * 截断尾部：只给两条**可执行**的精确续读坐标。
+ *
+ * `nextLine` / `nextTurn` 由桥按真实切片算出（行中截断 / 轮内截断都允许重读），这里
+ * 绝不把 `returnedRange.toTurn + 1` 当续读轮次——切片是整轮拼接后按字符截断的。
+ */
+function renderQuoteContinuation(res, meta) {
+  const hints = [];
+  const nextLine = quoteInt(res.nextLine);
+  if (nextLine !== undefined && meta.dialoguePath !== '') {
+    hints.push(`read_file("${meta.dialoguePath}", StartLine=${nextLine})`);
+  }
+  const nextTurn = quoteInt(res.nextTurn);
+  if (nextTurn !== undefined) {
+    hints.push(
+      `dsh_quote_session({ provider: "${meta.provider}", sessionId: "${meta.sessionId}", fromTurn: ${nextTurn} })`,
+    );
+  }
+  if (hints.length === 0) {
+    return ['', '续读：本切片被 maxChars 截断，请缩小 fromTurn/toTurn 或加大 maxChars 重读。'];
+  }
+  return ['', '续读（本切片被 maxChars 截断，按下列精确坐标重读，不要用 returnedRange.toTurn+1 猜）:', ...hints];
+}
+
+/** 成功 dialogue 回包：极简头部 + 正文原样透出（不 trim、不二次截断）+ 精确续读提示。 */
+function renderQuoteDialogueSlice(res, request) {
+  const meta = quoteDialogueHead(res, request);
+  const lines = [...meta.head, '', res.text];
+  if (res.truncated === true) lines.push(...renderQuoteContinuation(res, meta));
+  return lines.join('\n');
+}
+
 function renderQuoteResult(res, request) {
   if (!res || typeof res !== 'object') {
     return `dsh_quote_session 空回包（${request.sessionId}）: ${quoteClip(res, 400) || '(no body)'}`;
@@ -606,6 +773,11 @@ function renderQuoteResult(res, request) {
     }
     if (res.raw !== undefined) lines.push(`原始回包: ${quoteClip(res.raw, 400)}`);
     return lines.join('\n');
+  }
+  // 成功 dialogue 且带回整段正文：极简头部 + 正文原样一份（不 trim、不二次硬截断）。
+  // evidence 视图与旧版「无 text、只有 turns/dialogue 数组」的回包继续走下面的兼容渲染。
+  if (view === 'dialogue' && typeof res.text === 'string' && res.text !== '') {
+    return renderQuoteDialogueSlice(res, request);
   }
   const lines = [head];
   const budget = request.maxChars || QUOTE_DEFAULT_TEXT_BUDGET;
@@ -632,6 +804,30 @@ function renderQuoteResult(res, request) {
     lines.push('', `清单: ${quoteClip(res.manifest, 600)}`);
   }
   return lines.join('\n');
+}
+
+/**
+ * `dsh_quote_session` 的 structuredContent 出口。
+ *
+ * 默认与其它工具同一套稀疏规则（`compactResponse`），但**成功且 view=dialogue 且带
+ * 字符串 text** 的回包额外用黑名单剔除 `text` / `turns`：完整正文已经原样进了 `content`，
+ * 同一份正文不必在结构化回包里再出现一次（11 轮 ~13KB 的会话会直接把回包撑到两倍）。
+ *
+ * `verbose: true` 或 `DSH_BRIDGE_VERBOSE_RESPONSE=1` 时保留完整结构（含 text / turns）；
+ * 错误、候选会话、旧版无 text 回包（evidence、turns/dialogue 数组）也保持原样不裁剪。
+ */
+function quoteStructuredContent(res, verbose) {
+  if (isVerboseResponse({ verbose: verbose === true })) return res;
+  if (!res || typeof res !== 'object' || Array.isArray(res)) return res;
+  const carriesDialogueText = res.ok !== false && res.view === 'dialogue' && typeof res.text === 'string';
+  if (!carriesDialogueText) return compactResponse(res, { verbose: false });
+  /** @type {Record<string, unknown>} */
+  const pruned = {};
+  for (const key of Object.keys(res)) {
+    if (QUOTE_STRUCTURED_DROP_KEYS.has(key)) continue;
+    pruned[key] = res[key];
+  }
+  return compactResponse(pruned, { verbose: false });
 }
 
 // renderExecResult 已抽到 ./lib/exec-render.mjs：纯函数零副作用，单测可直接 import，
@@ -705,7 +901,15 @@ startMcpStdioServer({
     return null;
   },
   async onToolCall(name, args) {
-    const payload = withConvId(args);
+    const requested = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+    // `verbose` 是纯客户端开关：它只决定回包要不要稀疏，绝不作为业务字段下发给桥
+    // （各路由的 body 都带 additionalProperties 校验，透传会被判成非法字段）。
+    const verbose = requested.verbose === true;
+    const sanitized = { ...requested };
+    delete sanitized.verbose;
+    const payload = withConvId(sanitized);
+    /** 模型侧回包出口：默认稀疏，`verbose` 原样放行。 */
+    const shape = (res) => compactResponse(res, { verbose });
     switch (name) {
       case 'dsh_context': {
         const qs = new URLSearchParams();
@@ -726,20 +930,20 @@ startMcpStdioServer({
         if (payload.full !== undefined) qs.set('full', String(payload.full));
         if (payload.compact !== undefined) qs.set('compact', String(payload.compact));
         const suffix = qs.toString() ? `?${qs.toString()}` : '';
-        return await callBridge(`/bridge/context${suffix}`, { method: 'GET', timeoutMs: 15_000 });
+        return shape(await callBridge(`/bridge/context${suffix}`, { method: 'GET', timeoutMs: 15_000 }));
       }
       case 'dsh_notify':
-        return await callBridge('/bridge/notify', { method: 'POST', body: payload, timeoutMs: 10_000 });
+        return shape(await callBridge('/bridge/notify', { method: 'POST', body: payload, timeoutMs: 10_000 }));
       case 'dsh_ask': {
         const waitSec = Math.max(1, Math.min(300, Number(payload.timeoutSec) || 240));
         const timeoutMs = payload.wait === false ? 15_000 : Math.min(315_000, waitSec * 1000 + 10_000);
-        return await callBridge('/bridge/ask', { method: 'POST', body: payload, timeoutMs });
+        return shape(await callBridge('/bridge/ask', { method: 'POST', body: payload, timeoutMs }));
       }
       case 'dsh_approve': {
         const waitSec = Math.max(1, Math.min(300, Number(payload.timeoutSec) || 240));
         // 契约 §3.4：wait:false 只等投递与唤醒，立即返回。
         const timeoutMs = payload.wait === false ? 15_000 : Math.min(315_000, waitSec * 1000 + 10_000);
-        return await callBridge('/bridge/approve', { method: 'POST', body: payload, timeoutMs });
+        return shape(await callBridge('/bridge/approve', { method: 'POST', body: payload, timeoutMs }));
       }
       case 'dsh_create_session': {
         const startedMonoMs = monoNow();
@@ -754,7 +958,7 @@ startMcpStdioServer({
           body: { ...payload, messagesMode: payload.messagesMode || 'final_only' },
           timeoutMs,
         });
-        return mergeMcpTiming(res, { startedMonoMs, returnedMonoMs: monoNow() });
+        return shape(mergeMcpTiming(res, { startedMonoMs, returnedMonoMs: monoNow() }));
       }
       case 'dsh_exec': {
         const timeoutSec = Math.max(1, Math.min(600, Number(payload.timeoutSec) || 120));
@@ -762,7 +966,7 @@ startMcpStdioServer({
         const res = await callBridge('/bridge/exec', { method: 'POST', body: payload, timeoutMs });
         return {
           content: [{ type: 'text', text: renderExecResult(res) }],
-          structuredContent: res,
+          structuredContent: shape(res),
           ...(EXEC_PROTOCOL_ERROR_CODES.has(res?.code) ? { isError: true } : {}),
         };
       }
@@ -774,10 +978,10 @@ startMcpStdioServer({
         const body = { ...payload, text };
         delete body.message;
         delete body.prompt;
-        return await callBridge('/bridge/prompt-dsh', { method: 'POST', body, timeoutMs: 25_000 });
+        return shape(await callBridge('/bridge/prompt-dsh', { method: 'POST', body, timeoutMs: 25_000 }));
       }
       case 'dsh_cancel_turn':
-        return await callBridge('/bridge/cancel-turn', { method: 'POST', body: payload, timeoutMs: 15_000 });
+        return shape(await callBridge('/bridge/cancel-turn', { method: 'POST', body: payload, timeoutMs: 15_000 }));
       case 'dsh_quote_session': {
         const req = normalizeQuoteRequest(payload);
         if (!req.sessionId) throw new Error('dsh_quote_session 需要非空 sessionId');
@@ -794,7 +998,7 @@ startMcpStdioServer({
         }
         return {
           content: [{ type: 'text', text: renderQuoteResult(res, req) }],
-          structuredContent: res,
+          structuredContent: quoteStructuredContent(res, verbose),
           ...(res && res.ok === false ? { isError: true } : {}),
         };
       }
@@ -844,8 +1048,10 @@ startMcpStdioServer({
         // 回包透传契约：waitStatus / taskStatus / requestedWaitMs / effectiveWaitMs / clamped /
         // clampReason / isNormalTimeout 等新增字段靠 mergeMcpTiming 的 `...result` 整包带走；
         // 此处与 mcp-stdio 的兜底 JSON.stringify 都不做字段白名单，禁止在这里挑字段重排。
-        return mergeMcpTiming(res, { startedMonoMs, returnedMonoMs: monoNow() });
+        return shape(mergeMcpTiming(res, { startedMonoMs, returnedMonoMs: monoNow() }));
       }
+      // UI 面板类工具（dsh_cli_sessions / cli_app_*）刻意不裁剪：它们的 structuredContent
+      // 直接驱动 cli-sessions.html，字段属于界面契约，不属于「模型回包噪声」。
       case 'dsh_cli_sessions': {
         const listRes = await listCliSessions({
           query: args.query,
@@ -883,13 +1089,15 @@ startMcpStdioServer({
         };
       }
       case 'cli_app_usage':
-        return await callBridge('/bridge/cli/quota', { method: 'GET', timeoutMs: 8_000 });
+        return shape(await callBridge('/bridge/cli/quota', { method: 'GET', timeoutMs: 8_000 }));
       case 'cli_app_stats': {
         const window = String(args?.window || '24h');
-        return await callBridge(`/bridge/stats?window=${encodeURIComponent(window)}`, {
-          method: 'GET',
-          timeoutMs: 8_000,
-        });
+        return shape(
+          await callBridge(`/bridge/stats?window=${encodeURIComponent(window)}`, {
+            method: 'GET',
+            timeoutMs: 8_000,
+          }),
+        );
       }
       case 'cli_app_list': {
         const listRes = await listCliSessions({
@@ -942,6 +1150,67 @@ startMcpStdioServer({
           structuredContent: res,
           ...(res.ok ? {} : { isError: true }),
         };
+      }
+      case 'dsh_dialogue_library': {
+        // `action` 只是路由判别符，绝不下发；未知/缺省一律按 list（与契约「list 或未传」一致）。
+        const action = payload.action === 'search' || payload.action === 'status' ? payload.action : 'list';
+        const body = { ...payload };
+        delete body.action;
+        if (action === 'search') {
+          const query = typeof body.query === 'string' ? body.query.trim() : '';
+          // fail-closed 在本地：缺 query 的空搜索既无意义又会让服务端白扫全库。
+          if (!query) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: 'dsh_dialogue_library(action="search") 需要非空 query；已在本地拒绝，未向桥发请求。',
+                },
+              ],
+              structuredContent: { ok: false, code: 'QUERY_REQUIRED', action },
+              isError: true,
+            };
+          }
+          body.query = query;
+          return shape(
+            await callBridge('/bridge/dialogue-library/search', {
+              method: 'POST',
+              body,
+              timeoutMs: DIALOGUE_LIBRARY_TIMEOUT_MS,
+            }),
+          );
+        }
+        if (action === 'status') {
+          const qs = new URLSearchParams();
+          for (const key of ['jobId', 'scope', 'currentWorkspace']) {
+            const value = body[key];
+            if (typeof value === 'string' && value.trim() !== '') qs.set(key, value.trim());
+          }
+          const suffix = qs.toString() ? `?${qs.toString()}` : '';
+          return shape(
+            await callBridge(`/bridge/dialogue-library/status${suffix}`, { method: 'GET', timeoutMs: 15_000 }),
+          );
+        }
+        return shape(
+          await callBridge('/bridge/dialogue-library/list', {
+            method: 'POST',
+            body,
+            timeoutMs: DIALOGUE_LIBRARY_TIMEOUT_MS,
+          }),
+        );
+      }
+      case 'dsh_dialogue_sync': {
+        const body = { ...payload };
+        // `force` 不在 schema 里，这里再剥一次（纵深防御）：API 触发永远不能放大重扫范围。
+        delete body.force;
+        body.trigger = 'api';
+        const res = await callBridge('/bridge/dialogue-library/sync', {
+          method: 'POST',
+          body,
+          timeoutMs: 20_000,
+        });
+        // 202 Accepted 即成功：Job 已入队，回包保留桥原样结构（jobId/accepted/status）。
+        return shape({ ...res, ok: res?.ok !== false });
       }
       default:
         throw new Error(`Unknown tool: ${name}`);

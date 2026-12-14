@@ -14,7 +14,7 @@ Both sides keep their full native agent loops—sustaining all-day heavy refacto
 [![GitHub Release](https://img.shields.io/github/v/release/HaGemi-11233/dsh-agy-bridge?label=release)](https://github.com/HaGemi-11233/dsh-agy-bridge/releases)
 [![ToS-Safe: Dual Native Loops](https://img.shields.io/badge/ToS--safe-dual_native_loops-informational.svg)](#compliance-and-security-armor)
 
-[**Positioning**](#core-positioning) · [**Quick Install**](#one-line-install) · [**Architecture**](#system-architecture) · [**4 Core Differences**](#how-dsh-agy-bridge-differs) · [**Workflows**](#two-everyday-workflows) · [**Under the Hood**](#under-the-hood-five-engineering-pillars) · [**Measured Numbers**](#single-account-measured-numbers) · [**ToS Attestation**](#tos-boundary-self-attestation) · **中文 →** [README.md](./README.md)
+[**Positioning**](#core-positioning) · [**Quick Install**](#one-line-install) · [**Architecture**](#system-architecture) · [**4 Core Differences**](#how-dsh-agy-bridge-differs) · [**Workflows**](#two-everyday-workflows) · [**Under the Hood**](#under-the-hood-six-engineering-pillars) · [**Measured Numbers**](#single-account-measured-numbers) · [**ToS Attestation**](#tos-boundary-self-attestation) · **中文 →** [README.md](./README.md)
 
 </div>
 
@@ -26,7 +26,7 @@ Both sides keep their full native agent loops—sustaining all-day heavy refacto
 
 | Pillar | How it works |
 |:--|:--|
-| **Single-account peer-to-peer dual master** | Either side can lead: DSH invokes `agy_run` for architecture and reviews; AGY uses **10 native MCP tools** to offload heavy execution to DSH and pulls raw results back with a single `@[Quote]` click |
+| **Single-account peer-to-peer dual master** | Either side can lead: DSH invokes `agy_run` for architecture and reviews; AGY uses **12 native MCP tools** to offload heavy execution to DSH and pulls raw results back with a single `@[Quote]` click |
 | **`dsh_exec` zero-tax offloading** | Script pointers execute directly on the local interpreter (**0 AGY model calls**), bypassing the cloud Stage 2/3 audit tax triggered by repeated shell calls |
 | **Routing and public progress** | Rules only by default. Model classification and provider fallback require separate opt-ins. Built-in progress rules defer to the standalone plugin. |
 | **433B verbatim rotation** | Every 4 turns, the bridge persists a **~433-byte verbatim snapshot** and mounts it for the fresh session—**model-written summaries are forbidden**, cutting off secondary hallucination by design |
@@ -68,7 +68,7 @@ One ironclad rule governs the entire stack: **both ends keep their complete offi
 ┌──────────────────▼──────────────────────────────────────────────┴──────────────────┐
 │  Native Desktop/IDE loop (architecture · UI taste · code & security sign-off)      │
 │  Plugin ~/.gemini/config/plugins/dsh-agy-bridge/                                   │
-│   ├─ MCP Server (10 tools: dsh_exec / dsh_create_session / dsh_cancel_turn / dsh_wait…)│
+│   ├─ MCP Server (12 tools: dsh_exec / dsh_create_session / dsh_cancel_turn / dsh_wait…)│
 │   ├─ Rules & Hooks (>3 files / 150 lines auto-offload; PreToolUse; PreInvocation)  │
 │   └─ Native sidebar "CLI Sessions (DSH)" (cache rate · 5h/7d quota bars · @[Quote])│
 └────────────────────── Desktop Side: Google Antigravity (AGY) ──────────────────────┘
@@ -131,7 +131,7 @@ Most plugins downgrade AGY into an oversized text-generation backend ("Model Pro
 
 Most external orchestrators follow a **one-way master** model: the orchestrator spawns AGY, collects output, and exits. When *you* are sitting inside the Antigravity Desktop GUI/IDE reading code and tuning UI, that kind of orchestration feels disconnected or invisible.
 
-- **`dsh-agy-bridge` is genuinely reversible**: from the terminal inside DSH, you call `agy_run` to ask AGY for a blueprint; **conversely, while driving from Antigravity Desktop**, AGY uses **10 native MCP tools** to offload an 8-file refactor and a 200-test suite to background DSH—and once DSH finishes, one click on **`@[Quote]`** in AGY's native right-hand sidebar pulls the raw output straight into your active chat for final sign-off.
+- **`dsh-agy-bridge` is genuinely reversible**: from the terminal inside DSH, you call `agy_run` to ask AGY for a blueprint; **conversely, while driving from Antigravity Desktop**, AGY uses **12 native MCP tools** to offload an 8-file refactor and a 200-test suite to background DSH—and once DSH finishes, one click on **`@[Quote]`** in AGY's native right-hand sidebar pulls the raw output straight into your active chat for final sign-off.
 
 ### 3. "Model-Paraphrased Telephone Game (Secondary Hallucination)" vs. "433B Verbatim Pointer Handoff"
 
@@ -192,9 +192,9 @@ If you have hit any of these walls during heavy coding sessions, here is why eac
 
 ---
 
-## Under the Hood: Five Engineering Pillars
+## Under the Hood: Six Engineering Pillars
 
-If an agent is an engine, **AGY is a high-revving V12** and **DSH is a high-torque electric drive**. The five mechanisms below form the transmission and Battery Management System (BMS) between them:
+If an agent is an engine, **AGY is a high-revving V12** and **DSH is a high-torque electric drive**. The six mechanisms below form the transmission and Battery Management System (BMS) between them:
 
 ### 1. Hot-Window Resume + Verbatim Workspace Rotation at Turn > 4
 
@@ -222,6 +222,14 @@ If an agent is an engine, **AGY is a high-revving V12** and **DSH is a high-torq
 - Registered natively in Antigravity's sidebar and auxiliary pane: supports offline direct inspection of local CLI session stores inside the GUI, `ACP / CLI·Bridge / CLI` channel badges, per-turn token & cache-hit telemetry, and one-click `@[Quote]`.
 - Built-in `code-freshness` timestamp verification: because DSH does not hot-reload plugins, modifying bridge source code without restarting the host immediately surfaces a prominent `⚠ Code updated — host restart required` banner at the top of `agy_bridge_status`.
 
+### 6. Dual-End Dialogue Library + Sparse-by-Default Responses + Workspace Authorization
+
+- **Read-only dialogue search**: `dsh_dialogue_library` covers both `dsh` and `agy` session archives through `action: "list" | "search" | "status"`; result rows are field-identical to `dsh_quote_session` inputs, forming a `list → search → quote` **zero-conversion loop** (pass the hit row's `sessionId` / `provider` through verbatim), with `cursor` as the only pagination handle—no need to read raw session logs first and filter afterwards.
+- **Async incremental sync**: `dsh_dialogue_sync` starts a background incremental job and immediately returns `202 + jobId`, then converge with `dsh_dialogue_library({ action: "status", jobId })`. The MCP surface **never exposes `force`**; full rebuilds are offline-only.
+- **Sparse by default**: every bridge tool and HTTP response omits zero values, empty arrays and redundant diagnostics and emits compact JSON, directly cutting cross-engine token cost; pass `verbose: true` (or set `DSH_BRIDGE_VERBOSE_RESPONSE=1`) only when you actually need the full payload—never leave it on just to "see the shape".
+- **Workspace authorization**: `scope: "current" | "allowed" | "all"` (default `current`); the visible surface is service allow-list ∩ caller grant ∩ `scope`, and `all` requires both switches to be true—otherwise it fails closed with **zero local absolute paths leaked**. Allow-list env var `DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS`; dual-end indexes stay isolated at `indexes/dual/library-index.json`.
+- **Offline build & degradation**: `node scripts/sync-dialogue-library.mjs [--check-capabilities] [--dry-run] [--providers dsh,agy] [--limit N] [--since 7d] [--force] [--json]`; without a zstd decoder (the Node 20 compatibility path) it explicitly returns `degraded` + `ZSTD_DECODER_UNAVAILABLE` + `retryable: true`—neither an empty library nor a permanent failure, and incremental sync retries automatically once the capability returns.
+
 ---
 
 ## Install Details and Troubleshooting
@@ -247,6 +255,7 @@ Common maintenance & troubleshooting commands:
 node scripts/install.mjs --dry-run        # preview files and links to be modified, zero disk writes
 node scripts/install.mjs --agy-mode=mount # mount repo in place via plugins.json on AGY side (no sync copy)
 node scripts/doctor.mjs                   # 5 read-only connectivity health checks (with one-liner fix hints)
+node scripts/sync-dialogue-library.mjs --check-capabilities # dual-end dialogue library capability probe (explicit `degraded` instead of an empty library when no zstd decoder)
 node scripts/install.mjs --uninstall      # clean symmetric uninstall (preserves *.bak-* backups & safety deny rules)
 ```
 
@@ -336,7 +345,7 @@ All figures below were recorded on the author's machine (2026-12-04) using a sin
 | `agy_bridge_status`  | Inspect bridge health, active channels, PIDs, live quota, and unrestarted ESM code-staleness alerts.                                                            |
 | `bridge_plan_chunks` | Statically validate multi-file chunk contracts, block path collisions and implicit read-after-write hazards, and output parallel execution waves.               |
 
-### AGY → DSH (10 MCP Tools + 2 Native Hooks)
+### AGY → DSH (12 MCP Tools + 2 Native Hooks)
 
 | Tool / Hook                    | Description                                                                                                                                                                            |
 |:------------------------------ |:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -348,7 +357,9 @@ All figures below were recorded on the author's machine (2026-12-04) using a sin
 | `dsh_ask` / `dsh_approve`      | Issue blocking questions or sensitive-action approval requests to DSH (wakes idle sessions; timeouts transition seamlessly into the 10-minute late-reply window).                      |
 | `dsh_wait`                     | Wait for a DSH turn to finish and fetch replies directly, or reclaim timed-out late replies by `ask_*` / `apr_*` ID; supports bounded batch waits via `targets` (`mode: "all"`, `POST /bridge/wait-batch`, shared deadline & disconnect cleanup), `waitMode: "turn_end"` (keeps waiting while progress advances, stalls only when frozen), `compactUnsettled` envelope slimming, `timeoutSec: 0` instant snapshots, `runId` / `_timing` traces, and `stallTimeoutSec` (default `90`, `0` disables) stall early-exit. |
 | `dsh_notify`                   | Push non-blocking milestone updates or artifact paths to DSH.                                                                                                                          |
-| `dsh_cli_sessions`             | Power the native Antigravity sidebar panel `"CLI Sessions (DSH)"` for offline history browsing, token economics telemetry, and one-click `@[Quote]`.                                   |
+| `dsh_cli_sessions`             | Power the native Antigravity sidebar panel `"CLI Sessions (DSH)"` for offline history browsing, token economics telemetry, and one-click `@[Quote]`; also carries an authorization-filtered, lightweight `hostSessionsSummary` (read-only index that **never implicitly triggers a full sync**).                                   |
+| `dsh_dialogue_library`         | **Read-only dual-end dialogue search**: `action` is `list` / `search` / `status`, covering both `dsh` and `agy` session archives; rows are field-identical to `dsh_quote_session` inputs so `list → search → quote` is a **zero-conversion loop** (`cursor` is the only pagination handle); `scope` bounds the visible workspaces and `verbose: true` expands the full payload. |
+| `dsh_dialogue_sync`            | **Async incremental sync**: starts a background job and immediately returns `202 + jobId`, then converge via `dsh_dialogue_library({ action: "status", jobId })`; the MCP surface **never exposes `force`**—full rebuilds stay on the offline CLI `node scripts/sync-dialogue-library.mjs --force`. |
 | `PreToolUse` / `PreInvocation` | Native plugin hooks: `PreToolUse` auto-approves only bridge context, wait and session queries and injects structured `runId` handoff prompts at 80%/100% budget thresholds; `PreInvocation` seamlessly injects queued DSH steering instructions between turns. |
 
 ---

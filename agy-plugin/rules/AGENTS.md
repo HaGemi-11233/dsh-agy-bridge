@@ -11,13 +11,15 @@
 | `dsh_send_message` | 显式传 sessionId 或使用已有绑定，追发提示（`auto`/`steer`/`queue`）；`interrupt:true` 硬打断当前回合。**正文一律用 `text`**；`message`/`prompt` 仅为兼容别名（优先级 `text` > `message` > `prompt`），新调用不要再用 | `dsh_send_message({ sessionId?, text, mode?, interrupt? })` |
 | `dsh_wait` | 等回合结束或收取 `ask_*`/`apr_*` 延迟回复；默认 `timeoutSec:120`（上限 **240**）、`stallTimeoutSec:90`、`messagesMode:"final_only"`。**多目标一律批量**：非空 `targets` 走 `POST /bridge/wait-batch`，N 路共用一个 deadline（≤8 路、`maxConcurrency` 默认 4），顶层回 `results`（按输入序）+ `summary:{total,replyReceived,stillRunning,stalled,timeout,failed}` + `returnWhen`/`wakeReason`。可选 `returnWhen`（`all` 默认 / `any` / `all_or_urgent` 推荐）、`waitMode:'turn_end'`（回合在跑时只有内容冻结才算 stall）与 `compactUnsettled`（默认 true，未定局空占位不占回包） | `dsh_wait({ targets:[{chunkId?,sessionId,sinceSeq?}], mode:"all", returnWhen?, runId?, timeoutSec?, waitMode?, compactUnsettled? })` |
 | `dsh_quote_session` | 按 Session ID 读某会话的**可见输入输出**：`view:"dialogue"` 纯对话（可按 `fromTurn`/`toTurn` 切片），`view:"evidence"` 某轮工具证据（需 `turn`，可给 `maxChars` 限长）。`provider:"auto"` 同 ID 多宿主命中时拒绝静默选错，按回包 `candidates` 显式给 `dsh` / `agy` | `dsh_quote_session({ sessionId, provider?: "auto"\|"dsh"\|"agy", view?, fromTurn?, toTurn?, turn?, maxChars? })` |
+| `dsh_dialogue_library` | 双端对话库只读检索（覆盖 `dsh` 与 `agy` 归档）：`list → search → dsh_quote_session` **零转换闭环**；翻页只用 `cursor` | `dsh_dialogue_library({ action: "list"\|"search"\|"status", query?, providers?, scope?: "current"\|"allowed"\|"all", limit?, cursor?, jobId?, verbose? })` |
+| `dsh_dialogue_sync` | 触发**异步**后台增量同步（立即 `202 + jobId`）；**不暴露 `force`**（全量重建仅限离线 CLI） | `dsh_dialogue_sync({ providers?, sinceMs?, limit?, concurrency? })` |
 | `dsh_cancel_turn` | 只取消已核实的目标。pending 或未知状态不得重投 | |
 | `dsh_exec` | 在 DSH 宿主执行脚本/命令（先核实项目和授权，优先 `{file, args, cwd}`）；按 `exitCode` 判成败（超时时为 `null`，看 `timedOut`/`code`） | `dsh_exec({ file, args?, cwd?, timeoutSec? })` |
 | `dsh_ask` / `dsh_approve` | 阻塞提问 / 敏感操作审批（超时后仍可用 `dsh_wait` 收 10 分钟内延迟回复） | |
 | `dsh_notify` | 非阻塞推送进度、里程碑或产物路径 | |
 
 - 收到 `[DSH 转向指令]` / `[DSH 协作指令]`（PreInvocation 注入）必须立即遵从。
-- 桌面端查看 CLI 会话使用 **“CLI 会话 (DSH)” MCP App 面板**（v2 已移除 hub 通道）。
+- 桌面端查看 CLI 会话使用 **“CLI 会话 (DSH)” MCP App 面板**（v2 已移除 hub 通道）；`dsh_cli_sessions` 附带受鉴权过滤的轻量 `hostSessionsSummary` 摘要（只读索引，**不隐式触发全量同步**）。
 
 ## 硬红线（触发即收敛）
 
@@ -55,6 +57,22 @@
 **优先增量游标与摘要**：`dsh_context({ sessionId, sinceSeq })` 只取新增正文；单条回包过大时传 `maxMessageChars`
 取摘要（附 `truncated` / `originalChars`），确需全文再显式 `full: true` 展开。`dsh_wait` 可加 `waitMode: 'turn_end'`
 （回合仍在跑时只有内容冻结才算 stall）与 `compactUnsettled`（默认 true，未定局的空占位不占回包）。
+
+**对话库闭环（先查索引，再取原文）**：`dsh_dialogue_library({ action: "list" })` 浏览 → `search` 带 `query` 命中 →
+把命中行的 `sessionId` / `provider` **原样**交给 `dsh_quote_session`。回包行与 quote 入参同构（`dsh` 与 `agy` 双端归档统一覆盖），
+**禁止**中间手搓格式转换，也禁止先整篇读原始 `transcript_full.jsonl` / `rollout-*.jsonl` 再筛。`status` 只看索引概况
+（含 `degraded` 计数），`jobId` 用于收敛一次同步作业；`dsh_dialogue_sync` 触发**异步**后台增量同步（立即 `202 + jobId`），
+MCP 侧**不暴露 `force`**——全量重建只允许离线执行，不要试图绕桥强行全量。
+
+**稀疏回传（默认，排查才展开）**：所有桥接工具与 HTTP 响应默认省略零值、空数组与冗余诊断字段并输出紧凑 JSON；
+确需全量字段时显式传 `verbose: true`（HTTP 侧亦可用 `DSH_BRIDGE_VERBOSE_RESPONSE=1`）。**不要**为"看清结构"常态打开 verbose。
+
+**工作区鉴权与离线 CLI**：`scope: "current" | "allowed" | "all"`（默认 `current`），可见面 = 服务白名单 ∩ 调用方授权 ∩ `scope`；
+`scope: "all"` 需服务开关与调用方开关**同时**为真，否则失败关闭；缺省**零本机绝对路径泄露**，双端索引隔离落
+`indexes/dual/library-index.json`。白名单：`DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS`（工作区根列表）。全量重建**只允许离线**执行：
+`node scripts/sync-dialogue-library.mjs [--check-capabilities] [--dry-run] [--providers dsh,agy] [--limit N] [--since 7d] [--force] [--json]`。
+无 zstd 解码器时（Node 20 兼容路径）结果是 `degraded` + `ZSTD_DECODER_UNAVAILABLE` + `retryable: true`——
+既不是空库也不是永久失败，能力恢复后增量同步自动重试。
 
 ## Read 分流纪律（不阉割原生 `read_file`）
 

@@ -18,6 +18,12 @@
  * 同步清单（保留目录结构）：
  *   hooks.json、mcp_config.json、plugin.json、bin/（递归）、rules/（递归）、ui/cli-sessions.html
  *
+ * `bin/` 走**整目录递归**收集，因此 `bin/lib/` 下的客户端模块（如
+ * `bin/lib/sparse-response.mjs` 稀疏回传、`bin/lib/bridge-client.mjs`、
+ * `bin/lib/mcp-stdio.mjs`）会随 `bin/dsh-bridge-mcp.mjs` 一起同步，不需要单独列名。
+ * 下面的 `REQUIRED_CLIENT_FILES` 对「整目录递归」这一事实做显式校验：一旦有人把
+ * 清单改成白名单却漏掉依赖，同步会在写入前失败，而不是让 AGY 侧 import 阶段崩溃。
+ *
  * 副本不存在或为符号链接时跳过并说明（DSH 侧用 link: 指向仓库，AGY 侧才是独立拷贝）；
  * 传 --install 时目标不存在会先建目录再同步（供 scripts/install.mjs 首次安装使用）。
  */
@@ -35,6 +41,11 @@ const PLUGINS_ROOT = join(AGY_HOME, 'config', 'plugins');
 const PRIMARY_NAME = 'dsh-agy-bridge';
 const LEGACY_NAME = 'dsh-bridge';
 const ITEMS = ['hooks.json', 'mcp_config.json', 'plugin.json', 'bin', 'rules', 'ui/cli-sessions.html'];
+/**
+ * 客户端硬依赖：缺任何一个，AGY 侧 MCP 进程都会在 import 阶段直接崩（而不是降级），
+ * 所以必须在写入前拦住。`bin` 是递归收集，这两个文件正常情况下必然在清单里。
+ */
+const REQUIRED_CLIENT_FILES = ['bin/dsh-bridge-mcp.mjs', 'bin/lib/sparse-response.mjs'];
 const dryRun = process.argv.includes('--dry-run');
 const install = process.argv.includes('--install');
 const help = process.argv.includes('--help') || process.argv.includes('-h');
@@ -146,6 +157,15 @@ function main() {
     files.push(...collected.files);
     listed += collected.files.length;
   }
+
+  // 整目录递归的显式校验：清单被改成白名单并漏掉依赖时，写入前就失败。
+  const missingRequired = REQUIRED_CLIENT_FILES.filter((rel) => !files.includes(rel));
+  if (missingRequired.length > 0) {
+    console.error(`\n✗ 同步清单缺少客户端硬依赖：${missingRequired.join(', ')}`);
+    console.error('  bin/ 采用整目录递归收集；出现该错误说明源树被裁剪或清单被改成了白名单。');
+    return 1;
+  }
+  console.log(`  含稀疏回传模块 bin/lib/sparse-response.mjs（默认稀疏；DSH_BRIDGE_VERBOSE_RESPONSE=1 可关闭）`);
 
   let copied = 0;
   let updated = 0;

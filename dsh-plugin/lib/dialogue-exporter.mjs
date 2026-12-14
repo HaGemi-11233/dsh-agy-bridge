@@ -6,17 +6,27 @@
  *   1. Archive layout is `<archiveRoot>/<provider>/<safeSessionId>/` holding
  *      `dialogue.md` + `manifest.json`. `archiveRoot` defaults to
  *      `~/.dsh/bridge-sessions` (never DSH's own `~/.dsh/sessions`).
- *   2. Every write goes through a same-directory temp file + `renameSync`, so a
+ *   2. Every source read goes through `dialogue-source-reader.mjs`
+ *      (`readSourceLines` streaming, `computeSourceFingerprint`,
+ *      `detectSourceFormat`), so plain `json`/`jsonl`, compressed `jsonl.zstd`
+ *      and the AGY multi-file `sourcePaths` set share one bounded pipeline.
+ *      A missing / failing / oversized / timed-out decoder is reported as
+ *      `status: 'degraded' | 'error'` + `reasonCode` + `retryable`; it never
+ *      silently produces an empty `dialogue.md`.
+ *   3. Every write goes through `dialogue-lock.mjs`: both artifacts of one
+ *      session are replaced under the **same** `withSessionLock`, and each file
+ *      is swapped by `atomicWriteFile` (same-directory temp file + fsync +
+ *      rename with Windows retry). The live file is never deleted first, so a
  *      reader never observes a half-written dialogue.
- *   3. Rendering is pure and deterministic: raw Markdown is preserved verbatim
+ *   4. Rendering is pure and deterministic: raw Markdown is preserved verbatim
  *      (fences, tables, links, paths), and `turnOffsets` records 1-based line
  *      numbers plus exact UTF-8 byte ranges.
- *   4. Extraction performs **no model calls**. Each provider adapter folds its
+ *   5. Extraction performs **no model calls**. Each provider adapter folds its
  *      JSONL transcript with tolerant per-line parsing and drops host noise.
- *   5. Slicing reads `turnOffsets` only. A literal `## User · 2` inside a body
+ *   6. Slicing reads `turnOffsets` only. A literal `## User · 2` inside a body
  *      can never confuse `readDialogueSlice`, because no heading is re-parsed.
  *
- * Zero external dependencies; Node.js >= 22 built-ins only.
+ * Zero external dependencies; Node.js >= 20 built-ins only.
  */
 
 import fs from 'node:fs';
@@ -24,12 +34,31 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 
+import {
+  SOURCE_FORMATS,
+  SOURCE_PROVIDERS,
+  computeSourceFingerprint,
+  detectSourceFormat,
+  readSourceLines,
+} from './dialogue-source-reader.mjs';
+
+import { atomicWriteFile, resolveSessionLockPath, withSessionLock } from './dialogue-lock.mjs';
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
 
 /** Bumped only when the manifest/offset wire format changes. */
 export const SCHEMA_VERSION = 1;
+
+/**
+ * Version of the exporter that produced a manifest.
+ *
+ * Independent of `SCHEMA_VERSION`: readers must keep accepting any
+ * `schemaVersion: 1` manifest, while Wave-2 consumers may use this to tell a
+ * pre-integration archive from one carrying `sourceFingerprint`/`sourceFormat`.
+ */
+export const EXPORTER_VERSION = 1;
 
 /** Environment override for the archive root. */
 export const ARCHIVE_DIR_ENV = 'DSH_BRIDGE_ARCHIVE_DIR';
@@ -43,6 +72,9 @@ export const DEFAULT_SLICE_MAX_CHARS = 12_000;
 export const DEFAULT_EVIDENCE_MAX_CHARS = 1_500;
 /** Maximum evidence descriptors returned for one turn. */
 export const MAX_EVIDENCE_ITEMS = 24;
+
+/** Providers this dual-end bridge enables by default: `dsh` + `agy`, nothing else. */
+export const DEFAULT_EXPORTER_PROVIDERS = Object.freeze(['dsh', 'agy']);
 
 const USER_LABEL = 'User';
 const DEFAULT_ASSISTANT_LABEL = 'Assistant';
@@ -308,34 +340,315 @@ export function resolveSessionPaths(options = {}) {
   };
 }
 
-let tempFileCounter = 0;
+// ---------------------------------------------------------------------------
+// Archive persistence -- one session lock, two atomic artifacts
+// ---------------------------------------------------------------------------
 
 /**
- * Write a UTF-8 file atomically: same-directory temp file, then `renameSync`.
+ * Lock file guarding `<archiveRoot>/<provider>/<safeSessionId>/`.
  *
- * @param {string} targetPath
- * @param {string} data
- * @returns {void}
+ * Delegates to `dialogue-lock.mjs` so `dialogue.md` and `manifest.json` of one
+ * session are always covered by the *same* lock, and so an out-of-process
+ * reader (or a Wave-2 indexer) can compute the identical path.
+ *
+ * @param {{ archiveRoot?: string, provider?: string, sessionId?: string }} [options]
+ * @returns {string}
  */
-function writeFileAtomic(targetPath, data) {
-  const dir = path.dirname(targetPath);
-  fs.mkdirSync(dir, { recursive: true });
-  tempFileCounter += 1;
-  const tempPath = path.join(
-    dir,
-    `.${path.basename(targetPath)}.${process.pid}.${tempFileCounter}.${Date.now().toString(36)}.tmp`,
-  );
-  try {
-    fs.writeFileSync(tempPath, Buffer.from(data, 'utf8'));
-    fs.renameSync(tempPath, targetPath);
-  } catch (error) {
-    try {
-      fs.unlinkSync(tempPath);
-    } catch {
-      /* best effort */
-    }
-    throw error;
+export function resolveDialogueLockPath(options = {}) {
+  const paths = resolveSessionPaths(options);
+  return resolveSessionLockPath(paths.archiveRoot, paths.provider, paths.safeSessionId);
+}
+
+/** Reader option keys forwarded to `dialogue-source-reader.mjs`. */
+const SOURCE_READER_OPTION_KEYS = Object.freeze([
+  'maxBytes',
+  'maxLineBytes',
+  'timeoutMs',
+  'signal',
+  'maxConcurrency',
+  'zstd',
+  'zstdBin',
+  'zstdRuntime',
+  'zstdOptions',
+  'zlibModule',
+  'execPath',
+  'env',
+  'disableNative',
+  'disableCli',
+]);
+
+/** Lock option keys forwarded to `withSessionLock`. */
+const SESSION_LOCK_OPTION_KEYS = Object.freeze([
+  'timeoutMs',
+  'staleMs',
+  'ttlMs',
+  'pollMs',
+  'now',
+  'inProcessLock',
+  'onStaleReclaim',
+]);
+
+/**
+ * Copy the own, defined properties of `keys` out of `source`.
+ *
+ * @param {unknown} source
+ * @param {readonly string[]} keys
+ * @returns {Record<string, any>}
+ */
+function pickOptions(source, keys) {
+  const record = toObj(source) ?? {};
+  const out = {};
+  for (const key of keys) {
+    if (record[key] !== undefined) out[key] = record[key];
   }
+  return out;
+}
+
+/**
+ * Reader options for one call: `<options>.sourceReader` first, then the
+ * top-level reader seams (so `{ zstd: {...} }`, `{ zlibModule }`,
+ * `{ disableNative: true }` etc. all reach the source reader).
+ *
+ * @param {Record<string, any>} [options]
+ * @returns {Record<string, any>}
+ */
+function buildSourceReaderOptions(options = {}) {
+  return { ...(toObj(options.sourceReader) ?? {}), ...pickOptions(options, SOURCE_READER_OPTION_KEYS) };
+}
+
+/**
+ * @param {Record<string, any>} [options]
+ * @returns {Record<string, any>}
+ */
+function buildSessionLockOptions(options = {}) {
+  return { ...(toObj(options.lock) ?? {}), ...pickOptions(options, SESSION_LOCK_OPTION_KEYS) };
+}
+
+/**
+ * @param {Record<string, any>} [options]
+ * @returns {Record<string, any>}
+ */
+function buildAtomicWriteOptions(options = {}) {
+  return { ...pickOptions(options.atomicWrite, ['fsync', 'maxRetries', 'retryBaseDelayMs', 'encoding', 'mkdirp']) };
+}
+
+/**
+ * @typedef {Object} SourceIdentity
+ * @property {boolean} fileBacked true when the transcript lives on disk
+ * @property {string[]} sourcePaths absolute paths, in read order
+ * @property {string | null} primaryPath `sourcePaths[0]` or the legacy single path
+ * @property {string | null} sourceFormat `json` | `jsonl` | `jsonl.zstd` | null
+ * @property {string} sourceFingerprint SHA-256 of the file set (or of the content)
+ * @property {number | null} sourceMtimeMs
+ * @property {number | null} sourceSize
+ * @property {boolean} missing a listed file is absent
+ * @property {boolean} notFile the primary path exists but is not a regular file
+ * @property {Record<string, any> | null} descriptor frozen reader descriptor
+ */
+
+/**
+ * Resolve the frozen `SourceDescriptor` plus the manifest source identity.
+ *
+ * Kept synchronous and side-effect free apart from `statSync`, so the cache
+ * check can run before a single transcript byte is read.
+ *
+ * @param {Record<string, any>} options
+ * @param {{ provider: string, sessionId: string, hasRawText: boolean, hasMessages: boolean }} context
+ * @returns {SourceIdentity}
+ */
+function resolveSourceIdentity(options, context) {
+  const listed = [];
+  const declaredPaths = Array.isArray(options.sourcePaths) ? options.sourcePaths : [];
+  for (const entry of declaredPaths) {
+    if (typeof entry === 'string' && entry.trim() !== '') listed.push(path.resolve(entry.trim()));
+  }
+  const singlePath = typeof options.sourcePath === 'string' && options.sourcePath.trim() !== ''
+    ? path.resolve(options.sourcePath.trim())
+    : null;
+  if (listed.length === 0 && singlePath !== null) listed.push(singlePath);
+
+  const fileBacked = !context.hasRawText && !context.hasMessages && listed.length > 0;
+  const primaryPath = listed.length > 0 ? listed[0] : singlePath;
+  const detectedFormat = primaryPath === null ? null : detectSourceFormat(primaryPath);
+  const declaredFormat = SOURCE_FORMATS.includes(options.sourceFormat) ? options.sourceFormat : null;
+  // `jsonl.zstd` is decided by the extension alone (mirrors the reader), any
+  // other extension still honours an explicit declaration.
+  const sourceFormat = detectedFormat === 'jsonl.zstd' ? 'jsonl.zstd' : (declaredFormat ?? detectedFormat);
+
+  let sourceMtimeMs = null;
+  let sourceSize = null;
+  let missing = false;
+  let notFile = false;
+
+  if (fileBacked) {
+    for (let index = 0; index < listed.length; index += 1) {
+      try {
+        const stat = fs.statSync(listed[index]);
+        if (!stat.isFile()) {
+          if (index === 0) notFile = true;
+          else missing = true;
+          break;
+        }
+        if (index === 0) {
+          sourceMtimeMs = stat.mtimeMs;
+          sourceSize = stat.size;
+        }
+      } catch {
+        missing = true;
+        break;
+      }
+    }
+  }
+
+  let sourceFingerprint;
+  if (fileBacked && !missing && !notFile) {
+    // One stable SHA-256 for the whole AGY `transcript*.jsonl` set.
+    sourceFingerprint = computeSourceFingerprint(listed);
+  } else if (context.hasRawText) {
+    sourceFingerprint = hashText(String(options.rawText ?? ''));
+  } else if (context.hasMessages) {
+    sourceFingerprint = hashText(JSON.stringify(options.messages));
+  } else {
+    sourceFingerprint = hashText('');
+  }
+
+  const usable = fileBacked && !missing && !notFile;
+  return {
+    fileBacked,
+    sourcePaths: listed.slice(),
+    primaryPath,
+    sourceFormat,
+    sourceFingerprint,
+    sourceMtimeMs,
+    sourceSize,
+    missing,
+    notFile,
+    descriptor: usable
+      ? {
+          provider: SOURCE_PROVIDERS.includes(context.provider) ? context.provider : null,
+          sessionId: context.sessionId,
+          sourcePaths: listed.slice(),
+          sourceFormat,
+          sourceMtimeMs,
+          sourceSize,
+          sourceFingerprint,
+          workspaceRoot: options.workspaceRoot == null ? null : String(options.workspaceRoot),
+        }
+      : null,
+  };
+}
+
+/**
+ * Stream one source through `readSourceLines` and fold it into a transcript.
+ *
+ * Blank lines are dropped by the reader; every surviving line keeps its own
+ * bytes, so a Markdown body, a pretty-printed JSON document and a JSONL
+ * transcript all round-trip through the existing extractors.
+ *
+ * @param {Record<string, any>} descriptor
+ * @param {Record<string, any>} [options]
+ * @returns {Promise<{ text: string, lineCount: number }>}
+ */
+async function readSourceText(descriptor, options = {}) {
+  const readerOptions = buildSourceReaderOptions(options);
+  const lines = [];
+  let lineCount = 0;
+  for await (const line of readSourceLines(descriptor, readerOptions)) {
+    lines.push(line);
+    lineCount += 1;
+  }
+  return { text: lines.join('\n'), lineCount };
+}
+
+/**
+ * Normalize a reader/decoder failure into the frozen
+ * `{ reasonCode, status, retryable }` triple.
+ *
+ * `dialogue-source-reader.mjs` always throws a `SourceDecodeError` carrying
+ * these fields; anything else is mapped to a conservative retryable error.
+ *
+ * @param {unknown} error
+ * @param {string} [fallbackCode]
+ * @returns {{ reasonCode: string, status: 'degraded' | 'error', retryable: boolean, detail: string }}
+ */
+function describeSourceFailure(error, fallbackCode = 'SOURCE_READ_FAILED') {
+  const record = error && typeof error === 'object' ? /** @type {Record<string, any>} */ (error) : {};
+  const reasonCode =
+    typeof record.reasonCode === 'string' && record.reasonCode !== ''
+      ? record.reasonCode
+      : typeof record.code === 'string' && record.code !== ''
+        ? record.code
+        : fallbackCode;
+  const detail = typeof record.message === 'string' && record.message !== '' ? record.message : reasonCode;
+  return {
+    reasonCode,
+    status: record.status === 'degraded' ? 'degraded' : 'error',
+    retryable: record.retryable === true,
+    detail,
+  };
+}
+
+/**
+ * Legacy `error` code for a reason code (keeps old callers' `SOURCE_MISSING`
+ * branch working).
+ *
+ * @param {string} reasonCode
+ * @returns {string}
+ */
+function legacySourceError(reasonCode) {
+  return reasonCode === 'SOURCE_NOT_FOUND' ? 'SOURCE_MISSING' : reasonCode;
+}
+
+/**
+ * Write both artifacts while the caller already holds the session lock.
+ *
+ * `dialogue.md` goes first and `manifest.json` second: appending a turn keeps
+ * every earlier byte range valid, so a reader holding the older manifest still
+ * slices a correct prefix.
+ *
+ * @param {ReturnType<typeof resolveSessionPaths>} paths
+ * @param {string} markdown
+ * @param {Record<string, any>} manifest
+ * @param {Record<string, any>} [options]
+ * @returns {Promise<{ dialogueBytes: number, manifestBytes: number, manifestJson: string }>}
+ */
+async function writeSessionArtifactsUnlocked(paths, markdown, manifest, options = {}) {
+  const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
+  const atomicOptions = buildAtomicWriteOptions(options);
+  const dialogue = await atomicWriteFile(paths.dialoguePath, markdown, atomicOptions);
+  const manifestWrite = await atomicWriteFile(paths.manifestPath, manifestJson, atomicOptions);
+  return {
+    dialogueBytes: dialogue.bytes,
+    manifestBytes: manifestWrite.bytes,
+    manifestJson,
+  };
+}
+
+/**
+ * Replace `dialogue.md` + `manifest.json` under one session lock.
+ *
+ * The lock is taken once and covers **both** files, so a concurrent exporter,
+ * append or reader can never observe a dialogue from one writer paired with a
+ * manifest from another.
+ *
+ * @param {ReturnType<typeof resolveSessionPaths>} paths
+ * @param {string} markdown
+ * @param {Record<string, any>} manifest
+ * @param {Record<string, any>} [options]
+ * @returns {Promise<{ dialogueBytes: number, manifestBytes: number, manifestJson: string, lockPath: string }>}
+ */
+async function writeSessionArtifacts(paths, markdown, manifest, options = {}) {
+  const lockPath = resolveSessionLockPath(paths.archiveRoot, paths.provider, paths.safeSessionId);
+  return withSessionLock(
+    paths.archiveRoot,
+    paths.provider,
+    paths.safeSessionId,
+    async () => ({
+      ...(await writeSessionArtifactsUnlocked(paths, markdown, manifest, options)),
+      lockPath,
+    }),
+    buildSessionLockOptions(options),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -723,7 +1036,59 @@ function lastNumericSeq(turns) {
 }
 
 /**
+ * Accept an epoch-ms number, an epoch-seconds number or an ISO-8601 string.
+ *
+ * @param {unknown} value
+ * @returns {string | null} ISO-8601 timestamp
+ */
+function toIsoTimestamp(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    // Anything below ~2001-09-09 in ms is far more likely epoch *seconds*.
+    const ms = value < 1e12 ? value * 1000 : value;
+    const date = new Date(ms);
+    return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+  }
+  if (typeof value === 'string' && value.trim() !== '') {
+    const text = value.trim();
+    const numeric = Number(text);
+    if (Number.isFinite(numeric) && numeric > 0) return toIsoTimestamp(numeric);
+    const parsed = Date.parse(text);
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+  }
+  return null;
+}
+
+/**
+ * First/last turn timestamp, when the provider transcript carries one.
+ *
+ * Optional metadata: Wave-2 Library consumers may sort by it, but nothing in
+ * this module depends on it and a transcript without timestamps simply yields
+ * `null` for both ends.
+ *
+ * @param {unknown} turns
+ * @returns {{ firstTurnAt: string | null, lastTurnAt: string | null }}
+ */
+function computeTurnTimeBounds(turns) {
+  const list = Array.isArray(turns) ? turns : [];
+  let firstTurnAt = null;
+  let lastTurnAt = null;
+  for (const rawTurn of list) {
+    const turn = toObj(rawTurn);
+    if (!turn) continue;
+    const stamp = toIsoTimestamp(turn.at ?? turn.timestamp ?? turn.time ?? turn.createdAt ?? turn.created_at);
+    if (stamp === null) continue;
+    if (firstTurnAt === null) firstTurnAt = stamp;
+    lastTurnAt = stamp;
+  }
+  return { firstTurnAt, lastTurnAt };
+}
+
+/**
  * Build the manifest written next to `dialogue.md`.
+ *
+ * `schemaVersion: 1` and every original field are kept byte-shape compatible;
+ * `exporterVersion` / `sourceFormat` / `sourceFingerprint` / `sourcePaths` and
+ * the optional `firstTurnAt` / `lastTurnAt` are additive.
  *
  * @param {Record<string, any>} options
  * @returns {Record<string, any>}
@@ -734,8 +1099,10 @@ function buildManifest(options) {
   const provider = options.provider;
   const sessionId = options.sessionId == null ? '' : String(options.sessionId);
   const paths = options.paths;
+  const bounds = computeTurnTimeBounds(turns);
   return {
     schemaVersion: SCHEMA_VERSION,
+    exporterVersion: EXPORTER_VERSION,
     provider,
     providerLabel: providerLabel(provider),
     sessionId,
@@ -749,6 +1116,14 @@ function buildManifest(options) {
     sourceMtimeMs: Number.isFinite(options.sourceMtimeMs) ? Number(options.sourceMtimeMs) : null,
     sourceSize: Number.isFinite(options.sourceSize) ? Number(options.sourceSize) : null,
     sourceHash: options.sourceHash == null ? null : String(options.sourceHash),
+    sourceFormat: options.sourceFormat == null ? null : String(options.sourceFormat),
+    sourceFingerprint: options.sourceFingerprint == null ? null : String(options.sourceFingerprint),
+    sourcePaths:
+      Array.isArray(options.sourcePaths) && options.sourcePaths.length > 0
+        ? options.sourcePaths.map((entry) => String(entry))
+        : null,
+    firstTurnAt: options.firstTurnAt == null ? bounds.firstTurnAt ?? null : String(options.firstTurnAt),
+    lastTurnAt: options.lastTurnAt == null ? bounds.lastTurnAt ?? null : String(options.lastTurnAt),
     complete: options.complete !== false,
     sourceAvailable: options.sourceAvailable !== false,
     turnOffsets: rendered.turnOffsets,
@@ -756,20 +1131,17 @@ function buildManifest(options) {
   };
 }
 
-/** Providers a dual-end bridge enables by default: `dsh` + `agy`, nothing else. */
-export const DEFAULT_EXPORTER_PROVIDERS = Object.freeze(['dsh', 'agy']);
-
 /** Built-in adapters. `extract` accepts the provider's raw transcript text. */
 const BUILTIN_PROVIDERS = Object.freeze({
-  agy: Object.freeze({
-    id: 'agy',
-    label: 'AGY',
-    extract: (text) => extractAgyDialogue(text),
-  }),
   dsh: Object.freeze({
     id: 'dsh',
     label: 'DSH',
     extract: (text) => extractDshDialogue(text),
+  }),
+  agy: Object.freeze({
+    id: 'agy',
+    label: 'AGY',
+    extract: (text) => extractAgyDialogue(text),
   }),
 });
 
@@ -802,14 +1174,113 @@ function normalizeMessageArray(messages) {
 /**
  * Export (or refresh) one archived conversation.
  *
- * Cache rule: when `force` is not set and the existing manifest proves the same
- * provider / session / source identity (`mtimeMs` + `size` for a file, content
- * hash for `rawText` / `messages`), the archive is reused untouched.
+/**
+ * Turn a reader failure into the degraded result an archive-first caller wants.
  *
- * @param {{ provider?: string, sessionId?: string, sourcePath?: string, rawText?: string, messages?: unknown[], title?: string, workspaceRoot?: string, archiveRoot?: string, force?: boolean, adapters?: Map<string, any> }} [options]
+ * Contract: a source that cannot be read must **never** truncate an existing
+ * archive. When a previous manifest is present it is served unchanged
+ * (`reused`, `degraded: true`) together with the frozen
+ * `reasonCode` / `retryable` pair; otherwise the call fails loudly with the
+ * same pair and writes nothing at all.
+ *
+ * @param {{ paths: ReturnType<typeof resolveSessionPaths>, provider: string, sessionId: string, sourceFields: Record<string, any> }} state
+ * @param {{ reasonCode: string, status: 'degraded' | 'error', retryable: boolean, detail: string }} failure
  * @returns {Record<string, any>}
  */
-export function exportDialogue(options = {}) {
+function degradedExportResult(state, failure) {
+  const { paths, provider, sessionId, sourceFields } = state;
+  const error = legacySourceError(failure.reasonCode);
+  const cached = readExistingArchive(paths);
+
+  if (cached.manifest) {
+    return {
+      ok: true,
+      reused: true,
+      degraded: true,
+      status: failure.status,
+      reasonCode: failure.reasonCode,
+      retryable: failure.retryable,
+      reason: error,
+      detail: failure.detail,
+      provider,
+      sessionId,
+      dialoguePath: paths.dialoguePath,
+      manifestPath: paths.manifestPath,
+      manifest: cached.manifest,
+      messageCount: cached.manifest.messageCount ?? cached.turns.length,
+      turnCount:
+        Number.isFinite(cached.manifest.turnCount) && cached.manifest.turnCount > 0
+          ? cached.manifest.turnCount
+          : cached.turns.length,
+      sourceAvailable: false,
+      written: false,
+      exporterVersion: EXPORTER_VERSION,
+      ...sourceFields,
+    };
+  }
+
+  return {
+    ok: false,
+    error,
+    status: failure.status,
+    reasonCode: failure.reasonCode,
+    retryable: failure.retryable,
+    detail: failure.detail,
+    provider,
+    sessionId,
+    dialoguePath: paths.dialoguePath,
+    manifestPath: paths.manifestPath,
+    sourceAvailable: false,
+    written: false,
+    ...sourceFields,
+  };
+}
+
+/**
+ * Export (or refresh) one archived conversation.
+ *
+ * Sources, in priority order:
+ *
+ *   1. `messages`  -- an in-memory DSH array (no file involved);
+ *   2. `rawText`   -- an already-serialized transcript;
+ *   3. `sourcePaths` (AGY `transcript*.jsonl` sets) or `sourcePath`, streamed
+ *      through `readSourceLines` so `json`, `jsonl` and `jsonl.zstd` all work;
+ *
+ * Cache rule: when `force` is not set and the existing manifest proves the same
+ * provider / session / source identity (`sourceFingerprint` + `sourceFormat`
+ * for a file set, legacy `mtimeMs` + `size` for a pre-integration manifest,
+ * content hash for `rawText` / `messages`), the archive is reused untouched.
+ *
+ * @param {{
+ *   provider?: string,
+ *   sessionId?: string,
+ *   sourcePath?: string,
+ *   sourcePaths?: string[],
+ *   sourceFormat?: 'json' | 'jsonl' | 'jsonl.zstd',
+ *   rawText?: string,
+ *   messages?: unknown[],
+ *   title?: string,
+ *   workspaceRoot?: string,
+ *   archiveRoot?: string,
+ *   force?: boolean,
+ *   adapters?: Map<string, any>,
+ *   sourceReader?: Record<string, any>,
+ *   lock?: Record<string, any>,
+ *   atomicWrite?: Record<string, any>,
+ *   maxBytes?: number,
+ *   maxLineBytes?: number,
+ *   timeoutMs?: number,
+ *   signal?: AbortSignal,
+ *   zstd?: Record<string, any>,
+ *   zstdBin?: string,
+ *   zlibModule?: any,
+ *   disableNative?: boolean,
+ *   disableCli?: boolean,
+ *   execPath?: string,
+ * }} [options]
+ * @returns {Promise<Record<string, any>>}
+ */
+export async function exportDialogue(options = {}) {
   const adapter = resolveAdapter(options.provider, options.adapters);
   if (!adapter) return { ok: false, error: 'UNKNOWN_PROVIDER', provider: options.provider };
   const provider = adapter.id;
@@ -824,53 +1295,34 @@ export function exportDialogue(options = {}) {
 
   const hasRawText = typeof options.rawText === 'string';
   const hasMessages = Array.isArray(options.messages);
-  const sourcePath = typeof options.sourcePath === 'string' && options.sourcePath.trim() !== ''
-    ? path.resolve(options.sourcePath.trim())
-    : null;
+  const identity = resolveSourceIdentity(options, { provider, sessionId, hasRawText, hasMessages });
+  if (identity.notFile) return { ok: false, error: 'SOURCE_NOT_FILE', sourcePath: identity.primaryPath };
+
+  const sourcePath = identity.primaryPath;
+  const sourceFormat = identity.sourceFormat;
+  const sourceFingerprint = identity.sourceFingerprint;
+  const sourcePaths = identity.sourcePaths;
+  const sourceMtimeMs = identity.sourceMtimeMs;
+  const sourceSize = identity.sourceSize;
+  const sourceFields = { sourcePath, sourceFormat, sourceFingerprint, sourcePaths };
+  const degradeState = { paths, provider, sessionId, sourceFields };
 
   /** @type {string | null} */
   let text = hasRawText ? /** @type {string} */ (options.rawText) : null;
-  let sourceMtimeMs = null;
-  let sourceSize = null;
-  let sourceAvailable = true;
-  let missingSource = false;
-
-  if (!hasRawText && !hasMessages && sourcePath !== null) {
-    try {
-      const stat = fs.statSync(sourcePath);
-      if (!stat.isFile()) return { ok: false, error: 'SOURCE_NOT_FILE', sourcePath };
-      text = fs.readFileSync(sourcePath, 'utf8');
-      sourceMtimeMs = stat.mtimeMs;
-      sourceSize = stat.size;
-    } catch {
-      missingSource = true;
-      sourceAvailable = false;
-    }
-  }
-
-  if (missingSource) {
-    const cached = readExistingArchive(paths);
-    if (cached.manifest) {
-      return {
-        ok: true,
-        reused: true,
-        degraded: true,
-        reason: 'SOURCE_MISSING',
-        provider,
-        sessionId,
-        dialoguePath: paths.dialoguePath,
-        manifestPath: paths.manifestPath,
-        manifest: cached.manifest,
-        messageCount: cached.manifest.messageCount ?? cached.turns.length,
-        turnCount: cached.manifest.turnCount ?? cached.manifest.turnOffsets.length,
-        sourceAvailable: false,
-      };
-    }
-    return { ok: false, error: 'SOURCE_MISSING', sourcePath, sourceAvailable: false };
-  }
+  const sourceAvailable = !identity.missing;
 
   if (!hasMessages && text === null && sourcePath === null) {
     return { ok: false, error: 'SOURCE_REQUIRED' };
+  }
+
+  // A vanished source is a degraded export, never a truncated archive.
+  if (identity.missing) {
+    return degradedExportResult(degradeState, {
+      reasonCode: 'SOURCE_NOT_FOUND',
+      status: 'error',
+      retryable: true,
+      detail: `Source file not found: ${identity.primaryPath ?? ''}`,
+    });
   }
 
   const inputHash = hasMessages
@@ -882,20 +1334,35 @@ export function exportDialogue(options = {}) {
   if (options.force !== true) {
     const cached = readExistingArchive(paths);
     const manifest = cached.manifest;
-    if (manifest && manifest.provider === provider && String(manifest.sessionId) === sessionId) {
+    if (
+      manifest &&
+      manifest.provider === provider &&
+      String(manifest.sessionId) === sessionId &&
+      manifest.complete === true
+    ) {
       let match = false;
-      if (sourcePath !== null && !hasMessages && !hasRawText) {
-        match =
+      if (identity.fileBacked) {
+        const fingerprintMatch =
+          typeof manifest.sourceFingerprint === 'string' &&
+          manifest.sourceFingerprint !== '' &&
+          manifest.sourceFingerprint === sourceFingerprint &&
+          (manifest.sourceFormat ?? null) === (sourceFormat ?? null);
+        // A pre-integration manifest carries only `mtimeMs` + `size`; accept it
+        // for a single-file source so the first refresh stays a no-op.
+        const legacyMatch =
+          sourcePaths.length === 1 &&
           manifest.sourcePath === sourcePath &&
           manifest.sourceMtimeMs === sourceMtimeMs &&
           manifest.sourceSize === sourceSize;
+        match = fingerprintMatch || legacyMatch;
       } else {
         match = inputHash !== null && manifest.sourceHash === inputHash;
       }
-      if (match && manifest.complete === true) {
+      if (match) {
         return {
           ok: true,
           reused: true,
+          status: 'ok',
           provider,
           sessionId,
           dialoguePath: paths.dialoguePath,
@@ -903,6 +1370,9 @@ export function exportDialogue(options = {}) {
           manifest,
           messageCount: manifest.messageCount ?? manifest.turnCount,
           turnCount: manifest.turnCount,
+          sourceAvailable,
+          exporterVersion: EXPORTER_VERSION,
+          ...sourceFields,
         };
       }
     }
@@ -912,6 +1382,20 @@ export function exportDialogue(options = {}) {
   let turns = [];
   /** @type {Record<string, any>} */
   let stats = {};
+  let sourceLineCount = 0;
+
+  if (identity.fileBacked && identity.descriptor !== null) {
+    try {
+      const read = await readSourceText(identity.descriptor, options);
+      text = read.text;
+      sourceLineCount = read.lineCount;
+    } catch (error) {
+      // No decoder, corrupt frame, oversized or timed-out source: propagate the
+      // frozen triple and leave the archive exactly as it was on disk.
+      return degradedExportResult(degradeState, describeSourceFailure(error));
+    }
+  }
+
   try {
     if (hasMessages) {
       turns = normalizeMessageArray(options.messages);
@@ -939,6 +1423,9 @@ export function exportDialogue(options = {}) {
     sourceMtimeMs,
     sourceSize: sourceSize ?? (hasRawText ? Buffer.byteLength(/** @type {string} */ (text), 'utf8') : hasMessages ? Buffer.byteLength(JSON.stringify(options.messages), 'utf8') : null),
     sourceHash: inputHash,
+    sourceFormat,
+    sourceFingerprint,
+    sourcePaths,
     turns,
     rendered,
     paths,
@@ -947,8 +1434,7 @@ export function exportDialogue(options = {}) {
   });
 
   try {
-    writeFileAtomic(paths.dialoguePath, rendered.markdown);
-    writeFileAtomic(paths.manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    await writeSessionArtifacts(paths, rendered.markdown, manifest, options);
   } catch (error) {
     return {
       ok: false,
@@ -962,6 +1448,7 @@ export function exportDialogue(options = {}) {
   return {
     ok: true,
     reused: false,
+    status: 'ok',
     provider,
     sessionId,
     dialoguePath: paths.dialoguePath,
@@ -971,6 +1458,9 @@ export function exportDialogue(options = {}) {
     messageCount: turns.length,
     byteLength: rendered.byteLength,
     sourceAvailable,
+    exporterVersion: EXPORTER_VERSION,
+    sourceLineCount,
+    ...sourceFields,
     stats,
   };
 }
@@ -980,35 +1470,22 @@ export function exportDialogue(options = {}) {
 // ---------------------------------------------------------------------------
 
 /**
- * Append a single DSH dialogue message and atomically refresh both artifacts.
+ * Read-modify-write one turn **while the session lock is already held**.
  *
- * Re-rendering from the previous `turnOffsets` keeps byte ranges exact while
- * freeing the archive from `CONTEXT_MESSAGE_LIMIT = 50` window trimming.
+ * Keeping the rehydration of prior turns inside the critical section is what
+ * makes two concurrent appends additive instead of last-writer-wins: the second
+ * writer always re-reads the archive the first one just committed.
  *
- * @param {{ archiveRoot?: string, provider?: string, sessionId?: string, title?: string, workspaceRoot?: string, role?: string, content?: unknown, seq?: number, sourceLabel?: string }} [options]
- * @returns {Record<string, any>}
+ * @param {ReturnType<typeof resolveSessionPaths>} paths
+ * @param {{ provider: string, sessionId: string, role: 'user' | 'assistant', body: string, numericSeq: number | null, options: Record<string, any> }} state
+ * @returns {Promise<Record<string, any>>}
  */
-export function appendDshDialogueTurn(options = {}) {
-  const provider = sanitizeProviderId(options.provider) || 'dsh';
-  const sessionId = options.sessionId == null ? '' : String(options.sessionId).trim();
-  if (sessionId === '') return { ok: false, error: 'SESSION_ID_REQUIRED' };
-
-  const role = normalizeRole(options.role);
-  if (role === null) return { ok: false, error: 'ROLE_NOT_ALLOWED', role: options.role };
-
-  const body = normalizeBody(options.content);
-  if (body === '') return { ok: false, error: 'CONTENT_EMPTY' };
-
-  const paths = resolveSessionPaths({
-    archiveRoot: options.archiveRoot,
-    provider,
-    sessionId,
-  });
+async function appendTurnLocked(paths, state) {
+  const { provider, sessionId, role, body, numericSeq, options } = state;
 
   const existing = readExistingArchive(paths);
   const turns = existing.turns.map((turn) => ({ ...turn }));
 
-  const numericSeq = Number.isFinite(options.seq) ? Number(options.seq) : null;
   const previousTurn = turns[turns.length - 1];
   const previousSeq = previousTurn && Number.isFinite(previousTurn.sourceSeq) ? Number(previousTurn.sourceSeq) : null;
   if (numericSeq !== null && previousSeq !== null && numericSeq <= previousSeq) {
@@ -1034,10 +1511,7 @@ export function appendDshDialogueTurn(options = {}) {
   if (sourceLabel !== '') nextTurn.sourceLabel = sourceLabel;
   turns.push(nextTurn);
 
-  const title =
-    sanitizeTitle(options.title) ||
-    sanitizeTitle(existing.manifest?.title) ||
-    '';
+  const title = sanitizeTitle(options.title) || sanitizeTitle(existing.manifest?.title) || '';
   const workspaceRoot =
     options.workspaceRoot != null
       ? String(options.workspaceRoot)
@@ -1054,6 +1528,9 @@ export function appendDshDialogueTurn(options = {}) {
     sourceMtimeMs: null,
     sourceSize: null,
     sourceHash: null,
+    sourceFormat: null,
+    sourceFingerprint: null,
+    sourcePaths: null,
     turns,
     rendered,
     paths,
@@ -1061,22 +1538,12 @@ export function appendDshDialogueTurn(options = {}) {
     sourceAvailable: false,
   });
 
-  try {
-    writeFileAtomic(paths.dialoguePath, rendered.markdown);
-    writeFileAtomic(paths.manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-  } catch (error) {
-    return {
-      ok: false,
-      error: 'WRITE_FAILED',
-      detail: error instanceof Error ? error.message : String(error),
-      dialoguePath: paths.dialoguePath,
-      manifestPath: paths.manifestPath,
-    };
-  }
+  await writeSessionArtifactsUnlocked(paths, rendered.markdown, manifest, options);
 
   return {
     ok: true,
     appended: true,
+    status: 'ok',
     provider,
     sessionId,
     dialoguePath: paths.dialoguePath,
@@ -1086,7 +1553,57 @@ export function appendDshDialogueTurn(options = {}) {
     turnCount: rendered.turnOffsets.length,
     seq: numericSeq,
     lastSourceSeq: manifest.lastSourceSeq,
+    exporterVersion: EXPORTER_VERSION,
   };
+}
+
+/**
+ * Append a single DSH dialogue message and atomically refresh both artifacts.
+ *
+ * Re-rendering from the previous `turnOffsets` keeps byte ranges exact while
+ * freeing the archive from `CONTEXT_MESSAGE_LIMIT = 50` window trimming. The
+ * whole read-modify-write runs under `withSessionLock`, so two concurrent
+ * appends of the same session always compose.
+ *
+ * @param {{ archiveRoot?: string, provider?: string, sessionId?: string, title?: string, workspaceRoot?: string, role?: string, content?: unknown, seq?: number, sourceLabel?: string, lock?: Record<string, any>, atomicWrite?: Record<string, any> }} [options]
+ * @returns {Promise<Record<string, any>>}
+ */
+export async function appendDshDialogueTurn(options = {}) {
+  const provider = sanitizeProviderId(options.provider) || 'dsh';
+  const sessionId = options.sessionId == null ? '' : String(options.sessionId).trim();
+  if (sessionId === '') return { ok: false, error: 'SESSION_ID_REQUIRED' };
+
+  const role = normalizeRole(options.role);
+  if (role === null) return { ok: false, error: 'ROLE_NOT_ALLOWED', role: options.role };
+
+  const body = normalizeBody(options.content);
+  if (body === '') return { ok: false, error: 'CONTENT_EMPTY' };
+
+  const paths = resolveSessionPaths({
+    archiveRoot: options.archiveRoot,
+    provider,
+    sessionId,
+  });
+
+  const numericSeq = Number.isFinite(options.seq) ? Number(options.seq) : null;
+
+  try {
+    return await withSessionLock(
+      paths.archiveRoot,
+      paths.provider,
+      paths.safeSessionId,
+      () => appendTurnLocked(paths, { provider, sessionId, role, body, numericSeq, options }),
+      buildSessionLockOptions(options),
+    );
+  } catch (error) {
+    return {
+      ok: false,
+      error: 'WRITE_FAILED',
+      detail: error instanceof Error ? error.message : String(error),
+      dialoguePath: paths.dialoguePath,
+      manifestPath: paths.manifestPath,
+    };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1146,11 +1663,63 @@ function toPositiveInt(value, fallback) {
 }
 
 /**
+ * 截断位置 → 可重读的续读坐标（1-based）。
+ *
+ * `text` 是「按轮取字节切片 → 用 `\n` 拼接 → 按字符截断」的产物，因此截断点经常落在
+ * 某一轮正文的中间。这里按拼接顺序回放每个切片，找到第一个没有被完整返回的切片：
+ *
+ * - `nextLine`：`dialogue.md` 中首个未完整返回的**物理行**号（行中截断允许重读该行）；
+ * - `nextTurn`：首个未完整返回的**轮次**（允许重读该轮）。
+ *
+ * 两个值都从真实切片 / 真实行号推出来，`nextTurn` **绝不**等于 `returnedRange.toTurn + 1`
+ * ——切片是整轮拼接后按字符截断的，末轮经常只返回了一半，`toTurn` 不能当续读依据。
+ *
+ * @param {Array<{ offset: Record<string, any>, chunk: string }>} parts
+ * @param {number} returnedChars 已返回的字符数（即截断后的 `text.length`）
+ * @returns {{ nextLine?: number, nextTurn?: number } | null}
+ */
+function locateContinuation(parts, returnedChars) {
+  let position = 0;
+  for (let index = 0; index < parts.length; index += 1) {
+    if (index > 0) position += 1; // `chunks.join('\n')` 插入的分隔符
+    const part = parts[index];
+    if (position + part.chunk.length <= returnedChars) {
+      position += part.chunk.length;
+      continue;
+    }
+    const visible = returnedChars > position ? part.chunk.slice(0, returnedChars - position) : '';
+    /** @type {{ nextLine?: number, nextTurn?: number }} */
+    const out = {};
+    const startLine = Number(part.offset.startLine);
+    if (Number.isFinite(startLine)) {
+      // 已完整返回的行数 = 可见前缀里的换行数；行中截断时那一行本身允许重读。
+      out.nextLine = startLine + (visible.split('\n').length - 1);
+    }
+    const turn = Number(part.offset.turn);
+    if (Number.isFinite(turn)) out.nextTurn = turn;
+    return out;
+  }
+  // 防御：`truncated` 成立却回放不出半截切片时，退回「重读末轮 + 末轮下一行」，
+  // 仍然是一个安全、可重的坐标，绝不用 `toTurn + 1` 猜。
+  const last = parts.length > 0 ? parts[parts.length - 1].offset : null;
+  if (!last) return null;
+  const endLine = Number(last.endLine);
+  const lastTurn = Number(last.turn);
+  const fallback = {};
+  if (Number.isFinite(endLine)) fallback.nextLine = endLine + 1;
+  if (Number.isFinite(lastTurn)) fallback.nextTurn = lastTurn;
+  return fallback;
+}
+
+/**
  * Read a byte-exact slice of an archived conversation.
  *
  * Supports a single `turn`, a `fromTurn..toTurn` range, or the whole document;
  * `maxChars` truncates and reports `truncated: true`, `totalTurns` and
- * `returnedRange`.
+ * `returnedRange`. A truncated slice additionally carries the exact continuation
+ * coordinates `nextLine` (first physical line of `dialogue.md` that was not fully
+ * returned) and `nextTurn` (first turn that was not fully returned); both are
+ * 1-based and both may be re-read. Neither is emitted when `truncated` is false.
  *
  * @param {{ archiveRoot?: string, provider?: string, sessionId?: string, dialoguePath?: string, manifest?: unknown, fromTurn?: number, toTurn?: number, turn?: number, maxChars?: number }} [options]
  * @returns {Record<string, any>}
@@ -1217,11 +1786,13 @@ export function readDialogueSlice(options = {}) {
     };
   }
 
-  const chunks = [];
+  /** @type {Array<{ offset: Record<string, any>, chunk: string }>} */
+  const parts = [];
   for (const offset of selection) {
     const chunk = sliceBufferUtf8(buffer, offset.startByte, offset.endByte);
-    if (chunk !== '') chunks.push(chunk);
+    if (chunk !== '') parts.push({ offset, chunk });
   }
+  const chunks = parts.map((part) => part.chunk);
 
   const limit = Number.isFinite(options.maxChars) && Number(options.maxChars) > 0
     ? Math.floor(Number(options.maxChars))
@@ -1232,6 +1803,9 @@ export function readDialogueSlice(options = {}) {
     text = text.slice(0, limit);
     truncated = true;
   }
+  // 截断时回放真实切片，算出可重读的精确续读坐标：`returnedRange` 仍是「本轮请求的区间」
+  // 语义（不因截断而缩窄），补位信息由 `nextLine` / `nextTurn` 承载。
+  const continuation = truncated ? locateContinuation(parts, text.length) : null;
 
   const fromTurn = selection[0].turn;
   const toTurn = selection[selection.length - 1].turn;
@@ -1256,6 +1830,7 @@ export function readDialogueSlice(options = {}) {
     })),
     text,
     truncated,
+    ...(continuation !== null ? continuation : {}),
     maxChars: limit,
   };
 }
@@ -1451,8 +2026,8 @@ export function extractEvidenceForTurn(options = {}) {
 /**
  * Build a dialogue archive facade with an explicit provider set.
  *
- * The default provider set is `DEFAULT_EXPORTER_PROVIDERS` (`dsh` + `agy`), so a
- * dual-end bridge gets no third-provider surface at runtime.
+ * `createDialogueExporter({ providers: ['dsh', 'agy'] })` is the dual-end
+ * surface: only the two dialogue hosts are ever constructible.
  *
  * @param {{ providers?: Array<string | { id?: string, label?: string, extract?: Function }>, archiveRoot?: string }} [config]
  * @returns {{
@@ -1461,11 +2036,12 @@ export function extractEvidenceForTurn(options = {}) {
  *   hasProvider: (provider: string) => boolean,
  *   resolveArchiveRoot: (overrideDir?: string) => string,
  *   resolveSessionPaths: (options?: { provider?: string, sessionId?: string, archiveRoot?: string }) => Record<string, any>,
- *   exportDialogue: (options?: Record<string, any>) => Record<string, any>,
- *   appendDshDialogueTurn: (options?: Record<string, any>) => Record<string, any>,
+ *   exportDialogue: (options?: Record<string, any>) => Promise<Record<string, any>>,
+ *   appendDshDialogueTurn: (options?: Record<string, any>) => Promise<Record<string, any>>,
  *   readDialogueSlice: (options?: Record<string, any>) => Record<string, any>,
  *   extractDialogue: (options?: Record<string, any>) => Record<string, any>,
  *   extractEvidenceForTurn: (options?: Record<string, any>) => Record<string, any>,
+ *   resolveDialogueLockPath: (options?: Record<string, any>) => string,
  * }}
  */
 export function createDialogueExporter(config = {}) {
@@ -1501,6 +2077,7 @@ export function createDialogueExporter(config = {}) {
 
   return {
     archiveRoot: defaultArchiveRoot,
+    exporterVersion: EXPORTER_VERSION,
     providers: [...registry.keys()],
     hasProvider: (provider) => registry.has(sanitizeProviderId(provider)),
     resolveArchiveRoot: (overrideDir) => resolveArchiveRoot(overrideDir ?? defaultArchiveRoot),
@@ -1510,7 +2087,7 @@ export function createDialogueExporter(config = {}) {
         provider: options.provider,
         sessionId: options.sessionId,
       }),
-    exportDialogue: (options = {}) => {
+    exportDialogue: async (options = {}) => {
       const id = sanitizeProviderId(options.provider);
       if (id === '') return { ok: false, error: 'PROVIDER_REQUIRED' };
       if (!registry.has(id)) return { ok: false, error: 'UNKNOWN_PROVIDER', provider: id };
@@ -1521,13 +2098,18 @@ export function createDialogueExporter(config = {}) {
         adapters: registry,
       });
     },
-    appendDshDialogueTurn: (options = {}) => {
+    appendDshDialogueTurn: async (options = {}) => {
       if (!registry.has('dsh')) return { ok: false, error: 'UNKNOWN_PROVIDER', provider: 'dsh' };
       return appendDshDialogueTurn({
         ...options,
         archiveRoot: options.archiveRoot ?? defaultArchiveRoot,
       });
     },
+    resolveDialogueLockPath: (options = {}) =>
+      resolveDialogueLockPath({
+        ...options,
+        archiveRoot: options.archiveRoot ?? defaultArchiveRoot,
+      }),
     readDialogueSlice: (options = {}) =>
       readDialogueSlice({
         ...options,

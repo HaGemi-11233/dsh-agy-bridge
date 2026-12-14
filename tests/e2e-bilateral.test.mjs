@@ -275,6 +275,8 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'agy-co
       'dsh_send_message',
       'dsh_wait',
       'dsh_quote_session',
+      'dsh_dialogue_library',
+      'dsh_dialogue_sync',
       'dsh_cancel_turn',
       'dsh_cli_sessions',
       'cli_app_usage',

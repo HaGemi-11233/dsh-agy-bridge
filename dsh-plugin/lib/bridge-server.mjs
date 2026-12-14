@@ -1,6 +1,9 @@
 import { computeEffectiveWaitBudget, normalizeWaitOutcome, runOrdered, waitStatus } from './wait-contract.mjs';
 // B4：会话引用（/bridge/quote）与共享 JobRuntime（生命周期挂载）——只连 dsh / agy 两端。
 import { quoteSessionDialogue } from './session-resolver.mjs';
+// 回包稀疏化复用工具侧同一份实现（内核 sparse 模块优先、本地同规则兜底）：
+// 让「HTTP 对话路由」与「DSH 工具出口」的稀疏规则永远只有一处定义。
+import { loadSparseApi } from './dsh-tools.mjs';
 import { getSharedRuntime, resolveJobsRoot } from './job-runtime.mjs';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
@@ -1665,7 +1668,7 @@ async function handleQuoteRequest(body) {
 
   let out;
   try {
-    out = quoteSessionDialogue({
+    out = await quoteSessionDialogue({
       sessionId,
       ...(requestedProvider && requestedProvider !== 'auto' ? { provider: requestedProvider } : {}),
       ...(typeof input.view === 'string' && input.view.trim() ? { view: input.view.trim() } : {}),
@@ -1692,6 +1695,58 @@ async function handleQuoteRequest(body) {
   const httpStatus = out?.ok === true ? 200 : QUOTE_ERROR_HTTP[code] ?? 500;
   return { ...out, ok: out?.ok === true, httpStatus };
 }
+
+/**
+ * Wave 3：对话库/同步调度器模块的懒加载。
+ *
+ * 用动态 `import()` 而不是顶层静态导入是**故意的**：这两个模块属于内核对话库
+ * （`dialogue-library.mjs` / `dialogue-sync-scheduler.mjs`），与桥的其余能力解耦。
+ * 模块尚未随内核落地、或加载本身抛错时，四条对话路由降级为显式 503，
+ * 桥的其余能力（context / quote / wait / exec / job）继续照常工作。
+ *
+ * @returns {Promise<Record<string, any>>} 模块命名空间；失败时返回带 `__loadError` 的对象
+ */
+let dialogueLibraryModulePromise = null;
+function importDialogueLibraryModule() {
+  if (dialogueLibraryModulePromise === null) {
+    dialogueLibraryModulePromise = import('./dialogue-library.mjs').catch((error) => ({
+      __loadError: error instanceof Error ? error.message : String(error),
+    }));
+  }
+  return dialogueLibraryModulePromise;
+}
+
+let dialogueSchedulerModulePromise = null;
+function importDialogueSchedulerModule() {
+  if (dialogueSchedulerModulePromise === null) {
+    dialogueSchedulerModulePromise = import('./dialogue-sync-scheduler.mjs').catch((error) => ({
+      __loadError: error instanceof Error ? error.message : String(error),
+    }));
+  }
+  return dialogueSchedulerModulePromise;
+}
+
+/** 有界等待：超时不取消对端，只是不再阻塞 `close()`。 */
+function withTimeout(promise, timeoutMs) {
+  const budget = Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : 0;
+  return new Promise((resolveTimeout) => {
+    const timer = setTimeout(() => resolveTimeout({ timedOut: true }), budget);
+    if (typeof timer.unref === 'function') timer.unref();
+    promise.then(
+      () => {
+        clearTimeout(timer);
+        resolveTimeout({ timedOut: false });
+      },
+      () => {
+        clearTimeout(timer);
+        resolveTimeout({ timedOut: false });
+      },
+    );
+  });
+}
+
+/** 调度器关闭的有界预算：定时器必须被收口，但 close() 不能被它拖死。 */
+const DIALOGUE_DISPOSE_TIMEOUT_MS = 3_000;
 
 export async function startBridgeServer(ctx, store, config = {}) {
   const host = typeof config.host === 'string' && config.host.trim() ? config.host.trim() : DEFAULT_HOST;
@@ -1739,6 +1794,90 @@ export async function startBridgeServer(ctx, store, config = {}) {
       : typeof config.deps?.getQuotaSnapshot === 'function'
         ? config.deps.getQuotaSnapshot
         : getCachedAgyUsage;
+
+  // ── Wave 3：对话库 + 同步调度器（可注入；构造失败 fail-soft → 503）────────
+  // 两条注入缝：`config.dialogueLibrary` / `config.dialogueSyncScheduler` 直接替换实现
+  // （宿主与单测都走这条），不注入时按当前 archiveRoot/provider 构造。构造失败只让
+  // 4 条对话路由返回 503，绝不拖垮桥的其余能力——与 `/bridge/quote` 的降级口径一致。
+  const dialogueProviders = Array.isArray(config.dialogueProviders)
+    ? config.dialogueProviders.filter((item) => typeof item === 'string' && item.trim() !== '')
+    : undefined;
+  const dialogueArchiveRoot =
+    typeof config.dialogueArchiveRoot === 'string' ? config.dialogueArchiveRoot.trim() : '';
+
+  let dialogueLibrary = null;
+  if (config.dialogueLibrary && typeof config.dialogueLibrary === 'object') {
+    dialogueLibrary = config.dialogueLibrary;
+  } else {
+    try {
+      const mod = await importDialogueLibraryModule();
+      if (typeof mod?.createDialogueLibrary === 'function') {
+        dialogueLibrary = mod.createDialogueLibrary({
+          // 双端仓：只有 dsh / agy 两个宿主，绝不带第三端 surface。
+          product: 'dual',
+          ...(dialogueProviders ? { providers: dialogueProviders } : {}),
+          ...(dialogueArchiveRoot === '' ? {} : { archiveRoot: resolve(dialogueArchiveRoot) }),
+        });
+      }
+    } catch {
+      dialogueLibrary = null;
+    }
+  }
+
+  // 这里构造的调度器在 `startPeriodic()` 之前不持有任何定时器，空闲桥零泄漏；
+  // 即便如此，`close()` 仍会显式且有界地收口它（见返回值的 close）。
+  let dialogueSyncScheduler = null;
+  if (config.dialogueSyncScheduler && typeof config.dialogueSyncScheduler === 'object') {
+    dialogueSyncScheduler = config.dialogueSyncScheduler;
+  } else {
+    const library = dialogueLibrary;
+    const pollIntervalMs = Number(config.dialoguePollIntervalMs);
+    try {
+      const mod = await importDialogueSchedulerModule();
+      if (typeof mod?.createDialogueSyncScheduler === 'function') {
+        dialogueSyncScheduler = mod.createDialogueSyncScheduler({
+          syncFn: (runOptions) =>
+            library && typeof library.sync === 'function'
+              ? library.sync(runOptions)
+              : { ok: false, code: 'LIBRARY_UNAVAILABLE', error: 'dialogue library is not available' },
+          ...(dialogueProviders ? { defaultProviders: dialogueProviders } : {}),
+          ...(Number.isFinite(pollIntervalMs) && pollIntervalMs >= 0 ? { pollIntervalMs } : {}),
+        });
+      }
+    } catch {
+      dialogueSyncScheduler = null;
+    }
+  }
+
+  /**
+   * 服务端权威工作区清单（对话库 workspace policy 的输入）。
+   * HTTP 调用方只能用自己的 `callerRoots` 进一步收窄，永远不能扩权。
+   *
+   * @returns {string[]}
+   */
+  function registeredWorkspaceRoots() {
+    const roots = [];
+    const seen = new Set();
+    const push = (root) => {
+      const value = typeof root === 'string' ? root.trim() : '';
+      if (value === '') return;
+      const key = process.platform === 'win32' ? value.toLowerCase() : value;
+      if (seen.has(key)) return;
+      seen.add(key);
+      roots.push(value);
+    };
+    for (const root of Array.isArray(config.allowedWorkspaces) ? config.allowedWorkspaces : []) push(root);
+    push(dialogueArchiveRoot);
+    try {
+      const workspaceRegistry = getService(ctx, 'workspaceRegistry');
+      if (workspaceRegistry && typeof workspaceRegistry.list === 'function') {
+        for (const record of workspaceRegistry.list()) push(record?.path);
+      }
+    } catch {
+      /* 注册表不可用时不贡献根，绝不因此让对话路由失败 */
+    }
+    return roots;
+  }
 
   // ── 进度签名与 context 游标去重 ────────────────────────────────────────────
   // 签名只在「回合内容真的推进」时变化：聚合时钟 `lastEventAt` 单独走静默并不等于卡死，
@@ -3892,6 +4031,301 @@ export async function startBridgeServer(ctx, store, config = {}) {
     });
   }
 
+  /* ---------------- Wave 3：对话库 HTTP 表面 + 只读会话索引 ---------------- */
+
+  /* ---- 入参归一化：GET 只有字符串，POST 可能是 JSON 原生类型 ---- */
+  /** @param {unknown} value @returns {string|undefined} */
+  function dialogueText(value) {
+    const text = typeof value === 'string' ? value.trim() : value === undefined || value === null ? '' : trimStr(value);
+    return text === '' ? undefined : text;
+  }
+
+  /** @param {unknown} value @returns {number|undefined} */
+  function dialogueNumber(value) {
+    if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+    const text = trimStr(value);
+    if (text === '') return undefined;
+    const numeric = Number(text);
+    return Number.isFinite(numeric) ? numeric : undefined;
+  }
+
+  /** 严格布尔：`"false"` 绝不因非空串而被当成 true。 @param {unknown} value @returns {boolean|undefined} */
+  function dialogueBoolean(value) {
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'number') return value !== 0;
+    const text = trimStr(value).toLowerCase();
+    if (text === '') return undefined;
+    if (text === 'true' || text === '1' || text === 'yes') return true;
+    if (text === 'false' || text === '0' || text === 'no') return false;
+    return undefined;
+  }
+
+  /** 列表：JSON 数组或逗号/空白分隔串；空结果 = 未传（不能塌成「过滤掉全部」）。 @param {unknown} value */
+  function dialogueList(value) {
+    const parts = Array.isArray(value) ? value : [value];
+    const out = [];
+    for (const part of parts) {
+      for (const piece of trimStr(part).split(/[,\s]+/)) {
+        const text = piece.trim();
+        if (text !== '' && !out.includes(text)) out.push(text);
+      }
+    }
+    return out.length > 0 ? out : undefined;
+  }
+
+  /** 只把「调用方真的说了」的字段写进请求袋。 */
+  function putDialogueFilter(target, key, value) {
+    if (value !== undefined) target[key] = value;
+  }
+
+  /**
+   * 工作区可见性入参：`registeredRoots` 恒为服务端自己的清单、`env` 恒为进程环境，
+   * 调用方只能通过 `callerRoots` 收窄。**无显式 `scope` 且无 `currentWorkspace`
+   * 时默认 `scope: 'allowed'`**——宁可在授权范围内多看，也不越权扫全机。
+   *
+   * @param {Record<string, unknown>} params
+   * @returns {Record<string, unknown>}
+   */
+  function dialoguePolicyOptions(params) {
+    /** @type {Record<string, unknown>} */
+    const options = { registeredRoots: registeredWorkspaceRoots(), env: process.env };
+    const scope = dialogueText(params.scope);
+    const currentWorkspace = dialogueText(params.currentWorkspace);
+    const callerRoots = dialogueList(params.callerRoots);
+    if (scope !== undefined) options.scope = scope;
+    else if (currentWorkspace === undefined) options.scope = 'allowed';
+    if (currentWorkspace !== undefined) options.currentWorkspace = currentWorkspace;
+    if (callerRoots !== undefined) options.callerRoots = callerRoots;
+    return options;
+  }
+
+  /**
+   * 回包姿态：默认稀疏（与 DSH 工具出口同一套规则），
+   * `verbose: true` 或 `DSH_BRIDGE_VERBOSE_RESPONSE=1` 原样返回。
+   */
+  async function shapeDialogueBody(body, params) {
+    const api = await loadSparseApi();
+    const verbose = api.isVerboseResponse({ verbose: dialogueBoolean(params.verbose) === true });
+    return api.compactResponse(body, { verbose });
+  }
+
+  /** 库/调度器缺失是部署事实，不是调用方的错：显式 503，绝不伪造空成功。 */
+  function dialogueUnavailable(surface) {
+    const sync = surface === 'sync';
+    return {
+      httpStatus: 503,
+      body: {
+        ok: false,
+        code: sync ? 'SCHEDULER_UNAVAILABLE' : 'LIBRARY_UNAVAILABLE',
+        error: sync ? 'dialogue sync scheduler is not available' : 'dialogue library is not available',
+      },
+    };
+  }
+
+  /** @param {string} surface @param {unknown} error */
+  function dialogueFailure(surface, error) {
+    return {
+      httpStatus: 500,
+      body: {
+        ok: false,
+        code: `LIBRARY_${surface.toUpperCase()}_FAILED`,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    };
+  }
+
+  /** 被拒绝的游标是调用方的问题（400），其余 ok:false 是服务端（500）。 */
+  function libraryFailureStatus(payload) {
+    const record = payload && typeof payload === 'object' ? payload : {};
+    return trimStr(record.code) === 'INVALID_CURSOR' ? 400 : 500;
+  }
+
+  /** `GET` 走 query、`POST` 走 body，两者同时出现时 body 覆盖 query。 */
+  async function readDialogueParams(req, url) {
+    /** @type {Record<string, unknown>} */
+    const query = {};
+    for (const [key, value] of url.searchParams) query[key] = value;
+    if (req.method !== 'POST') return query;
+    const body = await readJsonBody(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return query;
+    return { ...query, ...body };
+  }
+
+  /** `GET|POST /bridge/dialogue-library/list` */
+  async function handleDialogueList(params) {
+    if (!dialogueLibrary) return dialogueUnavailable('list');
+    const request = dialoguePolicyOptions(params);
+    putDialogueFilter(request, 'providers', dialogueList(params.providers));
+    putDialogueFilter(request, 'status', dialogueList(params.status));
+    putDialogueFilter(request, 'searchableOnly', dialogueBoolean(params.searchableOnly));
+    putDialogueFilter(request, 'sinceMs', dialogueNumber(params.sinceMs));
+    putDialogueFilter(request, 'untilMs', dialogueNumber(params.untilMs));
+    putDialogueFilter(request, 'limit', dialogueNumber(params.limit));
+    putDialogueFilter(request, 'cursor', dialogueText(params.cursor));
+
+    let result;
+    try {
+      result = await dialogueLibrary.list(request);
+    } catch (error) {
+      return dialogueFailure('list', error);
+    }
+    const payload = result && typeof result === 'object' ? result : {};
+    return {
+      httpStatus: payload.ok === false ? libraryFailureStatus(payload) : 200,
+      body: await shapeDialogueBody(payload, params),
+    };
+  }
+
+  /** `GET|POST /bridge/dialogue-library/search` */
+  async function handleDialogueSearch(params) {
+    if (!dialogueLibrary) return dialogueUnavailable('search');
+    const request = dialoguePolicyOptions(params);
+    putDialogueFilter(request, 'query', dialogueText(params.query));
+    putDialogueFilter(request, 'providers', dialogueList(params.providers));
+    putDialogueFilter(request, 'sessionIds', dialogueList(params.sessionIds));
+    putDialogueFilter(request, 'role', dialogueText(params.role));
+    putDialogueFilter(request, 'sinceMs', dialogueNumber(params.sinceMs));
+    putDialogueFilter(request, 'untilMs', dialogueNumber(params.untilMs));
+    putDialogueFilter(request, 'limit', dialogueNumber(params.limit));
+    putDialogueFilter(request, 'cursor', dialogueText(params.cursor));
+    putDialogueFilter(request, 'maxMatchesPerSession', dialogueNumber(params.maxMatchesPerSession));
+    putDialogueFilter(request, 'caseSensitive', dialogueBoolean(params.caseSensitive));
+
+    let result;
+    try {
+      result = await dialogueLibrary.search(request);
+    } catch (error) {
+      return dialogueFailure('search', error);
+    }
+    const payload = result && typeof result === 'object' ? result : {};
+    return {
+      httpStatus: payload.ok === false ? libraryFailureStatus(payload) : 200,
+      body: await shapeDialogueBody(payload, params),
+    };
+  }
+
+  /** `GET /bridge/dialogue-library/status` —— 库健康 + 调度器状态（+ 可选单 Job）。 */
+  async function handleDialogueStatus(params) {
+    if (!dialogueLibrary) return dialogueUnavailable('status');
+    const jobId = dialogueText(params.jobId);
+
+    let libraryStatus;
+    try {
+      libraryStatus = await dialogueLibrary.status(dialoguePolicyOptions(params));
+    } catch (error) {
+      return dialogueFailure('status', error);
+    }
+
+    const schedulerStatus =
+      dialogueSyncScheduler && typeof dialogueSyncScheduler.getStatus === 'function'
+        ? dialogueSyncScheduler.getStatus()
+        : null;
+    const job =
+      jobId !== undefined && dialogueSyncScheduler && typeof dialogueSyncScheduler.getJob === 'function'
+        ? dialogueSyncScheduler.getJob(jobId)
+        : null;
+
+    const payload = {
+      ...(libraryStatus && typeof libraryStatus === 'object' ? libraryStatus : {}),
+      scheduler: schedulerStatus,
+      ...(jobId === undefined ? {} : { job }),
+    };
+    return { httpStatus: 200, body: await shapeDialogueBody(payload, params) };
+  }
+
+  /**
+   * `POST /bridge/dialogue-library/sync` —— 触发一次异步同步，立即 `202 + jobId`。
+   *
+   * **`force` 不透传**：本路由是 API 触发面，调用方传什么都不能放大重扫范围，
+   * 因此这里只白名单转发显式字段，`force` 一律丢弃（纵深防御，不依赖调度器再剥）。
+   */
+  async function handleDialogueSync(params) {
+    if (!dialogueSyncScheduler) return dialogueUnavailable('sync');
+    let envelope;
+    try {
+      envelope = dialogueSyncScheduler.triggerSync({
+        providers: dialogueList(params.providers),
+        sinceMs: dialogueNumber(params.sinceMs),
+        limit: dialogueNumber(params.limit),
+        concurrency: dialogueNumber(params.concurrency),
+        trigger: 'api',
+      });
+    } catch (error) {
+      return dialogueFailure('sync', error);
+    }
+    const record = envelope && typeof envelope === 'object' ? envelope : {};
+    const statusCode = dialogueNumber(record.statusCode);
+    return {
+      httpStatus: statusCode !== undefined ? statusCode : 202,
+      body: await shapeDialogueBody(
+        { ...record, ok: record.ok !== false, accepted: record.accepted === true },
+        params,
+      ),
+    };
+  }
+
+  /**
+   * `GET|POST /bridge/cli-sessions` —— 受鉴权过滤的轻量会话索引。
+   *
+   * 只回只读索引与（可选）`hostSessionsSummary`；`getHostSessionsSummary` 走的是
+   * 纯索引路径，**绝不隐式触发 sync / export / 解码探测**，所以本路由是纯读。
+   */
+  async function handleCliSessions(params) {
+    const workspaceRoot = dialogueText(params.workspaceRoot);
+    const limitRaw = dialogueNumber(params.limit);
+    const limit = limitRaw === undefined ? 20 : Math.max(1, Math.min(200, Math.floor(limitRaw)));
+
+    let sessions = [];
+    let totalSessions = 0;
+    try {
+      const all = await listSessionsRaw({ includeSubagents: dialogueBoolean(params.includeSubagents) === true });
+      const scoped =
+        workspaceRoot === undefined
+          ? all
+          : all.filter((item) => {
+              const cwd = trimStr(item?.cwd).replace(/\\/g, '/').toLowerCase();
+              const root = workspaceRoot.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+              return root === '' || cwd === root || cwd.startsWith(`${root}/`);
+            });
+      totalSessions = scoped.length;
+      sessions = scoped.slice(0, limit);
+    } catch {
+      sessions = [];
+      totalSessions = 0;
+    }
+
+    // Wave 3：轻量索引摘要（只读）。库未就绪时保持 null，绝不因为摘要失败而让路由失败。
+    let hostSessionsSummary = null;
+    if (dialogueLibrary && typeof dialogueLibrary.getHostSessionsSummary === 'function') {
+      const registeredRoots = registeredWorkspaceRoots();
+      /** @type {Record<string, unknown>} */
+      const summaryParams = {
+        scope: dialogueText(params.scope) || 'current',
+        registeredRoots,
+        env: process.env,
+      };
+      const summaryWorkspace = dialogueText(params.currentWorkspace) || workspaceRoot || registeredRoots[0] || '';
+      if (summaryWorkspace !== '') summaryParams.currentWorkspace = summaryWorkspace;
+      try {
+        hostSessionsSummary = await dialogueLibrary.getHostSessionsSummary(summaryParams);
+      } catch (error) {
+        hostSessionsSummary = {
+          ok: false,
+          code: 'LIBRARY_SUMMARY_FAILED',
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+
+    return {
+      httpStatus: 200,
+      body: await shapeDialogueBody(
+        { ok: true, sessions, totalSessions, limit, hostSessionsSummary },
+        params,
+      ),
+    };
+  }
+
   const server = http.createServer(async (req, res) => {
     try {
       if (!isLoopbackHostHeader(req.headers.host)) {
@@ -3997,6 +4431,36 @@ export async function startBridgeServer(ctx, store, config = {}) {
         const out = await handleQuoteRequest(body);
         const httpStatus = Number.isInteger(out?.httpStatus) ? out.httpStatus : out?.ok === false ? 400 : 200;
         return sendJson(res, httpStatus, out);
+      }
+
+      // ── Wave 3：对话库 HTTP 表面（与 /bridge/context 同级读鉴权）──────────────
+      // 4 条路由：list / search / status 只读，sync 触发一次异步索引；库未就绪一律 503。
+      if (
+        (url.pathname === '/bridge/dialogue-library/list' || url.pathname === '/bridge/dialogue-library/search') &&
+        (req.method === 'GET' || req.method === 'POST')
+      ) {
+        const params = await readDialogueParams(req, url);
+        const out =
+          url.pathname === '/bridge/dialogue-library/search'
+            ? await handleDialogueSearch(params)
+            : await handleDialogueList(params);
+        return sendJson(res, out.httpStatus, out.body);
+      }
+
+      if (url.pathname === '/bridge/dialogue-library/status' && req.method === 'GET') {
+        const out = await handleDialogueStatus(await readDialogueParams(req, url));
+        return sendJson(res, out.httpStatus, out.body);
+      }
+
+      if (url.pathname === '/bridge/dialogue-library/sync' && req.method === 'POST') {
+        const out = await handleDialogueSync(await readDialogueParams(req, url));
+        return sendJson(res, out.httpStatus, out.body);
+      }
+
+      // 受鉴权过滤的轻量会话索引 + 对话库摘要（纯只读，绝不隐式触发 sync）。
+      if (url.pathname === '/bridge/cli-sessions' && (req.method === 'GET' || req.method === 'POST')) {
+        const out = await handleCliSessions(await readDialogueParams(req, url));
+        return sendJson(res, out.httpStatus, out.body);
       }
 
       if (url.pathname === '/bridge/wait-turn' && req.method === 'POST') {
@@ -4282,6 +4746,14 @@ export async function startBridgeServer(ctx, store, config = {}) {
     }
   });
 
+  // 记录存活连接：close() 要能同步销毁 sockets，否则 keep-alive 客户端会把
+  // server.close() 拖到超时（测试里表现为 close() 永不 resolve）。
+  const liveSockets = new Set();
+  server.on('connection', (socket) => {
+    liveSockets.add(socket);
+    socket.on('close', () => liveSockets.delete(socket));
+  });
+
   // 解除 Node.js 默认 300s requestTimeout，由各路由的显式业务超时预算控制。
   server.requestTimeout = 0;
   server.headersTimeout = 60_000;
@@ -4339,11 +4811,28 @@ export async function startBridgeServer(ctx, store, config = {}) {
     jobRuntime,
     jobReconcile,
     cancelDshTurn,
+    dialogueLibrary,
+    dialogueSyncScheduler,
     async close() {
       if (closed) return;
       closed = true;
-      // B4：关闭时收口共享 JobRuntime（取消运行中 Job 并清掉全部定时器，避免进程泄漏）。
-      // 默认开启；需要「停服务但不杀后台 Job」时显式传 config.shutdownJobsOnClose=false。
+      // 1) 先**同步**销毁 sockets 并摘掉发现文件：从这一刻起外部既连不上、也发现不了本实例，
+      //    不再出现「close 期间新连接又被接受」的窗口。
+      for (const socket of liveSockets) {
+        try {
+          socket.destroy();
+        } catch {
+          /* 已断开的连接忽略 */
+        }
+      }
+      liveSockets.clear();
+      try {
+        cleanupDiscoveryIfOwned(discoveryFile, process.pid, instanceId);
+      } catch {
+        /* 发现文件已被他人接管时忽略 */
+      }
+      // 2) B4：收口共享 JobRuntime（取消运行中 Job 并清掉全部定时器，避免进程泄漏）。
+      //    默认开启；需要「停服务但不杀后台 Job」时显式传 config.shutdownJobsOnClose=false。
       if (config.shutdownJobsOnClose !== false) {
         try {
           jobRuntime.shutdownAll({ reason: 'bridge_server_close' });
@@ -4357,8 +4846,16 @@ export async function startBridgeServer(ctx, store, config = {}) {
       } catch {
         /* 关闭失败不影响服务关闭 */
       }
-      cleanupDiscoveryIfOwned(discoveryFile, process.pid, instanceId);
-      await new Promise((resolve) => server.close(() => resolve()));
+      // 3) 有界收口对话同步调度器：定时器必须被 dispose（防泄漏），但 close 不能被它拖死。
+      if (dialogueSyncScheduler && typeof dialogueSyncScheduler.dispose === 'function') {
+        await withTimeout(
+          Promise.resolve()
+            .then(() => dialogueSyncScheduler.dispose())
+            .catch(() => {}),
+          DIALOGUE_DISPOSE_TIMEOUT_MS,
+        );
+      }
+      await new Promise((resolveClose) => server.close(() => resolveClose()));
     },
   };
 }

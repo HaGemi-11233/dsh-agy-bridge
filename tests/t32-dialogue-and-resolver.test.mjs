@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   DEFAULT_EXPORTER_PROVIDERS,
+  DEFAULT_SLICE_MAX_CHARS,
   DIALOGUE_FILE,
   MANIFEST_FILE,
   SCHEMA_VERSION,
@@ -159,7 +160,7 @@ test('双端模块源码不含任何 codex 依赖，默认 provider 仅 dsh + ag
 // 2. AGY export: pure human <-> model dialogue
 // ---------------------------------------------------------------------------
 
-test('AGY 导出只保留人机对话：thinking/tool_calls/SYSTEM_MESSAGE 全部丢弃', () => {
+test('AGY 导出只保留人机对话：thinking/tool_calls/SYSTEM_MESSAGE 全部丢弃', async () => {
   const root = newCaseDir();
   const raw = agyTranscript();
 
@@ -168,7 +169,7 @@ test('AGY 导出只保留人机对话：thinking/tool_calls/SYSTEM_MESSAGE 全�
     assert.ok(raw.includes(noise), `fixture 应包含噪声 ${noise}`);
   }
 
-  const exported = exportDialogue({
+  const exported = await exportDialogue({
     provider: 'agy',
     sessionId: AGY_SESSION_ID,
     rawText: raw,
@@ -221,7 +222,7 @@ test('AGY 导出只保留人机对话：thinking/tool_calls/SYSTEM_MESSAGE 全�
   assert.equal(paths.dialoguePath, exported.dialoguePath);
 });
 
-test('AGY 适配器统计可解释，DSH 导出丢弃 system/tool 角色', () => {
+test('AGY 适配器统计可解释，DSH 导出丢弃 system/tool 角色', async () => {
   const agy = extractAgyDialogue(agyTranscript());
   assert.equal(agy.provider, 'agy');
   assert.deepEqual(
@@ -239,7 +240,7 @@ test('AGY 适配器统计可解释，DSH 导出丢弃 system/tool 角色', () =>
   assert.equal(dsh.stats.skipped, 2, 'system + tool 角色');
 
   const root = newCaseDir();
-  const exported = exportDialogue({
+  const exported = await exportDialogue({
     provider: 'dsh',
     sessionId: DSH_SESSION_ID,
     messages: dshMessages(),
@@ -262,9 +263,9 @@ test('AGY 适配器统计可解释，DSH 导出丢弃 system/tool 角色', () =>
 // 3. turnOffsets: byte-exact slices
 // ---------------------------------------------------------------------------
 
-test('turnOffsets 按轮字节级精确切片，正文里的字面标题不干扰', () => {
+test('turnOffsets 按轮字节级精确切片，正文里的字面标题不干扰', async () => {
   const root = newCaseDir();
-  const exported = exportDialogue({
+  const exported = await exportDialogue({
     provider: 'agy',
     sessionId: AGY_SESSION_ID,
     rawText: agyTranscript(),
@@ -317,7 +318,7 @@ test('turnOffsets 按轮字节级精确切片，正文里的字面标题不干�
 
   // 字面标题：第 1 轮正文含 `## User · 2`，但第 2 轮切片必须从真实标题开始。
   const dshRoot = newCaseDir();
-  const dshExport = exportDialogue({
+  const dshExport = await exportDialogue({
     provider: 'dsh',
     sessionId: DSH_SESSION_ID,
     messages: dshMessages(),
@@ -355,7 +356,168 @@ test('turnOffsets 按轮字节级精确切片，正文里的字面标题不干�
   assert.equal(dshExport.turnCount, 3);
 });
 
-test('同源重复导出命中 dialogue.md + manifest.json 缓存，force 才重写', () => {
+// ---------------------------------------------------------------------------
+// 3b. 截断精确续读：nextLine / nextTurn
+// ---------------------------------------------------------------------------
+
+/**
+ * 手工构造一份可逐行推演的归档：第 2 轮是多行正文，且含中文与 emoji。
+ *
+ * dialogue.md 行号（1-based）：
+ *   1 `# 续读夹具`   2 空行
+ *   3 `## User · 1`  4 正文（单行）
+ *   5 空行
+ *   6 `## AGY · 2`   7 `好的。`  8 空行  9 `第一步：…😀…`  10 `第二步：补测试。`
+ */
+function writeContinuationArchive() {
+  const dir = newCaseDir();
+  const dialoguePath = path.join(dir, 'dialogue.md');
+  const lines = [
+    '# 续读夹具',
+    '',
+    '## User · 1',
+    '第一轮：请把登录模块拆成 3 个文件。',
+    '',
+    '## AGY · 2',
+    '好的。',
+    '',
+    '第一步：抽出 session.js（含 😀 emoji 边界）。',
+    '第二步：补测试。',
+  ];
+  fs.writeFileSync(dialoguePath, `${lines.join('\n')}\n`, 'utf8');
+
+  const lineStarts = [];
+  let byteLength = 0;
+  for (const line of lines) {
+    lineStarts.push(byteLength);
+    byteLength += Buffer.byteLength(line, 'utf8') + 1;
+  }
+  lineStarts.push(byteLength);
+
+  const turnOffsets = [
+    { turn: 1, role: 'user', heading: 'User', startLine: 3, endLine: 4 },
+    { turn: 2, role: 'assistant', heading: 'AGY', startLine: 6, endLine: 10 },
+  ].map((entry) => ({
+    ...entry,
+    startByte: lineStarts[entry.startLine - 1],
+    endByte: lineStarts[entry.endLine],
+  }));
+
+  const manifest = {
+    version: 1,
+    provider: 'agy',
+    sessionId: 'slice-continuation',
+    title: '续读夹具',
+    lineCount: lines.length,
+    byteLength,
+    turnCount: turnOffsets.length,
+    turnOffsets,
+  };
+  return { dialoguePath, manifest, lines };
+}
+
+function sliceContinuation(archive, options = {}) {
+  return readDialogueSlice({ dialoguePath: archive.dialoguePath, manifest: archive.manifest, ...options });
+}
+
+test('截断切片给出精确续读坐标 nextLine/nextTurn（轮间、轮内、行中、emoji 边界）', () => {
+  assert.equal(DEFAULT_SLICE_MAX_CHARS, 12_000, '默认切片预算不得漂移');
+  const archive = writeContinuationArchive();
+
+  /* ── 未截断：绝不出现续读字段，returnedRange 语义不变 ── */
+  const whole = sliceContinuation(archive);
+  assert.equal(whole.ok, true);
+  assert.equal(whole.truncated, false);
+  assert.deepEqual(whole.returnedRange, { fromTurn: 1, toTurn: 2 });
+  assert.equal('nextLine' in whole, false, '未截断时不得出现 nextLine');
+  assert.equal('nextTurn' in whole, false, '未截断时不得出现 nextTurn');
+  const full = whole.text;
+  assert.equal(
+    full,
+    '## User · 1\n第一轮：请把登录模块拆成 3 个文件。\n\n## AGY · 2\n好的。\n\n第一步：抽出 session.js（含 😀 emoji 边界）。\n第二步：补测试。\n',
+  );
+
+  /* ── ① 轮间截断：正好停在下一轮标题之前 ── */
+  const turnBoundary = sliceContinuation(archive, { maxChars: full.indexOf('## AGY · 2') });
+  assert.equal(turnBoundary.truncated, true);
+  assert.deepEqual(turnBoundary.returnedRange, { fromTurn: 1, toTurn: 2 }, 'returnedRange 仍是请求区间');
+  assert.equal(turnBoundary.nextTurn, 2, '首个未完整返回的轮次就是该轮本身');
+  assert.equal(turnBoundary.nextLine, 6, '该轮标题行未被返回');
+  assert.notEqual(turnBoundary.nextTurn, turnBoundary.returnedRange.toTurn + 1, '严禁用 toTurn + 1 猜续读轮次');
+
+  /* ── ② 轮内截断（第 2 轮正文第二行中段）── */
+  const midLine = sliceContinuation(archive, { maxChars: full.indexOf('第一步') + 4 });
+  assert.equal(midLine.truncated, true);
+  assert.equal(midLine.nextTurn, 2, '轮内截断允许重读该轮');
+  assert.equal(midLine.nextLine, 9, '首个未完整返回的物理行');
+  assert.ok(full.startsWith(midLine.text), '截断必须只是原正文的前缀');
+  assert.notEqual(midLine.nextTurn, midLine.returnedRange.toTurn + 1);
+
+  /* ── ③ 行中截断落在 emoji 代理对中间：UTF-16 切开也不能算错行 ── */
+  const midEmoji = sliceContinuation(archive, { maxChars: full.indexOf('😀') + 1 });
+  assert.equal(midEmoji.truncated, true);
+  assert.equal(midEmoji.nextLine, 9, 'emoji 所在行未被完整返回');
+  assert.equal(midEmoji.nextTurn, 2);
+  assert.ok(midEmoji.text.endsWith('\uD83D'), '切在代理对中间是允许的（该行会被重读）');
+  const reReadLines = fs.readFileSync(archive.dialoguePath, 'utf8').split('\n');
+  assert.ok(reReadLines[8].includes('😀'), '从 nextLine 重读能拿到完整 emoji 行');
+
+  /* ── ④ 单轮切片（returnedRange 为 {2,2}）：仍按真实截断点给坐标 ── */
+  const single = sliceContinuation(archive, { turn: 2, maxChars: 40 });
+  assert.equal(single.ok, true);
+  assert.deepEqual(single.returnedRange, { fromTurn: 2, toTurn: 2 });
+  assert.equal(single.truncated, true);
+  assert.equal(single.nextTurn, 2);
+  assert.equal(single.nextLine, 9);
+  // 从 nextLine 重读该行，能无缝接上切片末尾（切片本身停在行中）。
+  assert.ok(reReadLines.slice(8).join('\n').startsWith(single.text.slice('## AGY · 2\n好的。\n\n'.length)));
+
+  /* ── ⑤ 预算充足 → 不截断、无续读字段 ── */
+  const roomy = sliceContinuation(archive, { turn: 2, maxChars: 10_000 });
+  assert.equal(roomy.truncated, false);
+  assert.equal('nextLine' in roomy, false);
+  assert.equal('nextTurn' in roomy, false);
+});
+
+test('resolver 完整透传 nextLine/nextTurn，并与切片层逐字段一致', async () => {
+  const roots = makeRoots();
+  writeAgyTranscript(roots.agyBrainRoot, 'slice-resolver', agyTranscript());
+  const resolver = createSessionResolver({
+    archiveRoot: roots.archiveRoot,
+    agyBrainRoot: roots.agyBrainRoot,
+    dshSessionsRoot: roots.dshSessionsRoot,
+  });
+
+  const truncated = await resolver.quoteSessionDialogue({ sessionId: 'slice-resolver', maxChars: 35 });
+  assert.equal(truncated.ok, true);
+  assert.equal(truncated.view, 'dialogue');
+  assert.equal(truncated.truncated, true);
+  assert.equal(truncated.text.length, 35);
+  assert.deepEqual(truncated.returnedRange, { fromTurn: 1, toTurn: 4 }, 'returnedRange 仍是请求区间');
+  assert.equal(truncated.nextTurn, 2, '首个未完整返回的轮次');
+  assert.equal(truncated.nextLine, 7);
+
+  const paths = resolveSessionPaths({ archiveRoot: roots.archiveRoot, provider: 'agy', sessionId: 'slice-resolver' });
+  const manifest = JSON.parse(fs.readFileSync(paths.manifestPath, 'utf8'));
+  const direct = readDialogueSlice({ dialoguePath: paths.dialoguePath, manifest, maxChars: 35 });
+  assert.equal(direct.nextLine, truncated.nextLine, 'resolver 必须完整透传 nextLine');
+  assert.equal(direct.nextTurn, truncated.nextTurn, 'resolver 必须完整透传 nextTurn');
+
+  // 切片从第 1 轮起始行开始（标题两行不属于任何轮），所以前缀也从那一行起算。
+  const dialogueLines = fs.readFileSync(paths.dialoguePath, 'utf8').split('\n');
+  const firstStart = manifest.turnOffsets[0].startLine;
+  const prefix = `${dialogueLines.slice(firstStart - 1, truncated.nextLine - 1).join('\n')}\n`;
+  assert.ok(truncated.text.startsWith(prefix), 'nextLine 之前的行都已完整返回');
+  assert.ok(truncated.text.length > prefix.length, 'nextLine 那一行确实只返回了一部分');
+
+  const complete = await resolver.quoteSessionDialogue({ sessionId: 'slice-resolver' });
+  assert.equal(complete.ok, true);
+  assert.equal(complete.truncated, false);
+  assert.equal('nextLine' in complete, false);
+  assert.equal('nextTurn' in complete, false);
+});
+
+test('同源重复导出命中 dialogue.md + manifest.json 缓存，force 才重写', async () => {
   const root = newCaseDir();
   const raw = agyTranscript();
   const base = {
@@ -366,22 +528,22 @@ test('同源重复导出命中 dialogue.md + manifest.json 缓存，force 才重
     title: AGY_TITLE,
   };
 
-  const first = exportDialogue(base);
+  const first = await exportDialogue(base);
   assert.equal(first.reused, false);
   const firstMarkdown = fs.readFileSync(first.dialoguePath, 'utf8');
   const firstManifest = JSON.parse(fs.readFileSync(first.manifestPath, 'utf8'));
 
-  const second = exportDialogue(base);
+  const second = await exportDialogue(base);
   assert.equal(second.reused, true, '同源同样本应复用缓存');
   assert.equal(second.manifest.updatedAt, firstManifest.updatedAt);
   assert.equal(fs.readFileSync(second.dialoguePath, 'utf8'), firstMarkdown);
 
-  const forced = exportDialogue({ ...base, force: true });
+  const forced = await exportDialogue({ ...base, force: true });
   assert.equal(forced.reused, false, 'force 必须重写');
   assert.equal(forced.manifest.turnCount, 4);
 
   // A changed source invalidates the cache.
-  const changed = exportDialogue({ ...base, rawText: `${raw}${JSON.stringify({ step_index: 6, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>再来一轮</USER_REQUEST>' })}\n` });
+  const changed = await exportDialogue({ ...base, rawText: `${raw}${JSON.stringify({ step_index: 6, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>再来一轮</USER_REQUEST>' })}\n` });
   assert.equal(changed.reused, false);
   assert.equal(changed.turnCount, 5);
 });
@@ -418,11 +580,11 @@ function writeDshSession(sessionsRoot, sessionId, records) {
   return file;
 }
 
-test('resolver: provider 省略即 auto，单宿主可识别且透出工作区', () => {
+test('resolver: provider 省略即 auto，单宿主可识别且透出工作区', async () => {
   const roots = makeRoots();
   const livePath = writeAgyTranscript(roots.agyBrainRoot, 'auto-agy-only', agyTranscript());
 
-  const resolved = resolveSession({
+  const resolved = await resolveSession({
     sessionId: 'auto-agy-only',
     archiveRoot: roots.archiveRoot,
     agyBrainRoot: roots.agyBrainRoot,
@@ -433,11 +595,11 @@ test('resolver: provider 省略即 auto，单宿主可识别且透出工作区',
   assert.equal(resolved.provider, 'agy');
   assert.equal(resolved.source, 'live');
   assert.equal(resolved.sourcePath, livePath);
-  assert.equal(resolved.workspaceRoot, AGY_WORKSPACE);
+  assert.equal(resolved.workspaceRoot.toLowerCase(), AGY_WORKSPACE.toLowerCase());
   assert.equal(resolved.archived, false);
 
   // Explicit single-provider mode behaves the same here.
-  const explicit = resolveSession({
+  const explicit = await resolveSession({
     sessionId: 'auto-agy-only',
     provider: 'agy',
     archiveRoot: roots.archiveRoot,
@@ -452,7 +614,7 @@ test('resolver: provider 省略即 auto，单宿主可识别且透出工作区',
     { role: 'user', content: 'DSH 会话问题', cwd: DSH_WORKSPACE },
     { role: 'assistant', content: 'DSH 会话回答' },
   ]);
-  const dshResolved = resolveSession({
+  const dshResolved = await resolveSession({
     sessionId: 'auto-dsh-only',
     archiveRoot: roots.archiveRoot,
     agyBrainRoot: roots.agyBrainRoot,
@@ -460,9 +622,9 @@ test('resolver: provider 省略即 auto，单宿主可识别且透出工作区',
   });
   assert.equal(dshResolved.ok, true);
   assert.equal(dshResolved.provider, 'dsh');
-  assert.equal(dshResolved.workspaceRoot, DSH_WORKSPACE);
+  assert.equal(dshResolved.workspaceRoot.toLowerCase(), DSH_WORKSPACE.toLowerCase());
 
-  const missing = resolveSession({
+  const missing = await resolveSession({
     sessionId: 'nobody-owns-this',
     archiveRoot: roots.archiveRoot,
     agyBrainRoot: roots.agyBrainRoot,
@@ -472,7 +634,7 @@ test('resolver: provider 省略即 auto，单宿主可识别且透出工作区',
   assert.equal(missing.code, 'SESSION_NOT_FOUND');
 });
 
-test('resolver: 多宿主同 ID 返回 AMBIGUOUS_SESSION_ID 且 candidates 齐备', () => {
+test('resolver: 多宿主同 ID 返回 AMBIGUOUS_SESSION_ID 且 candidates 齐备', async () => {
   const roots = makeRoots();
   writeAgyTranscript(roots.agyBrainRoot, 'shared-id', agyTranscript());
   writeDshSession(roots.dshSessionsRoot, 'shared-id', [
@@ -486,7 +648,7 @@ test('resolver: 多宿主同 ID 返回 AMBIGUOUS_SESSION_ID 且 candidates 齐�
     dshSessionsRoot: roots.dshSessionsRoot,
   });
 
-  const ambiguous = resolver.resolveSession({ sessionId: 'shared-id' });
+  const ambiguous = await resolver.resolveSession({ sessionId: 'shared-id' });
   assert.equal(ambiguous.ok, false);
   assert.equal(ambiguous.code, 'AMBIGUOUS_SESSION_ID');
   assert.equal(ambiguous.sessionId, 'shared-id');
@@ -501,10 +663,10 @@ test('resolver: 多宿主同 ID 返回 AMBIGUOUS_SESSION_ID 且 candidates 齐�
     assert.equal(typeof candidate.manifestPath, 'string');
   }
 
-  assert.equal(resolver.resolveSession({ sessionId: 'shared-id', provider: 'agy' }).provider, 'agy');
-  assert.equal(resolver.resolveSession({ sessionId: 'shared-id', provider: 'dsh' }).provider, 'dsh');
+  assert.equal((await resolver.resolveSession({ sessionId: 'shared-id', provider: 'agy' })).provider, 'agy');
+  assert.equal((await resolver.resolveSession({ sessionId: 'shared-id', provider: 'dsh' })).provider, 'dsh');
 
-  const disabled = resolver.resolveSession({ sessionId: 'shared-id', provider: 'codex' });
+  const disabled = await resolver.resolveSession({ sessionId: 'shared-id', provider: 'codex' });
   assert.equal(disabled.ok, false);
   assert.equal(disabled.code, 'UNKNOWN_PROVIDER');
 
@@ -514,11 +676,11 @@ test('resolver: 多宿主同 ID 返回 AMBIGUOUS_SESSION_ID 且 candidates 齐�
     agyBrainRoot: roots.agyBrainRoot,
   });
   assert.deepEqual(trimmed.providers, ['agy']);
-  assert.equal(trimmed.resolveSession({ sessionId: 'shared-id', provider: 'dsh' }).code, 'PROVIDER_DISABLED');
-  assert.equal(trimmed.resolveSession({ sessionId: 'shared-id' }).provider, 'agy');
+  assert.equal((await trimmed.resolveSession({ sessionId: 'shared-id', provider: 'dsh' })).code, 'PROVIDER_DISABLED');
+  assert.equal((await trimmed.resolveSession({ sessionId: 'shared-id' })).provider, 'agy');
 });
 
-test('resolver: 工作区鉴权归一化后边界精确，越界与伪造都被拒绝', () => {
+test('resolver: 工作区鉴权归一化后边界精确，越界与伪造都被拒绝', async () => {
   const roots = makeRoots();
   writeAgyTranscript(roots.agyBrainRoot, 'ws-session', agyTranscript());
 
@@ -529,25 +691,25 @@ test('resolver: 工作区鉴权归一化后边界精确，越界与伪造都被�
   });
 
   // Case / separator differences are the same workspace.
-  const allowed = resolver.resolveSession({
+  const allowed = await resolver.resolveSession({
     sessionId: 'ws-session',
     allowedWorkspaces: ['E:\\Repo\\Agy-Alpha'],
   });
   assert.equal(allowed.ok, true);
-  assert.equal(allowed.workspaceRoot, AGY_WORKSPACE);
+  assert.equal(allowed.workspaceRoot.toLowerCase(), AGY_WORKSPACE.toLowerCase());
 
   // A sibling that only shares a prefix is a different workspace.
-  const prefixOnly = resolver.resolveSession({
+  const prefixOnly = await resolver.resolveSession({
     sessionId: 'ws-session',
     allowedWorkspaces: ['E:/repo/agy-alpha-2'],
   });
   assert.equal(prefixOnly.ok, false);
   assert.equal(prefixOnly.code, 'WORKSPACE_SCOPE_DENIED');
   assert.equal(prefixOnly.reason, 'NOT_IN_ALLOWED');
-  assert.equal(prefixOnly.sessionWorkspaceRoot, AGY_WORKSPACE);
+  assert.equal(prefixOnly.sessionWorkspaceRoot.toLowerCase(), AGY_WORKSPACE.toLowerCase());
 
   // A caller claiming the wrong workspace is refused.
-  const claimed = resolver.resolveSession({ sessionId: 'ws-session', workspaceRoot: 'E:/repo/other' });
+  const claimed = await resolver.resolveSession({ sessionId: 'ws-session', workspaceRoot: 'E:/repo/other' });
   assert.equal(claimed.ok, false);
   assert.equal(claimed.code, 'WORKSPACE_SCOPE_DENIED');
   assert.equal(claimed.reason, 'CLAIMED_MISMATCH');
@@ -558,7 +720,7 @@ test('resolver: 工作区鉴权归一化后边界精确，越界与伪造都被�
   assert.equal(isSameWorkspace('', ''), false);
 });
 
-test('resolver: 归档 dialogue.md + manifest.json 落盘、按轮切片、二次调用复用', () => {
+test('resolver: 归档 dialogue.md + manifest.json 落盘、按轮切片、二次调用复用', async () => {
   const roots = makeRoots();
   writeAgyTranscript(roots.agyBrainRoot, 'quote-session', agyTranscript());
 
@@ -568,7 +730,7 @@ test('resolver: 归档 dialogue.md + manifest.json 落盘、按轮切片、二�
     dshSessionsRoot: roots.dshSessionsRoot,
   });
 
-  const first = resolver.quoteSessionDialogue({ sessionId: 'quote-session', turn: 2 });
+  const first = await resolver.quoteSessionDialogue({ sessionId: 'quote-session', turn: 2 });
   assert.equal(first.ok, true);
   assert.equal(first.provider, 'agy');
   assert.equal(first.view, 'dialogue');
@@ -585,7 +747,7 @@ test('resolver: 归档 dialogue.md + manifest.json 落盘、按轮切片、二�
   const manifest = JSON.parse(fs.readFileSync(paths.manifestPath, 'utf8'));
   assert.equal(manifest.provider, 'agy');
   assert.equal(manifest.turnCount, 4);
-  assert.equal(manifest.workspaceRoot, AGY_WORKSPACE);
+  assert.equal(manifest.workspaceRoot.toLowerCase(), AGY_WORKSPACE.toLowerCase());
 
   const bytes = fs.readFileSync(paths.dialoguePath);
   for (const offset of manifest.turnOffsets) {
@@ -593,19 +755,19 @@ test('resolver: 归档 dialogue.md + manifest.json 落盘、按轮切片、二�
     assert.equal(chunk, `## ${offset.heading} · ${offset.turn}\n${AGY_BODIES[offset.turn - 1]}\n`);
   }
 
-  const second = resolver.quoteSessionDialogue({ sessionId: 'quote-session', turn: 2 });
+  const second = await resolver.quoteSessionDialogue({ sessionId: 'quote-session', turn: 2 });
   assert.equal(second.ok, true);
   assert.equal(second.reused, true, '第二次调用必须复用缓存');
   assert.equal(second.text, first.text);
 
   // Whole-dialogue view slices every turn in order.
-  const whole = resolver.quoteSessionDialogue({ sessionId: 'quote-session' });
+  const whole = await resolver.quoteSessionDialogue({ sessionId: 'quote-session' });
   assert.equal(whole.ok, true);
   assert.deepEqual(whole.returnedRange, { fromTurn: 1, toTurn: 4 });
   assert.equal(whole.turns.length, 4);
 });
 
-test('resolver: 内存 bridge store 会话按需归档并可复用', () => {
+test('resolver: 内存 bridge store 会话按需归档并可复用', async () => {
   const roots = makeRoots();
   const store = {
     sessions: new Map([
@@ -630,18 +792,18 @@ test('resolver: 内存 bridge store 会话按需归档并可复用', () => {
     bridgeStore: store,
   });
 
-  const resolved = resolver.resolveSession({ sessionId: 'store-gamma' });
+  const resolved = await resolver.resolveSession({ sessionId: 'store-gamma' });
   assert.equal(resolved.ok, true);
   assert.equal(resolved.provider, 'dsh');
   assert.equal(resolved.source, 'store');
   assert.equal(resolved.workspaceRoot, 'E:/repo/store-gamma');
   assert.equal(resolved.title, 'store 会话');
 
-  const quoted = resolver.quoteSessionDialogue({ sessionId: 'store-gamma' });
+  const quoted = await resolver.quoteSessionDialogue({ sessionId: 'store-gamma' });
   assert.equal(quoted.ok, true);
   assert.equal(quoted.text, '## User · 1\nstore 问题\n\n## DSH · 2\nstore 回答\n');
 
-  const again = resolver.quoteSessionDialogue({ sessionId: 'store-gamma' });
+  const again = await resolver.quoteSessionDialogue({ sessionId: 'store-gamma' });
   assert.equal(again.ok, true);
   assert.equal(again.reused, true);
 

@@ -16,7 +16,7 @@
 [![GitHub Release](https://img.shields.io/github/v/release/HaGemi-11233/dsh-agy-bridge?label=release)](https://github.com/HaGemi-11233/dsh-agy-bridge/releases)
 [![ToS-Safe: Dual Native Loops](https://img.shields.io/badge/ToS--safe-dual_native_loops-informational.svg)](#合规与安全装甲)
 
-[**核心定位**](#核心定位) · [**极速安装**](#极速一行安装) · [**系统架构**](#系统架构) · [**四大本质区别**](#当前研究现状dsh-agy-bridge-究竟好在哪) · [**日常姿势**](#两种日常工作流) · [**核心机制**](#核心机制拆解五项底层工程设计) · [**实测账单**](#单账号实测账单) · [**ToS 自证**](#tos-边界自证表) · **English →** [README.en.md](./README.en.md)
+[**核心定位**](#核心定位) · [**极速安装**](#极速一行安装) · [**系统架构**](#系统架构) · [**四大本质区别**](#当前研究现状dsh-agy-bridge-究竟好在哪) · [**日常姿势**](#两种日常工作流) · [**核心机制**](#核心机制拆解六项底层工程设计) · [**实测账单**](#单账号实测账单) · [**ToS 自证**](#tos-边界自证表) · **English →** [README.en.md](./README.en.md)
 
 </div>
 
@@ -28,7 +28,7 @@
 
 | 核心支柱 | 落地机制 |
 |:--|:--|
-| **单账号对等双主控** | DSH 与 AGY 互为 Lead：DSH 侧用 `agy_run` 请 AGY 出架构与审校；AGY 侧通过 **10 个原生 MCP 工具** 将繁重执行甩给 DSH，完成后用 `@[Quote]` 一键吸回原文 |
+| **单账号对等双主控** | DSH 与 AGY 互为 Lead：DSH 侧用 `agy_run` 请 AGY 出架构与审校；AGY 侧通过 **12 个原生 MCP 工具** 将繁重执行甩给 DSH，完成后用 `@[Quote]` 一键吸回原文 |
 | **`dsh_exec` 零税卸载** | 将脚本指针交由本机解释器直跑（**0 次 AGY 模型调用**），绕开高频 Shell 触发的云端 Stage 2/3 风控审计税 |
 | **433B 纯原文换仓** | 每满 4 轮自动落盘约 **433 字节纯原文快照**并授权新会话直读，**严禁模型改写摘要**，从架构上切断二次幻觉 |
 | **路由与公开进度** | 默认纯规则。模型分类与默认供应商回退分别授权。内置 `progress-rules` 默认启用，检测到独立版时避让。 |
@@ -66,7 +66,7 @@ git clone https://github.com/HaGemi-11233/dsh-agy-bridge.git && node dsh-agy-bri
 ┌──────────────────▼────────────────────────────────────────────────┴──────────────────┐
 │  原生桌面/IDE 循环（架构设计 · UI 审美 · 代码与安全终审）                            │
 │  插件 ~/.gemini/config/plugins/dsh-agy-bridge/                                       │
-│   ├─ MCP Server（10 工具：dsh_exec / dsh_create_session / dsh_cancel_turn / dsh_wait / …）│
+│   ├─ MCP Server（12 工具：dsh_exec / dsh_create_session / dsh_cancel_turn / dsh_wait / …）│
 │   ├─ Rules & Hooks（超 3 文件/150 行自动分流后台；PreToolUse 自放行；PreInvocation 转向）│
 │   └─ 原生侧边栏面板「CLI 会话 (DSH)」（缓存率透视 · 5h/7d 双池进度条 · @[Quote] 一键直引）│
 └──────────────────────── 桌面侧：Google Antigravity (AGY) ────────────────────────────┘
@@ -129,7 +129,7 @@ Google AI 订阅中的 Antigravity 额度，是一个让人又爱又恨的东西
 
 多数外部编排器采用**单向主控**模型：由编排器拉起 AGY、拿完结果就走。当你人正坐在 Antigravity 桌面端（GUI/IDE）里看代码、调界面时，这类编排对你是割裂甚至不可见的。
 
-- **`dsh-agy-bridge` 是真正可逆的双工主控**：你在终端用 DSH 时能调 `agy_run` 请 AGY 出蓝图；**反过来，当你坐在 AGY 桌面端当主控时**，AGY 也能通过 10 个原生 MCP 工具把改 8 个文件、跑 200 条单测的苦力反手甩给后台 DSH，跑完直接在 AGY 右侧原生侧边栏点一下 **`@[Quote]`** 就把结果吸回当前对话做终审。
+- **`dsh-agy-bridge` 是真正可逆的双工主控**：你在终端用 DSH 时能调 `agy_run` 请 AGY 出蓝图；**反过来，当你坐在 AGY 桌面端当主控时**，AGY 也能通过 12 个原生 MCP 工具把改 8 个文件、跑 200 条单测的苦力反手甩给后台 DSH，跑完直接在 AGY 右侧原生侧边栏点一下 **`@[Quote]`** 就把结果吸回当前对话做终审。
 
 ### 3. 「用户需求模型转述（二次幻觉）」 vs 「原文指针直传（433B 零失真交接）」
 
@@ -190,9 +190,9 @@ Google AI 订阅中的 Antigravity 额度，是一个让人又爱又恨的东西
 
 ---
 
-## 核心机制拆解：五项底层工程设计
+## 核心机制拆解：六项底层工程设计
 
-如果把 Agent 比作一台发动机，**AGY 是高转速 V12 引擎**，**DSH 是大扭矩纯电驱**，下面五套精密机构组成了中间的变速箱与电池管理系统（BMS）：
+如果把 Agent 比作一台发动机，**AGY 是高转速 V12 引擎**，**DSH 是大扭矩纯电驱**，下面六套精密机构组成了中间的变速箱与电池管理系统（BMS）：
 
 ### 1. 热窗续接 + 轮次 > 4 自动纯原文换仓
 
@@ -220,6 +220,14 @@ Google AI 订阅中的 Antigravity 额度，是一个让人又爱又恨的东西
 - 原生注册于 Antigravity 侧边栏与副栏：支持 GUI 内离线直读本机 CLI 会话库、展示 `ACP / CLI·桥 / CLI` 通道徽章、单轮 Token 与缓存率，以及一键 `@[Quote]`。
 - 内置 `code-freshness` 时间戳比对：由于 DSH 无法热重载插件，一旦检测到你改了桥源码却忘了重启宿主，`agy_bridge_status` 首屏立即醒目提示 `⚠ 代码已更新但宿主未重启`。
 
+### 6. 双端对话库 + 默认稀疏回传 + 工作区鉴权
+
+- **对话库只读检索**：`dsh_dialogue_library` 统一覆盖 `dsh` 与 `agy` 双端会话归档，`action` 取 `list` / `search` / `status`；回包行与 `dsh_quote_session` 入参同构，构成 `list → search → quote` **零转换闭环**（命中行的 `sessionId` / `provider` 原样交给 quote），翻页只用 `cursor`，不必先整篇读原始会话日志再筛。
+- **异步增量同步**：`dsh_dialogue_sync` 触发后台增量作业并立即返回 `202 + jobId`，随后用 `dsh_dialogue_library({ action: "status", jobId })` 收敛；MCP 侧**不暴露 `force`**，全量重建只允许离线执行。
+- **默认稀疏回传**：所有桥接工具与 HTTP 响应默认省略零值、空数组与冗余诊断字段并输出紧凑 JSON，直接压低跨端 Token 开销；确需全量字段时显式传 `verbose: true`（或设 `DSH_BRIDGE_VERBOSE_RESPONSE=1`），**不要**为「看清结构」常态打开。
+- **工作区鉴权与离线 CLI**：`scope: "current" | "allowed" | "all"`（默认 `current`），可见面 = 服务白名单 ∩ 调用方授权 ∩ `scope`；`all` 需服务与调用方开关同时为真，缺省失败关闭且回包**零本机绝对路径泄露**。白名单 `DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS`，双端索引隔离落 `indexes/dual/library-index.json`。
+- **离线构建与降级**：`node scripts/sync-dialogue-library.mjs [--check-capabilities] [--dry-run] [--providers dsh,agy] [--limit N] [--since 7d] [--force] [--json]`；无 zstd 解码器时（Node 20 兼容路径）显式返回 `degraded` + `ZSTD_DECODER_UNAVAILABLE` + `retryable: true`——既不是空库也不是永久失败，能力恢复后增量同步自动重试。
+
 ---
 
 ## 安装细节与排障
@@ -245,6 +253,7 @@ node dsh-agy-bridge/scripts/install.mjs --profile=desktop   # 多 profile 时按
 node scripts/install.mjs --dry-run        # 仅预览将要修改的文件与链接，零落盘
 node scripts/install.mjs --agy-mode=mount # AGY 侧改为写入 plugins.json 原地挂载仓库（免同步）
 node scripts/doctor.mjs                   # 5 项只读连通性体检（附一键修复口令）
+node scripts/sync-dialogue-library.mjs --check-capabilities # 双端对话库能力自检（无 zstd 解码器时显式返回 degraded 而非空库）
 node scripts/install.mjs --uninstall      # 对称干净卸载（保留 *.bak-* 备份与安全 deny 规则）
 ```
 
@@ -334,7 +343,7 @@ node scripts/install.mjs --dry-run     # 预览安装计划并执行只读 SHA-2
 | `agy_bridge_status`  | 查看桥健康度、在线通道、进程 PID、实时配额，以及 ESM 代码修改未重启告警。                                         |
 | `bridge_plan_chunks` | 静态校验多文件分块契约，拦截路径冲突与隐式写后读依赖，输出并发波次计划。                                          |
 
-### AGY → DSH（10 个 MCP 工具 + 2 个原生 Hook）
+### AGY → DSH（12 个 MCP 工具 + 2 个原生 Hook）
 
 | 工具 / Hook                    | 作用说明                                                                                                             |
 |:------------------------------ |:-------------------------------------------------------------------------------------------------------------------- |
@@ -346,7 +355,9 @@ node scripts/install.mjs --dry-run     # 预览安装计划并执行只读 SHA-2
 | `dsh_ask` / `dsh_approve`      | 向 DSH 发起阻塞式追问或敏感操作审批（可唤醒空闲会话，超时自动转入 10 分钟晚到回收窗）。                              |
 | `dsh_wait`                     | 等待 DSH 回合完成并取回新增回复，或凭 `ask_*` / `apr_*` 回收晚到答复；支持 `targets` 有界并发批量等待（`mode: "all"`、`POST /bridge/wait-batch`、共享截止时间与断连清理）、`waitMode: "turn_end"`（按进度签名续等、冻结才 `stalled`）、`compactUnsettled` 未就绪瘦身、`timeoutSec: 0` 立即快照、`runId` / `_timing` 探针，以及 `stallTimeoutSec`（默认 90s，`0` 禁用）卡死早退。 |
 | `dsh_notify`                   | 向 DSH 非阻塞推送里程碑进度或产物路径。                                                                              |
-| `dsh_cli_sessions`             | 驱动 Antigravity 侧边栏「CLI 会话 (DSH)」原生面板，浏览历史、经济性指标与一键引用。                                  |
+| `dsh_cli_sessions`             | 驱动 Antigravity 侧边栏「CLI 会话 (DSH)」原生面板，浏览历史、经济性指标与一键引用；附带受鉴权过滤的轻量 `hostSessionsSummary` 摘要（只读索引，**不隐式触发全量同步**）。                                  |
+| `dsh_dialogue_library`         | **双端对话库只读检索**：`action` 取 `list` / `search` / `status`，覆盖 `dsh` 与 `agy` 双端会话归档；回包行与 `dsh_quote_session` 入参同构，构成 `list → search → quote` **零转换闭环**（翻页只用 `cursor`）；`scope` 决定可见工作区，`verbose: true` 展开完整字段。 |
+| `dsh_dialogue_sync`            | **异步增量同步**：触发后台作业并立即返回 `202 + jobId`，随后用 `dsh_dialogue_library({ action: "status", jobId })` 收敛；MCP 侧**不暴露 `force`**，全量重建仅限离线 CLI `node scripts/sync-dialogue-library.mjs --force`。 |
 | `PreToolUse` / `PreInvocation` | 原生插件 Hook：`PreToolUse` 仅自动放行本桥上下文、等待和会话查询并在 80%/100% 轮次预算前注入 `runId` 落盘与冷切交接提示；`PreInvocation` 在回合间隙无感注入 DSH 转向指令。 |
 
 ---

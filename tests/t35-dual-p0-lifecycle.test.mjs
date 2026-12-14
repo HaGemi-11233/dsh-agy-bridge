@@ -389,6 +389,94 @@ test('quote: AGY transcript 的 dialogue 视图按 fromTurn/toTurn 切片并透�
 });
 
 /* ------------------------------------------------------------------ *
+ * 2b. P1：截断精确续读 nextLine / nextTurn（经 HTTP 原样透传）
+ * ------------------------------------------------------------------ */
+
+/** 11 轮长会话（正文 ~14KB）：默认 12_000 预算必然截断，用来验证续读坐标。 */
+function longAgyTranscriptText() {
+  const records = [];
+  let step = 0;
+  for (let turn = 1; turn <= 11; turn += 1) {
+    const body = `续读#${turn} ` + `轮次内容${turn}。`.repeat(200);
+    if (turn % 2 === 1) {
+      records.push({
+        step_index: step++,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        // 首轮带上 cwd 元数据：工作区鉴权需要它（与既有夹具同口径）。
+        content:
+          turn === 1
+            ? `<USER_REQUEST>${body}</USER_REQUEST>\n<ADDITIONAL_METADATA>{"cwd":"${AGY_WORKSPACE}"}</ADDITIONAL_METADATA>`
+            : `<USER_REQUEST>${body}</USER_REQUEST>`,
+      });
+    } else {
+      records.push({ step_index: step++, source: 'MODEL', type: 'PLANNER_RESPONSE', content: body });
+    }
+  }
+  return jsonl(records);
+}
+
+test('quote: dialogue 截断透出 nextLine/nextTurn（行/轮可重读，不是 toTurn+1）', async () => {
+  const roots = makeQuoteRoots('quote-continuation');
+  writeAgyTranscript(roots, AGY_SESSION_ID, longAgyTranscriptText());
+  const h = await startHarness({ ctx: {}, label: 'quote-continuation' });
+
+  await withQuoteEnv(roots, async () => {
+    /* ── 默认预算 12_000：11 轮 ~14KB 必然截断 ── */
+    const truncated = await h.post('/bridge/quote', {
+      sessionId: AGY_SESSION_ID,
+      provider: 'agy',
+      view: 'dialogue',
+    });
+    assert.equal(truncated.status, 200, truncated.text);
+    const json = truncated.json;
+    assert.equal(json.ok, true);
+    assert.equal(json.truncated, true, '默认 12_000 预算必须真的截断');
+    assert.equal(json.totalTurns, 11);
+    assert.deepEqual(json.returnedRange, { fromTurn: 1, toTurn: 11 }, 'returnedRange 仍是请求区间');
+    assert.equal(json.text.length, 12_000);
+    assert.ok(Number.isInteger(json.nextLine) && json.nextLine >= 2, `nextLine 必须是 1-based 行号: ${json.nextLine}`);
+    assert.ok(Number.isInteger(json.nextTurn) && json.nextTurn >= 1, `nextTurn 必须是 1-based 轮次: ${json.nextTurn}`);
+    assert.notEqual(json.nextTurn, json.returnedRange.toTurn + 1, '严禁用 toTurn + 1 当续读轮次');
+
+    /* ── 逐行前缀：nextLine 之前的行已完整返回，该行只返回了一部分 ── */
+    const manifest = JSON.parse(fs.readFileSync(json.manifestPath, 'utf8'));
+    const dialogueText = fs.readFileSync(json.dialoguePath, 'utf8');
+    const lines = dialogueText.split('\n');
+    // 切片从第 1 轮起始行开始（标题两行不属于任何轮），前缀也从那一行起算。
+    const firstStart = manifest.turnOffsets[0].startLine;
+    const completePrefix = `${lines.slice(firstStart - 1, json.nextLine - 1).join('\n')}\n`;
+    assert.ok(json.text.startsWith(completePrefix), 'nextLine 之前的物理行必须已完整返回');
+    assert.ok(json.text.length > completePrefix.length, 'nextLine 对应的行必须是行中截断');
+    assert.ok(
+      lines.slice(json.nextLine - 1).join('\n').startsWith(json.text.slice(completePrefix.length)),
+      '从 nextLine 重读可无缝接续',
+    );
+
+    /* ── nextTurn 的切片区间必须覆盖 nextLine（该轮确实可重读）── */
+    const owner = manifest.turnOffsets.find((offset) => offset.turn === json.nextTurn);
+    assert.ok(owner, `nextTurn=${json.nextTurn} 必须存在于 turnOffsets`);
+    assert.ok(
+      owner.startLine <= json.nextLine && json.nextLine <= owner.endLine,
+      `nextLine=${json.nextLine} 必须落在 nextTurn=${json.nextTurn} 的区间 [${owner.startLine}, ${owner.endLine}] 内`,
+    );
+
+    /* ── 显式大预算：不截断，且绝不出现续读字段 ── */
+    const whole = await h.post('/bridge/quote', {
+      sessionId: AGY_SESSION_ID,
+      provider: 'agy',
+      view: 'dialogue',
+      maxChars: 60_000,
+    });
+    assert.equal(whole.status, 200, whole.text);
+    assert.equal(whole.json.truncated, false);
+    assert.equal('nextLine' in whole.json, false);
+    assert.equal('nextTurn' in whole.json, false);
+    assert.equal(whole.json.text, lines.slice(firstStart - 1).join('\n'), '整段正文必须与 dialogue.md 逐字符一致');
+  });
+});
+
+/* ------------------------------------------------------------------ *
  * 3. P0-B/C：AGY evidence 视图
  * ------------------------------------------------------------------ */
 
@@ -459,7 +547,7 @@ test('quote: evidence 视图按 turn 取窗口，且 DSH 会话文件同样可�
     assert.equal(dsh.status, 200, dsh.text);
     assert.equal(dsh.json.ok, true);
     assert.equal(dsh.json.provider, 'dsh');
-    assert.equal(dsh.json.workspaceRoot, DSH_WORKSPACE);
+    assert.equal(dsh.json.workspaceRoot.toLowerCase(), DSH_WORKSPACE.toLowerCase());
     assert.match(dsh.json.text, /## User · 1\n/);
     assert.match(dsh.json.text, /## DSH · 2\n/);
     assert.match(dsh.json.text, /为什么登录会重定向两次/);
@@ -564,7 +652,7 @@ test('quote: 会话工作区不在 allowedWorkspaces 内时 403 WORKSPACE_SCOPE_
     assert.equal(denied.json.ok, false);
     assert.equal(denied.json.code, 'WORKSPACE_SCOPE_DENIED');
     assert.equal(denied.json.reason, 'NOT_IN_ALLOWED');
-    assert.equal(denied.json.sessionWorkspaceRoot, AGY_WORKSPACE);
+    assert.equal(denied.json.sessionWorkspaceRoot.toLowerCase(), AGY_WORKSPACE.toLowerCase());
     assert.deepEqual(denied.json.allowedWorkspaces, ['E:/repo/some-other-project']);
 
     // 同一个 id 显式声明 `workspaceRoot` 但不匹配 → CLAIMED_MISMATCH。
@@ -584,7 +672,7 @@ test('quote: 会话工作区不在 allowedWorkspaces 内时 403 WORKSPACE_SCOPE_
       allowedWorkspaces: [AGY_WORKSPACE],
     });
     assert.equal(allowed.status, 200, allowed.text);
-    assert.equal(allowed.json.workspaceRoot, AGY_WORKSPACE);
+    assert.equal(allowed.json.workspaceRoot.toLowerCase(), AGY_WORKSPACE.toLowerCase());
 
     // DSH 侧同构：越界同样 403，而不是悄悄回落到别的会话。
     const dshDenied = await h.post('/bridge/quote', {
@@ -594,7 +682,7 @@ test('quote: 会话工作区不在 allowedWorkspaces 内时 403 WORKSPACE_SCOPE_
     });
     assert.equal(dshDenied.status, 403, dshDenied.text);
     assert.equal(dshDenied.json.code, 'WORKSPACE_SCOPE_DENIED');
-    assert.equal(dshDenied.json.sessionWorkspaceRoot, DSH_WORKSPACE);
+    assert.equal(dshDenied.json.sessionWorkspaceRoot.toLowerCase(), DSH_WORKSPACE.toLowerCase());
   });
 });
 

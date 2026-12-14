@@ -96,6 +96,275 @@ function maybeCleanupSpillOutputs(outputDir, now) {
   }
 }
 
+/* ------------------------------------------------------------------ *
+ * 回包稀疏化（默认开启）
+ *
+ * DSH 侧工具出口的 `data` 默认稀疏：否定布尔、零值计数、null 占位、空集合与
+ * 内部路由/耗时诊断一律省略；真正承载信息（非默认值、排障字段、业务字段）全部保留。
+ * `verbose: true`（或环境变量 `DSH_BRIDGE_VERBOSE_RESPONSE=1`）原样返回完整 `data`。
+ *
+ * 规则表与 `agy-plugin/bin/lib/sparse-response.mjs` 冻结一致：AGY 侧薄客户端会被
+ * 复制到家目录独立运行，两边**严禁互相 import**，只能靠同一套规则表对齐。
+ * 内核模块 `./sparse-response.mjs`（三端仓 `core/sparse-response.mjs` 的对应物）
+ * 一旦落地，`loadSparseApi()` 会自动优先复用它，本地实现只作兜底。
+ * ------------------------------------------------------------------ */
+
+/** 打开完整回包的环境变量：`1` / `true`（大小写与首尾空白不敏感）。 */
+export const VERBOSE_RESPONSE_ENV = 'DSH_BRIDGE_VERBOSE_RESPONSE';
+
+/** 环境变量里视为「开启 verbose」的取值。 */
+const VERBOSE_RESPONSE_VALUES = new Set(['1', 'true']);
+
+/** 正常态下恒省略的内部诊断/路由元数据。 */
+const SPARSE_ALWAYS_DROP_KEYS = new Set([
+  '_timing',
+  '_route',
+  '_scope',
+  'traceId',
+  'sinceSeqUsed',
+  'sinceSeqSource',
+  'messagesMode',
+  'roles',
+  'hostMethod',
+  'promptTransport',
+  'transport',
+  'method',
+  'source',
+  'waitMode',
+]);
+
+/** 默认否定布尔：只在 `=== false` 时省略，`true` 一定保留。 */
+const SPARSE_FALSY_KEYS = new Set([
+  'stalled',
+  'timedOut',
+  'degraded',
+  'reused',
+  'merged',
+  'clamped',
+  'truncated',
+  'compacted',
+  'isNormalTimeout',
+  'duplicate',
+  'queued',
+  'running',
+  'replyReceived',
+  'promptSent',
+  'accepted',
+]);
+
+/** 零值噪声计数：只在 `=== 0` 时省略。 */
+const SPARSE_ZERO_KEYS = new Set([
+  'pendingApprovalsCount',
+  'pendingAsksCount',
+  'omittedIntermediateCount',
+  'omittedCount',
+]);
+
+/** null / undefined 噪声（正常态省略）。 */
+const SPARSE_NULL_KEYS = new Set(['ask', 'approval', 'activeToolName', 'error', 'reason', 'clampReason', 'wakeReason']);
+
+/** 错误态下允许省略的空值键：仅这些，且仅当值为 null/undefined。 */
+const SPARSE_ERROR_NULL_KEYS = new Set(['ask', 'approval', 'activeToolName']);
+
+/** 空串噪声（正常态省略）。 */
+const SPARSE_EMPTY_STRING_KEYS = new Set(['code', 'clampReason', 'reason', 'workspaceId', 'threadOrConvId', 'taskId']);
+
+/** 空数组噪声（正常态省略）。 */
+const SPARSE_EMPTY_ARRAY_KEYS = new Set(['notes', 'promptNotes', 'warnings', 'errors']);
+
+/** 仅当 `clamped !== true && timedOut !== true` 时才省略的预算/耗时冗余字段。 */
+const SPARSE_BUDGET_KEYS = new Set([
+  'requestedWaitMs',
+  'effectiveWaitMs',
+  'stallTimeoutMs',
+  'timeoutMs',
+  'maxConcurrency',
+  'wakeReason',
+  'elapsedMs',
+]);
+
+/** `messages[].meta` 里视为「常规记账」的键：只含这些时整块 meta 省掉。 */
+const SPARSE_ROUTINE_META_KEYS = new Set([
+  'source',
+  'final',
+  'mode',
+  'role',
+  'kind',
+  'at',
+  'seq',
+  'ts',
+  'index',
+  'part',
+  'type',
+]);
+
+/**
+ * 双端仓把这三个字段当作异步 Job 契约的一部分：`agy_run` 的 handle 恒报 `reused`、
+ * `agy_wait` 恒报 `clamped` / `isNormalTimeout`，即使是 `false` 也携带「没有发生」
+ * 这一信息（既有契约与单测按此断言）。稀疏裁剪后必须原样回填，否则等于改变接口。
+ */
+const DUAL_CONTRACT_KEEP_KEYS = Object.freeze(['reused', 'clamped', 'isNormalTimeout']);
+
+/** @param {unknown} value @returns {boolean} 是否为可裁剪的纯记录。 */
+function sparseIsPlainRecord(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/** @param {unknown} value @returns {boolean} */
+function isVerboseLocal(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.verbose === true) return true;
+  const env = opts.env && typeof opts.env === 'object' ? opts.env : process.env;
+  const raw = env?.[VERBOSE_RESPONSE_ENV];
+  return typeof raw === 'string' && VERBOSE_RESPONSE_VALUES.has(raw.trim().toLowerCase());
+}
+
+/** @param {unknown} meta @returns {boolean} */
+function sparseIsRoutineMeta(meta) {
+  if (!sparseIsPlainRecord(meta)) return false;
+  return Object.keys(meta).every((key) => SPARSE_ROUTINE_META_KEYS.has(key));
+}
+
+/** @param {unknown} value @returns {unknown} */
+function sparseCompactValue(value) {
+  if (Array.isArray(value)) return value.map((item) => sparseCompactValue(item));
+  if (sparseIsPlainRecord(value)) return sparseCompactRecord(value);
+  return value;
+}
+
+/** @param {unknown[]} list @returns {unknown[]} */
+function sparseCompactMessages(list) {
+  return list.map((item) => {
+    if (!sparseIsPlainRecord(item)) return sparseCompactValue(item);
+    if (!Object.prototype.hasOwnProperty.call(item, 'meta') || !sparseIsRoutineMeta(item.meta)) {
+      return sparseCompactRecord(item);
+    }
+    /** @type {Record<string, unknown>} */
+    const rest = {};
+    for (const key of Object.keys(item)) {
+      if (key === 'meta') continue;
+      rest[key] = item[key];
+    }
+    return sparseCompactRecord(rest);
+  });
+}
+
+/** @param {Record<string, unknown>} record @returns {Record<string, unknown>} */
+function sparseCompactRecord(record) {
+  const failing = record.ok === false;
+  const status = typeof record.status === 'string' ? record.status : '';
+  const keepBudget = record.clamped === true || record.timedOut === true;
+  /** @type {Record<string, unknown>} */
+  const out = {};
+
+  for (const key of Object.keys(record)) {
+    const value = record[key];
+
+    // 错误姿态：除明显 null 噪声与 `_timing` 外全部保留（排障优先）。
+    if (failing) {
+      if (key === '_timing') continue;
+      if ((value === null || value === undefined) && SPARSE_ERROR_NULL_KEYS.has(key)) continue;
+      out[key] = sparseCompactValue(value);
+      continue;
+    }
+
+    // 正常姿态：稀疏。
+    if (SPARSE_ALWAYS_DROP_KEYS.has(key)) continue;
+    if (value === false && SPARSE_FALSY_KEYS.has(key)) continue;
+    if (value === 0 && SPARSE_ZERO_KEYS.has(key)) continue;
+    if ((value === null || value === undefined) && SPARSE_NULL_KEYS.has(key)) continue;
+    if (value === '' && (SPARSE_EMPTY_STRING_KEYS.has(key) || key === 'stderr')) continue;
+    if (Array.isArray(value) && value.length === 0 && SPARSE_EMPTY_ARRAY_KEYS.has(key)) continue;
+    if (!keepBudget && SPARSE_BUDGET_KEYS.has(key)) continue;
+
+    // 重复状态：只在真的分叉时保留。
+    if (key === 'waitStatus' && status !== '' && (value === status || status === 'completed')) continue;
+    if (key === 'taskStatus' && status !== '' && (value === status || status === 'completed')) continue;
+
+    if (key === 'messages' && Array.isArray(value)) {
+      out[key] = sparseCompactMessages(value);
+      continue;
+    }
+
+    out[key] = sparseCompactValue(value);
+  }
+
+  return out;
+}
+
+/**
+ * 本地兜底实现的真实入口（导出名与内核模块对齐，便于两侧互换）。
+ *
+ * @template T
+ * @param {T} payload
+ * @param {{ verbose?: boolean, env?: Record<string, unknown> }} [options]
+ * @returns {T}
+ */
+export function compactResponseLocal(payload, options = {}) {
+  if (isVerboseLocal(options)) return payload;
+  return /** @type {any} */ (sparseCompactValue(payload));
+}
+
+/** 稀疏裁剪后回填双端契约字段（只补回被裁掉的，绝不覆盖已有值）。 */
+function restoreContractKeys(original, compacted) {
+  if (!sparseIsPlainRecord(original) || !sparseIsPlainRecord(compacted)) return compacted;
+  /** @type {Record<string, unknown>} | null */
+  let out = null;
+  for (const key of DUAL_CONTRACT_KEEP_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(original, key)) continue;
+    if (Object.prototype.hasOwnProperty.call(compacted, key)) continue;
+    if (out === null) out = { ...compacted };
+    out[key] = original[key];
+  }
+  return out === null ? compacted : out;
+}
+
+let sparseApiPromise = null;
+
+/**
+ * 回包稀疏化 API 的懒加载入口：优先复用内核 `./sparse-response.mjs`（三端仓
+ * `core/sparse-response.mjs` 的对应物），模块缺失或导出不全时回退本地同规则实现。
+ * 结果按进程缓存，失败只降级、绝不抛错。
+ *
+ * @returns {Promise<{ compactResponse: (payload: any, options?: object) => any, isVerboseResponse: (options?: object) => boolean, source: 'kernel'|'local' }>}
+ */
+export function loadSparseApi() {
+  if (sparseApiPromise === null) {
+    sparseApiPromise = (async () => {
+      try {
+        const mod = await import('./sparse-response.mjs');
+        if (typeof mod?.compactResponse === 'function' && typeof mod?.isVerboseResponse === 'function') {
+          return { compactResponse: mod.compactResponse, isVerboseResponse: mod.isVerboseResponse, source: 'kernel' };
+        }
+      } catch {
+        /* 内核模块尚未落地：用本地同规则实现兜底 */
+      }
+      return { compactResponse: compactResponseLocal, isVerboseResponse: isVerboseLocal, source: 'local' };
+    })();
+  }
+  return sparseApiPromise;
+}
+
+/**
+ * 工具出口的统一裁剪：`text` 是各工具精心组织的摘要，保持原样；只裁剪 `data`，
+ * 并把双端契约字段回填。`verbose` 原样放行。
+ *
+ * @param {unknown} result
+ * @param {{ verbose?: boolean }} [options]
+ * @returns {Promise<unknown>}
+ */
+async function shapeToolResult(result, options = {}) {
+  if (!sparseIsPlainRecord(result)) return result;
+  if (!Object.prototype.hasOwnProperty.call(result, 'data') || result.data === undefined) return result;
+  const api = await loadSparseApi();
+  if (api.isVerboseResponse({ verbose: options.verbose === true })) return result;
+  const compacted = restoreContractKeys(result.data, api.compactResponse(result.data, { verbose: false }));
+  if (compacted === result.data) return result;
+  return { ...result, data: compacted };
+}
+
 const OUT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -112,7 +381,15 @@ function makeTool({ name, description, properties = {}, required = [], execute }
     description,
     parameters: {
       type: 'object',
-      properties,
+      properties: {
+        ...properties,
+        // 传输层开关：决定 `data` 是否稀疏，不参与任何业务分支（每个工具都有）。
+        verbose: {
+          type: 'boolean',
+          description:
+            '返回未裁剪的完整 data（默认 false=稀疏；也可用环境变量 DSH_BRIDGE_VERBOSE_RESPONSE=1 全局打开）。',
+        },
+      },
       required,
       additionalProperties: false,
     },
@@ -123,7 +400,12 @@ function makeTool({ name, description, properties = {}, required = [], execute }
       },
     },
     async execute(args, exec) {
-      const input = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+      const raw = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+      // `verbose` 先摘掉：任何工具的业务参数表里都没有它，绝不能让下面的白名单校验
+      // 把它判成 unknown argument。
+      const input = { ...raw };
+      const verboseRequested = input.verbose === true;
+      delete input.verbose;
       for (const key of Object.keys(input)) {
         if (!Object.prototype.hasOwnProperty.call(properties, key)) {
           throw new Error(`${name}: unknown argument "${key}"`);
@@ -134,7 +416,8 @@ function makeTool({ name, description, properties = {}, required = [], execute }
           throw new Error(`${name}: missing required argument "${key}"`);
         }
       }
-      return await execute(input, exec);
+      const result = await execute(input, exec);
+      return await shapeToolResult(result, { verbose: verboseRequested });
     },
   };
 }
