@@ -112,6 +112,12 @@ test('agy_run: 命中自动续接时审计记录 resume/autoResumed/autoResumeRe
     assert.equal(audit.autoResumeReason, 'auto');
     assert.equal(audit.complexity, 'complex', '未显式传 complexity 时应记录路由档位');
     assert.equal(audit.llmMode, 'off');
+    // Issue #1：审计必须能区分请求模型 / 已确认模型 / 模型级回退 / 切换失败。
+    assert.equal(audit.requestedModel, '');
+    assert.equal(audit.modelConfirmed, false);
+    assert.equal(audit.modelFallbackFrom, '');
+    assert.equal(audit.modelSwitchFailed, false);
+    assert.equal(audit.modelSwitchFailureKind, '');
   } finally {
     dispose();
   }

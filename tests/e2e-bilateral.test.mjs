@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -224,17 +224,6 @@ test('End-to-end cross-process bilateral DSH <-> AGY bridge', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-agy-e2e-'));
   const discoveryFile = join(tmpDir, 'dsh-agy-bridge.json');
   const auditFile = join(tmpDir, 'audit.jsonl');
-  const mockAgyScript = join(tmpDir, 'mock-agy.mjs');
-  writeFileSync(
-    mockAgyScript,
-    `
-console.log(JSON.stringify({ event: 'init', conversation_id: 'agy-conv-e2e', init: { model: 'gemini-3.8-flash-low', tools: [] } }));
-console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'agy-conv-e2e', step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: 'DONE' } }));
-console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'agy-conv-e2e', status: 'SUCCESS', response: 'DONE', num_turns: 1, usage: { input_tokens: 5, output_tokens: 1, total_tokens: 6 } } }));
-`,
-    'utf8',
-  );
-
   const host = createMockDshHost();
   const prevEnv = process.env.DSH_AGY_BRIDGE_FILE;
   process.env.DSH_AGY_BRIDGE_FILE = discoveryFile;
@@ -242,6 +231,7 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'agy-co
   const plugin = apply(host.ctx, {
     host: '127.0.0.1',
     port: 0,
+    agyBin: join(tmpDir, 'offline-agy'),
     discoveryFile,
     auditFile,
   });
@@ -445,6 +435,7 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'agy-co
     assert.match(statusOut.rendered, /cli\.models:/);
     assert.match(statusOut.rendered, /AGY 配额/);
     assert.match(statusOut.rendered, /ACP 通道/);
+    assert.match(statusOut.rendered, /AGY CLI: 未检测到/);
 
     // hub 通道已在 v2 移除：engine:'hub' 必须返回 HUB_REMOVED（不抛异常）
     const hubRemoved = await host.invokeTool('agy_run', { task: 'test', engine: 'hub' });

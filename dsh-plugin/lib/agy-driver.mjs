@@ -73,6 +73,8 @@ export {
 
 export async function runAgy(opts = {}) {
   const result = await runAgyDispatch(opts);
+  // A rejected or failed turn must not start another CLI (and potentially OAuth).
+  if (!result.ok) return result;
   // Phase 1：回合结束后非阻塞刷新配额快照，供下一次路由降档使用（失败静默）。
   try {
     void probeAgyUsage(opts.agyBin).catch(() => {});
@@ -137,6 +139,35 @@ export function buildAcpRunOptions({ opts = {}, prep = {}, resolved = {}, preser
         : [],
     model: preserveSessionModel ? '' : resolvedModel || opts.model || '',
     preserveSessionModel: preserveSessionModel === true,
+  };
+}
+
+/**
+ * 只有协议确认过的模型才允许参与会话锁定（Issue #1）。
+ * 请求值、未知模型、切换失败的模型一律不写 pin，否则下一轮会把错的模型当既定事实续接。
+ */
+export function resolvePinnableModel(res) {
+  const model = String(res?.model || '').trim();
+  if (!model) return '';
+  if (res?.modelConfirmed === false) return '';
+  return model;
+}
+
+/**
+ * ACP → CLI 通道回退的合并语义：
+ * - `fallbackFrom` 保持 'acp'（通道回退，T16 白名单重试依赖它停止放大）；
+ * - CLI 内部发生过的模型级回退单列到 `modelFallbackFrom`，模型来源不丢；
+ * - `requestedModel` 保留最初的请求模型，便于区分「请求 / 已确认 / 模型回退 / 通道回退」。
+ */
+export function mergeAcpCliFallback(fallback, acpFailure = {}) {
+  const cliModelFallback = String(fallback?.fallbackFrom || '').trim();
+  const requestedModel = String(fallback?.requestedModel || cliModelFallback || '').trim();
+  return {
+    ...fallback,
+    fallbackFrom: 'acp',
+    fallbackReason: String(acpFailure?.error || ''),
+    requestedModel,
+    ...(cliModelFallback ? { modelFallbackFrom: cliModelFallback } : {}),
   };
 }
 
@@ -205,9 +236,11 @@ async function runAgyDispatch(opts = {}) {
     }
     if (res && res.ok) {
       const cid = res.conversationId || opts.conversationId;
-      if (cid) {
+      const confirmedModel = resolvePinnableModel(res);
+      // 未知模型 / 切换失败的请求值不锁定：宁可下一轮重新路由，也不把错的模型固化。
+      if (cid && confirmedModel) {
         rememberPinnedModel(cid, {
-          model: res.model || resolved.model,
+          model: confirmedModel,
           tier: resolved.tier,
           complexity: res.complexity || resolved.complexity,
         });
@@ -215,11 +248,12 @@ async function runAgyDispatch(opts = {}) {
     }
     if (res && res.ok === false && res.code === 'PRE_STREAM_ERROR') {
       const fallback = await runViaCli(opts);
-      return { ...fallback, fallbackFrom: 'acp', fallbackReason: res.error || '' };
+      return mergeAcpCliFallback(fallback, res);
     }
     if (res && resolved.quotaDowngraded) {
       return {
         ...res,
+        ...(res.requestedModel ? {} : { requestedModel: String(resolved.model || '') }),
         quotaDowngraded: true,
         quotaDowngradeFrom: resolved.quotaDowngradeFrom,
         quotaDowngradeReason: resolved.quotaDowngradeReason || '',

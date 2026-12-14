@@ -1,3 +1,4 @@
+import { loadSettings, saveSettings, openBridgeSettings } from './bridge-settings.mjs';
 import {
   App,
   applyDocumentTheme,
@@ -5,7 +6,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { createHostAdapter } from './host-adapter.mjs';
 
-const app = createHostAdapter({ name: 'CLI 会话 (DSH)', version: '0.2.3', AppClass: App });
+const app = createHostAdapter({ name: 'CLI 会话 (DSH)', version: '0.3.0', AppClass: App });
 
 // Keep in sync with agy-plugin/bin/lib/cli-sessions.mjs CLI_MODEL_OPTIONS.
 // Inlined on purpose: the MCP App bundle must not import server-side files.
@@ -18,6 +19,7 @@ const DEFAULT_MODEL_OPTIONS = [
   { value: 'flagship', label: 'flagship (Neon-High · 重型旗舰)' },
 ];
 
+let settings = loadSettings(window);
 const state = {
   sessions: [],
   selectedSession: null,
@@ -42,7 +44,7 @@ const state = {
   radar: null,
   // 侧边栏视图偏好：只影响渲染，不影响取数。
   sourceFilter: 'all', // 'all' | 'desktop' | 'cli' | 'ide'
-  groupBy: 'time', // 'time' | 'workspace'
+  groupBy: settings.groupBy, // 'time' | 'workspace'
   collapsedGroups: new Set(), // 用户手动切换过的分组键（与 groupToggleState 同步维护）
   // groupKey -> boolean（true=展开）；只记录用户真正点过的分组，未记录的走默认规则。
   groupToggleState: new Map(),
@@ -140,43 +142,43 @@ const POLL_ACTIVE_MS = 2000;
 const POLL_IDLE_MS = 10000;
 const FOCUS_REFRESH_COOLDOWN_MS = 3000;
 let lastResumeRefreshAt = 0;
+let metricsGeneration = 0;
+let pendingQuota = null;
+let pendingStats = null;
 let statsFetchedAt = 0;
 const STATS_TTL_MS = 60_000;
 
-async function refreshQuota() {
-  if (!state.caps?.serverTools) return;
-  void refreshStats();
+function clearMetrics() {
+  metricsGeneration++;
+  pendingQuota = pendingStats = null;
+  state.quota = state.stats = null;
+  statsFetchedAt = 0;
+}
+
+async function readMetric(name, args, field, generation) {
   try {
-    const res = await app.callServerTool({ name: 'cli_app_usage', arguments: {} });
+    const res = await app.callServerTool({ name, arguments: args });
     const sc = res?.structuredContent;
-    if (sc && typeof sc === 'object') {
-      state.quota = sc;
-      renderTopbar();
-    }
+    if (generation !== metricsGeneration || !settings.metrics || res?.isError ||
+        !sc || typeof sc !== 'object' || sc.ok === false) return;
+    state[field] = sc;
+    if (field === 'stats') statsFetchedAt = Date.now();
+    renderTopbar();
   } catch {
-    /* 配额读取失败不打断面板 */
+    // 查询失败不影响面板，也不缓存失败结果。
   }
 }
 
-/**
- * 近 24h 经济性胶囊（续接率 / 缓存命中率 / 失败率）。
- * 只拿聚合数字，桥侧 `summarizeBridgeAudit` 不返回任何对话原文。
- * 60s TTL：避免跟着 2s 轮询去反复读审计文件。
- */
-async function refreshStats() {
-  if (!state.caps?.serverTools) return;
-  if (Date.now() - statsFetchedAt < STATS_TTL_MS) return;
-  statsFetchedAt = Date.now();
-  try {
-    const res = await app.callServerTool({ name: 'cli_app_stats', arguments: { window: '24h' } });
-    const sc = res?.structuredContent;
-    if (sc && typeof sc === 'object') {
-      state.stats = sc;
-      renderTopbar();
-    }
-  } catch {
-    /* 经济性读取失败不打断面板 */
+function refreshQuota() {
+  if (!settings.metrics || !state.caps?.serverTools) return;
+  const generation = metricsGeneration;
+  if (!pendingStats && Date.now() - statsFetchedAt >= STATS_TTL_MS) {
+    pendingStats = readMetric('cli_app_stats', { window: '24h' }, 'stats', generation)
+      .finally(() => { if (generation === metricsGeneration) pendingStats = null; });
   }
+  pendingQuota ??= readMetric('cli_app_usage', {}, 'quota', generation)
+    .finally(() => { if (generation === metricsGeneration) pendingQuota = null; });
+  return pendingQuota;
 }
 
 function hasRunningSession() {
@@ -188,7 +190,7 @@ function hasRunningSession() {
 
 // 双速轮询：有会话在跑走 2s，全空闲走 10s，页面隐藏则完全停表（后台空转没有收益）。
 function updatePolling() {
-  if (document.hidden) {
+  if (!settings.automatic || document.hidden) {
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -212,18 +214,24 @@ function updatePolling() {
   );
 }
 
+let polling = false;
 async function pollTick() {
-  if (document.hidden) {
+  if (polling) return;
+  polling = true;
+  try {
+    if (!settings.automatic || document.hidden) return;
+    const selected = state.selectedId;
+    // 额度授权可能迟迟不返回，列表不应被阻塞。
+    void refreshQuota();
+    await refreshList({ silent: true });
+    if (settings.automatic && !document.hidden && selected && selected === state.selectedId &&
+        !state.creatingNew && hasRunningSession()) {
+      await openSession(state.selectedId, { silent: true });
+    }
+  } finally {
+    polling = false;
     updatePolling();
-    return;
   }
-  const active = hasRunningSession();
-  await refreshQuota();
-  // 静默轮询：不进入 loading 态、不提前 render，数据回来后再按签名增量刷新。
-  await refreshList({ silent: true });
-  // 只有活跃态才重刷详情：空闲时用户在看历史会话，没必要每轮把详情重取一遍。
-  if (active && state.selectedId) await openSession(state.selectedId, { silent: true });
-  updatePolling();
 }
 
 /**
@@ -233,7 +241,7 @@ async function pollTick() {
  * 也正是在这个时机才被发现。3s 冷却避免 focus 与 visibilitychange 连发双请求。
  */
 function refreshOnResume() {
-  if (document.hidden) return;
+  if (!settings.automatic || document.hidden) return;
   const now = Date.now();
   if (now - lastResumeRefreshAt < FOCUS_REFRESH_COOLDOWN_MS) return;
   lastResumeRefreshAt = now;
@@ -529,9 +537,12 @@ async function sendQuotedMessage(newConversation = false) {
   }
 }
 
+let listRequest = 0;
+let detailRequest = 0;
 async function refreshList(opts = {}) {
   if (!state.caps?.serverTools) return;
   const silent = Boolean(opts?.silent);
+  const request = ++listRequest;
   if (!silent) {
     state.loadingList = true;
     render();
@@ -542,24 +553,27 @@ async function refreshList(opts = {}) {
       arguments: { query: state.query, limit: 40 },
     });
     const sc = res?.structuredContent;
-    if (sc) {
+    if (request === listRequest && sc) {
       state.sessions = sc.sessions || [];
       state.bridgeOnline = Boolean(sc.bridgeOnline);
       state.warmSessionIds = sc.warmSessionIds || [];
       adoptModelOptions(sc.modelOptions);
     }
   } catch (e) {
-    showToast(`刷新列表失败: ${e?.message || e}`);
+    if (request === listRequest) showToast(`刷新列表失败: ${e?.message || e}`);
   } finally {
-    state.loadingList = false;
-    render();
-    updatePolling();
+    if (request === listRequest) {
+      state.loadingList = false;
+      render();
+      updatePolling();
+    }
   }
 }
 
 async function openSession(conversationId, opts = {}) {
   if (!conversationId) return;
   const silent = Boolean(opts?.silent);
+  const request = ++detailRequest;
   state.selectedId = conversationId;
   state.creatingNew = false;
   state.narrowView = 'detail';
@@ -584,16 +598,19 @@ async function openSession(conversationId, opts = {}) {
       name: 'cli_app_get',
       arguments: { conversationId },
     });
-    if (res?.structuredContent?.selectedSession) {
+    if (request === detailRequest && state.selectedId === conversationId && !state.creatingNew &&
+        res?.structuredContent?.selectedSession) {
       state.selectedSession = res.structuredContent.selectedSession;
       state.bridgeOnline = Boolean(res.structuredContent.bridgeOnline);
     }
   } catch (e) {
-    showToast(`读取会话失败: ${e?.message || e}`);
+    if (request === detailRequest) showToast(`读取会话失败: ${e?.message || e}`);
   } finally {
-    state.loadingDetail = false;
-    render();
-    updatePolling();
+    if (request === detailRequest) {
+      state.loadingDetail = false;
+      render();
+      updatePolling();
+    }
   }
 }
 
@@ -940,6 +957,7 @@ function renderSidebar() {
       <div class="search-bar">
         <input id="search-input" class="search-input" type="search" placeholder="搜索 CLI 会话 / 目录 / 模型..." />
         <button type="button" class="btn btn-sm" id="btn-refresh">刷新</button>
+        <button type="button" class="btn btn-sm" id="btn-bridge-settings">插件设置</button>
       </div>
       <div class="sidebar-controls">
         <div class="filter-pills"></div>
@@ -988,7 +1006,24 @@ function bindSidebarEvents() {
       if (e.key === 'Enter') void refreshList();
     });
   }
-  document.getElementById('btn-refresh')?.addEventListener('click', () => void refreshList());
+  document.getElementById('btn-refresh')?.addEventListener('click', () => {
+    void refreshQuota();
+    void refreshList();
+    if (state.selectedId && !state.creatingNew) void openSession(state.selectedId, { silent: true });
+  });
+  document.getElementById('btn-bridge-settings')?.addEventListener('click', () => {
+    openBridgeSettings(document, settings, (next) => {
+      const enableMetrics = !settings.metrics && next.metrics;
+      if (settings.groupBy !== next.groupBy) state.groupBy = next.groupBy;
+      settings = next;
+      if (!settings.metrics) clearMetrics();
+      const saved = saveSettings(window, settings);
+      updatePolling();
+      render();
+      if (enableMetrics) void refreshQuota();
+      showToast(saved ? '插件设置已保存' : '宿主限制存储，仅本次面板生效');
+    });
+  });
 
   // 工具条：来源筛选 / 分组切换。骨架重建时才会重新绑定，一次点击只改偏好再重绘。
   const controls = document.querySelector('#sidebar-slot .sidebar-controls');

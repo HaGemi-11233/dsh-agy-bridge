@@ -39,6 +39,20 @@ function rpcError(message, code = 'ACP_RPC_ERROR', data) {
   return err;
 }
 
+/**
+ * 模型切换失败只回传脱敏摘要：去掉 URL / 长的类凭据片段 / 换行，截断到 120 字符。
+ * 原始报文只留在本地 warn 日志里，不进结构化回包。
+ */
+function sanitizeModelSwitchReason(message) {
+  return String(message || '')
+    .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, '<url>')
+    .replace(/\b(?:bearer|token|key|secret|password|authorization)\b\s*[:=]\s*\S+/gi, '$1=<redacted>')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+}
+
 function contentText(content) {
   if (!content) return '';
   if (typeof content === 'string') return content;
@@ -600,31 +614,57 @@ export class AcpClient {
   }
 
   #makeSession({ sessionId, cwd, info }) {
+    // 只认协议回报的 currentModelId：拿不到就是「未知」，不拿请求值或猜测值兜底，
+    // 否则未知模型会被后续回合当成已确认模型锁定（Issue #1）。
+    const confirmedModel = String(info?.models?.currentModelId || '').trim();
     return {
       sessionId,
       conversationId: sessionId,
       cwd: cwd || this.baseCwd,
-      model: String(info?.models?.currentModelId || info?.model || ''),
+      model: confirmedModel,
+      modelConfirmed: Boolean(confirmedModel),
       title: '',
       lastUsedAt: Date.now(),
       running: false,
       turn: null,
+      modelStatus: null,
     };
   }
 
+  /**
+   * 应用模型/模式，并返回结构化结果（供回合回包与审计使用）：
+   * - 成功：`switchFailed=false`，session.model 记为已确认；
+   * - 拒绝（JSON-RPC error）：`switchFailed=true, failureKind='rejected'`；
+   * - 超时（请求超时）：`switchFailed=true, failureKind='timeout'`。
+   * 失败时**不写** session.model（保持未知或原已确认值），也绝不重放已发出的任务。
+   */
   async #applyModelAndMode(session, model, mode, { preserveModel = false } = {}) {
-    const wantModel = preserveModel ? '' : String(model || '').trim();
-    if (wantModel && wantModel !== session.model) {
+    const requestedModel = preserveModel ? '' : String(model || '').trim();
+    const status = {
+      requestedModel,
+      switchAttempted: false,
+      switchFailed: false,
+      failureKind: '',
+      reason: '',
+    };
+    if (requestedModel && requestedModel !== session.model) {
+      status.switchAttempted = true;
       try {
         await this.#request(
           'session/set_model',
-          { sessionId: session.sessionId, modelId: wantModel },
+          { sessionId: session.sessionId, modelId: requestedModel },
           { timeoutMs: this.requestTimeoutMs },
         );
-        session.model = wantModel;
+        session.model = requestedModel;
+        session.modelConfirmed = true;
       } catch (err) {
         // Contract §4.3: model switch failure only warns, never fails the turn.
-        this.#warn(`[acp] session/set_model ${wantModel} failed: ${err?.message || err}`);
+        status.switchFailed = true;
+        status.failureKind = err?.code === 'TIMEOUT' ? 'timeout' : 'rejected';
+        status.reason = sanitizeModelSwitchReason(err?.message || err);
+        this.#warn(
+          `[acp] session/set_model ${requestedModel} failed (${status.failureKind}): ${status.reason}`,
+        );
       }
     }
     const wantMode = String(mode || '').trim();
@@ -640,6 +680,8 @@ export class AcpClient {
         this.#debug(`[acp] session/set_mode ${wantMode} failed: ${err?.message || err}`);
       }
     }
+    session.modelStatus = status;
+    return status;
   }
 
   async #enforceLimits() {
@@ -716,7 +758,9 @@ export class AcpClient {
         thinking: '',
         toolCalls: [],
         conversationId: String(conversationId || ''),
-        model: String(model || ''),
+        model: '',
+        modelConfirmed: false,
+        requestedModel: String(model || ''),
         stopReason: '',
         elapsedMs: 0,
         numTurns: 0,
@@ -778,11 +822,21 @@ export class AcpClient {
     }
 
     // 与 runViaCli 对齐：会话一就绪就回调 onInit，DSH 侧据此绑定 conversationId。
+    // 只报协议已确认的会话模型；请求模型单列，便于调用方区分「要求什么」与「实际是什么」。
+    const modelStatus = session.modelStatus || null;
     try {
       if (typeof opts.onInit === 'function') {
         opts.onInit({
           conversationId: session.sessionId,
-          model: session.model || String(model || ''),
+          model: session.model || '',
+          modelConfirmed: Boolean(session.model),
+          requestedModel: modelStatus?.requestedModel || '',
+          ...(modelStatus?.switchFailed
+            ? {
+                modelSwitchFailed: true,
+                modelSwitchFailureKind: modelStatus.failureKind || 'rejected',
+              }
+            : {}),
         });
       }
     } catch {
@@ -798,6 +852,7 @@ export class AcpClient {
       signal,
       startedAt,
       model,
+      modelStatus,
     });
   }
 
@@ -810,6 +865,7 @@ export class AcpClient {
     signal,
     startedAt,
     model,
+    modelStatus = null,
   }) {
     return await new Promise((resolve) => {
       const turn = {
@@ -835,6 +891,9 @@ export class AcpClient {
       let graceTimer = null;
       let abortHandler = null;
 
+      const confirmedModel = session.model || '';
+      const requestedModel = modelStatus ? String(modelStatus.requestedModel || '') : String(model || '');
+      const switchFailed = Boolean(modelStatus?.switchFailed);
       const build = (extra) => ({
         engine: 'acp',
         visible: false,
@@ -842,7 +901,23 @@ export class AcpClient {
         thinking: turn.thinking,
         toolCalls: turn.toolCalls,
         conversationId: session.sessionId,
-        model: session.model || String(model || ''),
+        // 只报协议确认过的会话模型；未知（空串）就留空，不拿请求值冒充已确认值。
+        model: confirmedModel,
+        modelConfirmed: Boolean(confirmedModel),
+        requestedModel,
+        ...(switchFailed
+          ? {
+              modelSwitchFailed: true,
+              modelSwitchFailureKind: modelStatus.failureKind || 'rejected',
+              modelSwitchReason: modelStatus.reason || '',
+              warning: {
+                code: 'ACP_MODEL_SWITCH_FAILED',
+                message: `模型切换失败（${modelStatus.failureKind || 'rejected'}）：仍继续使用会话已确认模型${
+                  confirmedModel ? ` ${confirmedModel}` : '（未知）'
+                }，任务未重放`,
+              },
+            }
+          : {}),
         elapsedMs: Date.now() - startedAt,
         numTurns: 1,
         ...(session.resumeFallback
@@ -1001,7 +1076,10 @@ export class AcpClient {
       thinking: '',
       toolCalls: [],
       conversationId: String(conversationId || ''),
-      model: String(model || ''),
+      // 失败路径没有协议确认的会话模型：model 留空，请求值单独放在 requestedModel。
+      model: '',
+      modelConfirmed: false,
+      requestedModel: String(model || ''),
       stopReason: '',
       elapsedMs: Date.now() - startedAt,
       numTurns: 0,
@@ -1164,13 +1242,16 @@ export class AcpClient {
 }
 
 /** Default process-wide client (lazy: the child spawns on the first turn). */
-export const defaultAcpClient = new AcpClient();
+export let defaultAcpClient = new AcpClient();
 
 export async function runViaAcp(opts = {}) {
   // 与 runViaCli 同构：调用方传 `task`，驱动内部用 `prompt`。
   const prompt = String(opts.task ?? opts.prompt ?? '');
   const timeoutSec = Number(opts.timeoutSec);
-  return defaultAcpClient.runTurn({
+  // `acpClient` 只作为进程内依赖注入接缝（测试/嵌入方传自己的 AcpClient），
+  // 不从工具参数透传，也不改变默认单例行为。
+  const client = opts.acpClient || defaultAcpClient;
+  return client.runTurn({
     prompt,
     cwd: opts.cwd || process.cwd(),
     addDirs: Array.isArray(opts.addDirs) ? opts.addDirs : [],
@@ -1197,8 +1278,12 @@ export function getAcpStats() {
 }
 
 export async function closeAllAcpSessions() {
-  const ids = [...defaultAcpClient.sessions.keys()];
-  const results = await Promise.allSettled(ids.map((id) => defaultAcpClient.closeSession(id)));
+  // Detach first so a hot reload cannot attach new sessions to the retiring process.
+  const client = defaultAcpClient;
+  defaultAcpClient = new AcpClient();
+  const ids = [...client.sessions.keys()];
+  const results = await Promise.allSettled(ids.map((id) => client.closeSession(id)));
+  await client.dispose();
   let closed = 0;
   for (const result of results) {
     if (result.status === 'fulfilled' && result.value?.ok) closed += 1;

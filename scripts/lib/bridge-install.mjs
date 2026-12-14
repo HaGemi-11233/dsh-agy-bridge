@@ -12,9 +12,9 @@
  *        DSH_BRIDGE_AGY_HOME  默认 ~/.gemini
  */
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -61,7 +61,7 @@ export function nodeMajor(version = process.versions.node) {
 
 export function realpathOrNull(target) {
   try {
-    return realpathSync(target);
+    return process.platform === 'win32' ? realpathSync.native(target) : realpathSync(target);
   } catch {
     return '';
   }
@@ -234,8 +234,37 @@ export function describeProfileFailure(result) {
   return ['无法解析 DSH profile'];
 }
 
+// Windows may expose a Global junction as a normal directory to libuv.
+// Resolve the parent separately so a linked ancestor cannot qualify a real child.
+export function isDirLink(link, stat, target = PLUGIN_SOURCE) {
+  if (stat?.isSymbolicLink()) return true;
+  if (process.platform !== 'win32' || !stat?.isDirectory()) return false;
+  const parent = realpathOrNull(dirname(link));
+  const actual = realpathOrNull(link);
+  const expected = realpathOrNull(target);
+  if (!parent || !actual || pathKey(actual) === pathKey(join(parent, basename(link)))) return false;
+  if (expected && pathKey(actual) === pathKey(expected)) return true;
+  // For an old target require independent junction evidence before replacement.
+  // Pass the path as data, including when the profile name contains quotes.
+  const shell = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const check = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command',
+    "if ((Get-Item -Force -LiteralPath $env:BRIDGE_LINK_CHECK -ErrorAction Stop).LinkType -eq 'Junction') { exit 0 }; exit 1"],
+    { env: { ...process.env, BRIDGE_LINK_CHECK: link }, windowsHide: true, timeout: 5000 });
+  return check.status === 0;
+}
+
+function unlinkDirLink(link, stat) {
+  if (stat.isSymbolicLink()) unlinkSync(link);
+  else rmdirSync(link); // Verified Windows junction, never recursive.
+}
+
 function createDirLink(targetAbs, linkAbs) {
   symlinkSync(targetAbs, linkAbs, process.platform === 'win32' ? 'junction' : 'dir');
+  const actual = realpathOrNull(linkAbs);
+  if (!actual || !isDirLink(linkAbs, lstatOrNull(linkAbs), targetAbs) ||
+      pathKey(actual) !== pathKey(realpathOrNull(targetAbs))) {
+    throw new Error('无法验证新建的插件目录链接：' + linkAbs);
+  }
 }
 
 /**
@@ -252,7 +281,7 @@ export function ensureDirLink({ linkPath, targetPath, dryRun = false }) {
   const stat = lstatOrNull(linkAbs);
 
   if (stat) {
-    if (!stat.isSymbolicLink()) {
+    if (!isDirLink(linkAbs, stat, targetAbs)) {
       return { status: 'conflict', linkAbs, targetAbs, message: '已存在同名真实目录/文件（不是链接），不覆盖' };
     }
     const current = realpathOrNull(linkAbs);
@@ -261,7 +290,7 @@ export function ensureDirLink({ linkPath, targetPath, dryRun = false }) {
       return { status: 'unchanged', linkAbs, targetAbs };
     }
     if (dryRun) return { status: 'would-replace', linkAbs, targetAbs, message: `当前指向 ${current || '（无法解析）'}` };
-    unlinkSync(linkAbs);
+    unlinkDirLink(linkAbs, stat);
     createDirLink(targetAbs, linkAbs);
     return { status: 'replaced', linkAbs, targetAbs, message: `原指向 ${current || '（无法解析）'}` };
   }
@@ -277,9 +306,9 @@ export function removeDirLink(linkPath, { dryRun = false } = {}) {
   const linkAbs = resolve(linkPath);
   const stat = lstatOrNull(linkAbs);
   if (!stat) return { status: 'absent', linkAbs };
-  if (!stat.isSymbolicLink()) return { status: 'conflict', linkAbs, message: '不是链接（可能已被包管理器实体化），不删除' };
+  if (!isDirLink(linkAbs, stat)) return { status: 'conflict', linkAbs, message: '不是链接（可能已被包管理器实体化），不删除' };
   if (dryRun) return { status: 'would-remove', linkAbs };
-  unlinkSync(linkAbs);
+  unlinkDirLink(linkAbs, stat);
   return { status: 'removed', linkAbs };
 }
 

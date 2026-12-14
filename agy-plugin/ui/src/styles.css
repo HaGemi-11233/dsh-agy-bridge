@@ -995,3 +995,34 @@ details.process-fold > .process-body {
     display: none;
   }
 }
+
+.bridge-settings {
+  box-sizing: border-box;
+  width: min(390px, 94vw);
+  max-height: 92vh;
+  padding: 18px;
+  border-radius: 14px;
+  border: 1px solid var(--color-border-primary, #7776);
+  background: var(--color-background-primary, Canvas);
+  color: var(--color-text-primary, CanvasText);
+  overflow: auto;
+}
+.bridge-settings::backdrop { background: #080d1c80; }
+.bridge-settings h2 { margin: 2px 0 16px; font-size: 18px; }
+.bridge-settings label, .bridge-settings footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 14px;
+  font-weight: 600;
+}
+.bridge-settings select { background: inherit; padding: 4px; border-radius: 6px; }
+.bridge-settings option { background: Canvas; color: CanvasText; }
+.bridge-settings input { width: 16px; height: 16px; accent-color: #5479ed; }
+.bridge-settings p, .bridge-settings small { opacity: .8; font-size: 12px; line-height: 1.6; margin: 5px 0; }
+.bridge-settings details { border-top: 1px solid #8885; margin-top: 14px; padding-top: 12px; }
+.bridge-settings summary { cursor: pointer; }
+.bridge-settings footer { flex-wrap: wrap; }
+.bridge-settings [data-defaults] { margin-right: auto; }
+.search-bar .btn { flex-shrink: 0; }

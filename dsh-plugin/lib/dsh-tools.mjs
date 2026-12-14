@@ -640,6 +640,15 @@ export function composeAgyRunText({ text, res = {}, capped = {} } = {}) {
   const warmTag = res.warm ? ' [warm]' : '';
   const compTag = res.complexity ? ` complexity=${res.complexity}` : '';
   const fbTag = res.fallbackFrom ? ` fallbackFrom=${res.fallbackFrom}` : '';
+  // 请求模型与已确认模型不一致时才给 requested=，避免每行都变长；模型级回退单列。
+  const requestedTag =
+    res.requestedModel && res.requestedModel !== res.model ? ` requested=${sanitizeMetaValue(res.requestedModel)}` : '';
+  const modelFbTag = res.modelFallbackFrom
+    ? ` modelFallbackFrom=${sanitizeMetaValue(res.modelFallbackFrom)}`
+    : '';
+  const switchTag = res.modelSwitchFailed
+    ? ` modelSwitchFailed=${sanitizeMetaValue(res.modelSwitchFailureKind || 'failed')}`
+    : '';
   const fileTag = capped && capped.outputFile ? ` fullOutput=${capped.outputFile}` : '';
   const downgradeTag = res.quotaDowngraded
     ? ` quotaDowngraded=${sanitizeMetaValue(res.quotaDowngradeReason || 'quota')}(${sanitizeMetaValue(res.quotaDowngradeFrom || '?')}->${res.model})`
@@ -651,7 +660,7 @@ export function composeAgyRunText({ text, res = {}, capped = {} } = {}) {
   // 调用方（DSH 模型）通常只读 text，不读结构化 data。
   const budgetTag = res.budgetWarning ? ` budgetWarn=${sanitizeMetaValue(res.budgetWarning)}` : '';
   const elapsed = Number.isFinite(res.elapsedMs) ? res.elapsedMs : 0;
-  const meta = `\n\n---\n[agy/${res.engine}${warmTag}] model=${res.model}${fbTag}${compTag}${downgradeTag} elapsed=${(elapsed / 1000).toFixed(1)}s conv=${res.conversationId}${rotateTag}${budgetTag}${usageText}${fileTag}`;
+  const meta = `\n\n---\n[agy/${res.engine}${warmTag}] model=${res.model}${requestedTag}${fbTag}${modelFbTag}${switchTag}${compTag}${downgradeTag} elapsed=${(elapsed / 1000).toFixed(1)}s conv=${res.conversationId}${rotateTag}${budgetTag}${usageText}${fileTag}`;
   return body + meta;
 }
 
@@ -1141,6 +1150,12 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
             firstErrorCode: res.firstErrorCode || '',
             // T13 经济性统计需要的三个字段：没有它们，「ACP 回退数 / 降档数」永远算成 0。
             fallbackFrom: res.fallbackFrom || '',
+            // Issue #1：请求模型 / 已确认模型 / 模型级回退 / 切换失败分开记，互不覆盖。
+            requestedModel: res.requestedModel || args.model || '',
+            modelConfirmed: res.modelConfirmed === true,
+            modelFallbackFrom: res.modelFallbackFrom || '',
+            modelSwitchFailed: res.modelSwitchFailed === true,
+            modelSwitchFailureKind: res.modelSwitchFailureKind || '',
             quotaDowngraded: Boolean(res.quotaDowngraded),
             totalTokens: usage.totalTokens,
             inputTokens: usage.inputTokens,
@@ -1148,13 +1163,16 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
             cachedReadTokens: usage.cachedReadTokens,
           });
 
-          if (res.modelUnavailableEvent && res.fallbackFrom) {
+          if (res.modelUnavailableEvent) {
+            // 模型级失败（含最终 INVALID_MODEL 失败）都要落统计；来源优先取模型级字段，
+            // 通道回退时 fallbackFrom 是 'acp'，不能拿它当模型名。
             store.recordAudit({
               type: 'model_unavailable',
               sessionId: dshSessionId,
               engine: res.engine || args.engine || 'acp',
-              model: res.fallbackFrom,
+              model: res.modelFallbackFrom || res.requestedModel || res.fallbackFrom || '',
               fallbackModel: res.model || '',
+              code: res.code || '',
             });
           }
 
@@ -1167,7 +1185,29 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
             ]
               .filter(Boolean)
               .join('\n');
-            return { text: msg, data: { ok: false, code: res.code, engine: res.engine, conversationId: res.conversationId || '', error: res.error || '', retried: Boolean(res.retried), firstErrorCode: res.firstErrorCode || '', ...(res.fallbackFrom ? { fallbackFrom: res.fallbackFrom } : {}) } };
+            return {
+              text: msg,
+              data: {
+                ok: false,
+                code: res.code,
+                engine: res.engine,
+                conversationId: res.conversationId || '',
+                error: res.error || '',
+                retried: Boolean(res.retried),
+                firstErrorCode: res.firstErrorCode || '',
+                ...(res.fallbackFrom ? { fallbackFrom: res.fallbackFrom } : {}),
+                ...(res.requestedModel ? { requestedModel: res.requestedModel } : {}),
+                modelConfirmed: res.modelConfirmed === true,
+                ...(res.modelFallbackFrom ? { modelFallbackFrom: res.modelFallbackFrom } : {}),
+                ...(res.modelSwitchFailed
+                  ? {
+                      modelSwitchFailed: true,
+                      modelSwitchFailureKind: res.modelSwitchFailureKind || 'rejected',
+                    }
+                  : {}),
+                ...(res.warning && typeof res.warning === 'object' ? { warning: res.warning } : {}),
+              },
+            };
           }
 
           const maxChars = clampMaxOutputChars(args.maxOutputChars, defaultMaxOutput);
@@ -1183,7 +1223,8 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
               sessionId: dshSessionId,
               conversationId: res.conversationId,
               cwd: effectiveCwd || '',
-              model: res.model || expectedModel || '',
+              // 快照只记已确认模型：未知时留空，让下一轮续接判定跳过模型比对而不是拿错模型锁死。
+              model: res.model || '',
               complexity: rawComplexity || routing.complexity || '',
               outputFile: capped.outputFile || '',
               lastTextExcerpt: res.text || '',
@@ -1230,7 +1271,18 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
               engine: res.engine,
               warm: Boolean(res.warm),
               model: res.model,
+              modelConfirmed: res.modelConfirmed === true,
+              ...(res.requestedModel ? { requestedModel: res.requestedModel } : {}),
               ...(res.fallbackFrom ? { fallbackFrom: res.fallbackFrom } : {}),
+              ...(res.modelFallbackFrom ? { modelFallbackFrom: res.modelFallbackFrom } : {}),
+              ...(res.modelSwitchFailed
+                ? {
+                    modelSwitchFailed: true,
+                    modelSwitchFailureKind: res.modelSwitchFailureKind || 'rejected',
+                    modelSwitchReason: res.modelSwitchReason || '',
+                  }
+                : {}),
+              ...(res.warning && typeof res.warning === 'object' ? { warning: res.warning } : {}),
               tier: res.tier ?? null,
               complexity: res.complexity ?? null,
               conversationId: res.conversationId,

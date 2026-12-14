@@ -26,6 +26,7 @@ import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 // 纯函数导出：install.mjs 有 entry guard，被 import 时不会执行安装流程。
+import { isDirLink, removeDirLink, ensureDirLink } from '../scripts/lib/bridge-install.mjs';
 import { checkInstalledAgyDrift } from '../scripts/install.mjs';
 
 const REPO = fileURLToPath(new URL('..', import.meta.url));
@@ -141,6 +142,8 @@ function fakeRepo(root, { dshVersion = '1.2.3', agyVersion = '1.2.3', rootVersio
     'install.mjs',
     'doctor.mjs',
     'pack-release.mjs',
+    'sync-dialogue-library.mjs',
+    'probe-acp.mjs',
     'upgrade-to-tri.mjs',
     'apply-global-permissions.mjs',
     'sync-installed-agy-plugin.mjs',
@@ -170,8 +173,8 @@ test('t25-1 首次安装：deps + bundles_append + 目录链接 + AGY copy', () 
   assert.deepEqual(pkg.dsh.profile.bundles_append, [DEP], '没有 bundles 数组时应写 bundles_append');
 
   const linkPath = linkPathFor(sandbox, 'desktop');
-  assert.ok(lstatSync(linkPath).isSymbolicLink(), 'node_modules 下应是符号链接 / junction');
-  assert.equal(pathKey(realpathSync(linkPath)), pathKey(realpathSync(join(REPO, 'dsh-plugin'))));
+  assert.ok(isDirLink(linkPath, lstatSync(linkPath)), 'node_modules 下应是符号链接 / junction');
+  assert.equal(pathKey(realpathSync.native(linkPath)), pathKey(realpathSync.native(join(REPO, 'dsh-plugin'))));
 
   assert.equal(backupFiles(sandbox, 'desktop').length, 1, '改写 package.json 前必须留一份 .bak-*');
 
@@ -304,6 +307,8 @@ test('t25-7 pack-release --dry-run 枚举白名单且不落盘', () => {
     'scripts/install.mjs',
     'scripts/doctor.mjs',
     'scripts/pack-release.mjs',
+    'scripts/sync-dialogue-library.mjs',
+    'scripts/probe-acp.mjs',
     'scripts/lib/bridge-install.mjs',
     'tests/t1-fake.test.mjs',
     'snippets/a.json',
@@ -582,4 +587,31 @@ test('t25-17 checkInstalledAgyDrift：三端桥安装目录安全跳过且不覆
   const pkgRes = checkInstalledAgyDrift({ repoRoot: repo, agyTargetDir: viaPkg });
   assert.equal(pkgRes.skipped, true);
   assert.equal(pkgRes.reason, 'tri-bridge-install');
+});
+
+test('upgrade and uninstall preserve both plugin targets', () => {
+  const { root } = makeSandbox();
+  const linkPath = join(root, "link [v1]'s");
+  const old = join(root, 'old');
+  const next = join(root, 'next');
+  mkdirSync(old);
+  mkdirSync(next);
+  assert.equal(ensureDirLink({ linkPath, targetPath: old }).status, 'created');
+  if (process.platform === 'win32') {
+    const globalStat = { isSymbolicLink: () => false, isDirectory: () => true };
+    assert.equal(isDirLink(linkPath, globalStat, next), true);
+  }
+  assert.equal(ensureDirLink({ linkPath, targetPath: next }).status, 'replaced');
+  assert.equal(removeDirLink(linkPath).status, 'removed');
+  assert.ok(existsSync(old) && existsSync(next));
+});
+
+test('a real directory is never treated as a removable plugin link', () => {
+  const { root } = makeSandbox();
+  const linkPath = join(root, 'real');
+  mkdirSync(linkPath);
+  assert.equal(isDirLink(linkPath, lstatSync(linkPath), linkPath), false);
+  assert.equal(ensureDirLink({ linkPath, targetPath: root }).status, 'conflict');
+  assert.equal(removeDirLink(linkPath).status, 'conflict');
+  assert.ok(existsSync(linkPath));
 });

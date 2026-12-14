@@ -41,6 +41,7 @@ import {
   pathKey,
   readJsonSafe,
   realpathOrNull,
+  isDirLink,
   toPosix,
 } from './lib/bridge-install.mjs';
 
@@ -204,7 +205,7 @@ function checkDshProfile(checks, ctx) {
     if (!hasDep) issues.push('缺少 dependencies 注册');
     if (!inBundles && !inAppend) issues.push('未加入 dsh.profile.bundles/bundles_append');
     if (!linkStat) issues.push('缺少 node_modules 链接');
-    else if (!linkStat.isSymbolicLink()) issues.push('链接位置是真实目录（可能被包管理器实体化）');
+    else if (!isDirLink(linkPath, linkStat)) issues.push('链接位置是真实目录（可能被包管理器实体化）');
     else if (!linkOk) issues.push(`链接指向旧路径：${toPosix(resolvedPath || '（无法解析）')}`);
     registered.push({ profile, issues, linkOk });
   }

@@ -47,6 +47,8 @@ const SCRIPT_FILES = [
   'upgrade-to-tri.mjs',
   'doctor.mjs',
   'pack-release.mjs',
+  'sync-dialogue-library.mjs',
+  'probe-acp.mjs',
   'apply-global-permissions.mjs',
   'sync-installed-agy-plugin.mjs',
   'gate-and-sync.mjs',
@@ -414,6 +416,9 @@ function main() {
     if (!tests.ok) {
       fail(`单测 / 隐私门禁失败：${tests.detail}`);
       const combined = `${tests.stdout}\n${tests.stderr}`;
+      // TAP failures can be hundreds of lines before the final summary.
+      const failures = combined.split(/\r?\n/).filter(line => /^\s*(?:not ok |✖ )/.test(line));
+      if (failures.length) process.stderr.write(failures.slice(0, 20).join('\n') + '\n');
       if (combined.trim()) process.stderr.write(`${tail(combined, 60)}\n`);
       return 1;
     }

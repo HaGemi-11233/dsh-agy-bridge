@@ -24,7 +24,14 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const MOCK_SERVER = join(HERE, 'fixtures', 'mock-acp-server.mjs');
 
-function makeHarness({ mode = 'normal', logPath = '', maxSessions = 6, env = {}, clientOptions = {} } = {}) {
+function makeHarness({
+  mode = 'normal',
+  logPath = '',
+  maxSessions = 6,
+  env = {},
+  clientOptions = {},
+  requestTimeoutMs = 5_000,
+} = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'acp-t8-'));
   const log = logPath || join(dir, 'acp-methods.log');
   const client = new AcpClient({
@@ -34,7 +41,7 @@ function makeHarness({ mode = 'normal', logPath = '', maxSessions = 6, env = {},
     env: { MOCK_ACP_MODE: mode, MOCK_ACP_LOG: log, ...env },
     idleTimeoutMs: 120_000,
     maxSessions,
-    requestTimeoutMs: 5_000,
+    requestTimeoutMs,
     connectTimeoutMs: 5_000,
   });
 
@@ -497,4 +504,157 @@ test('t8-12 T10 session/new 遇瞬时 503 → UPSTREAM_ERROR，不退化成冷�
   assert.equal(res.ok, false);
   assert.equal(res.code, 'UPSTREAM_ERROR');
   assert.notEqual(res.code, 'PRE_STREAM_ERROR');
+});
+
+test('closing all ACP sessions retires the worker and leaves a fresh lazy client', async () => {
+  const client = defaultAcpClient;
+  client.agyBin = process.execPath;
+  client.extraArgs = [MOCK_SERVER];
+  try {
+    const result = await client.runTurn({ prompt: 'probe', cwd: HERE, timeoutMs: 5000 });
+    assert.equal(result.ok, true);
+    const worker = client.child;
+    assert.ok(worker?.pid);
+    assert.deepEqual(await closeAllAcpSessions(), { ok:true, closed:1, total:1 });
+    assert.ok(worker.exitCode !== null || worker.signalCode !== null);
+    assert.equal(client.disposed, true);
+    assert.notEqual(client, defaultAcpClient);
+    assert.equal(defaultAcpClient.disposed, false);
+    assert.equal(defaultAcpClient.child, null);
+  } finally {
+    await client.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Issue #1：模型切换的拒绝 / 超时 / 未知模型 / 成功切换与后续锁模
+// ---------------------------------------------------------------------------
+
+test('t8-13 模型切换被拒绝：回合继续、保留已确认模型、任务不重放', async (t) => {
+  const h = makeHarness({ env: { MOCK_ACP_SET_MODEL_ERROR: 'unavailable for this workspace' } });
+  t.after(h.cleanup);
+
+  const res = await h.client.runTurn({
+    prompt: 'switch to b',
+    cwd: h.dir,
+    model: 'mock-model-b',
+    timeoutMs: 8_000,
+  });
+
+  assert.equal(res.ok, true, '模型切换失败只降级告警，不得失败整轮');
+  assert.equal(res.model, 'mock-model-a', '拒绝后必须保留协议已确认的会话模型');
+  assert.equal(res.modelConfirmed, true);
+  assert.equal(res.requestedModel, 'mock-model-b');
+  assert.equal(res.modelSwitchFailed, true);
+  assert.equal(res.modelSwitchFailureKind, 'rejected');
+  assert.match(res.modelSwitchReason, /unavailable/);
+  assert.equal(res.warning?.code, 'ACP_MODEL_SWITCH_FAILED');
+  assert.equal(h.methods().filter((m) => m === 'session/set_model').length, 1);
+  assert.equal(
+    h.methods().filter((m) => m === 'session/prompt').length,
+    1,
+    '模型切换失败本身不得重放已发出的任务',
+  );
+  assert.equal(res.text, 'Hello from ACP');
+});
+
+test('t8-14 模型切换超时：与拒绝分开记，回合继续且不重放', async (t) => {
+  const h = makeHarness({
+    env: { MOCK_ACP_SET_MODEL_SILENT: '1' },
+    requestTimeoutMs: 400,
+  });
+  t.after(h.cleanup);
+
+  const res = await h.client.runTurn({
+    prompt: 'switch to b',
+    cwd: h.dir,
+    model: 'mock-model-b',
+    timeoutMs: 8_000,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.model, 'mock-model-a');
+  assert.equal(res.modelConfirmed, true);
+  assert.equal(res.requestedModel, 'mock-model-b');
+  assert.equal(res.modelSwitchFailed, true);
+  assert.equal(res.modelSwitchFailureKind, 'timeout', '超时必须与拒绝区分');
+  assert.equal(res.warning?.code, 'ACP_MODEL_SWITCH_FAILED');
+  assert.equal(h.methods().filter((m) => m === 'session/prompt').length, 1);
+  assert.equal(h.methods().filter((m) => m === 'session/set_model').length, 1);
+});
+
+test('t8-15 当前模型未知：不拿请求值冒充已确认，续接仍不锁定', async (t) => {
+  const h = makeHarness({
+    env: { MOCK_ACP_CURRENT_MODEL: '', MOCK_ACP_SET_MODEL_ERROR: 'no such model' },
+  });
+  t.after(h.cleanup);
+
+  const res = await h.client.runTurn({
+    prompt: 'unknown current model',
+    cwd: h.dir,
+    model: 'mock-model-b',
+    timeoutMs: 8_000,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.model, '', '未知模型必须留空，不能回填请求值');
+  assert.equal(res.modelConfirmed, false);
+  assert.equal(res.requestedModel, 'mock-model-b');
+  assert.equal(res.modelSwitchFailed, true);
+
+  const resumed = await h.client.runTurn({
+    prompt: 'resume without confirmation',
+    cwd: h.dir,
+    conversationId: res.conversationId,
+    preserveSessionModel: true,
+    timeoutMs: 8_000,
+  });
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.model, '', '未确认模型不得在续接时变成已锁定');
+  assert.equal(resumed.modelConfirmed, false);
+  assert.equal(
+    h.methods().filter((m) => m === 'session/set_model').length,
+    1,
+    'preserveSessionModel 续接不得再发 set_model',
+  );
+});
+
+test('t8-16 成功切换：回报已确认模型且后续续接沿用', async (t) => {
+  const h = makeHarness();
+  t.after(h.cleanup);
+
+  const first = await h.client.runTurn({
+    prompt: 'switch to b',
+    cwd: h.dir,
+    model: 'mock-model-b',
+    timeoutMs: 8_000,
+  });
+  assert.equal(first.ok, true);
+  assert.equal(first.model, 'mock-model-b');
+  assert.equal(first.modelConfirmed, true);
+  assert.equal(first.requestedModel, 'mock-model-b');
+  assert.equal(first.modelSwitchFailed, undefined, '成功切换不得带失败标记');
+  assert.equal(first.warning, undefined);
+
+  const second = await h.client.runTurn({
+    prompt: 'follow up',
+    cwd: h.dir,
+    conversationId: first.conversationId,
+    preserveSessionModel: true,
+    timeoutMs: 8_000,
+  });
+  assert.equal(second.ok, true);
+  assert.equal(second.model, 'mock-model-b', '续接应沿用已确认的会话模型');
+  assert.equal(second.modelConfirmed, true);
+  assert.equal(h.methods().filter((m) => m === 'session/set_model').length, 1);
+  assert.equal(h.methods().filter((m) => m === 'session/prompt').length, 2);
+});
+
+test('t8-17 普通回合错误不重试、不产生第二次 prompt', async (t) => {
+  const h = makeHarness({ mode: 'rpc-error', env: { MOCK_ACP_ERROR_MESSAGE: 'mock: ordinary failure' } });
+  t.after(h.cleanup);
+
+  const res = await h.client.runTurn({ prompt: 'fail once', cwd: h.dir, timeoutMs: 8_000 });
+  assert.equal(res.ok, false);
+  assert.equal(h.methods().filter((m) => m === 'session/prompt').length, 1);
 });

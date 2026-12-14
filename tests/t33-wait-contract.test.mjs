@@ -416,9 +416,15 @@ test('waitForTarget defaults to snapshot.done and to caller-informed budgets', a
   assert.equal(viaCaller.effectiveWaitMs, 7_000);
 });
 
-test('waitForTarget reports timeout + running without cancelling', async () => {
+test('waitForTarget reports timeout + running without cancelling', async (t) => {
+  // A busy Windows runner can oversleep the entire 45 ms budget on its first timer.
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'setTimeout', (finish, ms) => {
+    now += ms;
+    queueMicrotask(finish);
+  });
   let polls = 0;
-  const startedAt = Date.now();
   const result = await waitForTarget({
     poll: async () => {
       polls += 1;
@@ -427,19 +433,16 @@ test('waitForTarget reports timeout + running without cancelling', async () => {
     budget: { requestedWaitMs: 45, minWaitMs: 10 },
     pollIntervalMs: 10,
   });
-  const elapsed = Date.now() - startedAt;
-
   assert.equal(result.ok, true);
   assert.equal(result.waitStatus, 'timeout');
   assert.equal(result.taskStatus, 'running');
   assert.equal(result.isNormalTimeout, true);
   assert.equal(result.effectiveWaitMs, 45);
-  assert.ok(result.elapsedMs >= 40, `elapsedMs was ${result.elapsedMs}`);
-  assert.ok(elapsed < 1_500, `run took ${elapsed}ms`);
+  assert.equal(result.elapsedMs, 45);
   assert.equal(result.snapshot.taskStatus, 'running');
   assert.equal(result.snapshot.cancelled, undefined);
   assert.equal(polls, result.polls);
-  assert.ok(result.polls >= 2, `expected repeated polling, got ${result.polls}`);
+  assert.equal(result.polls, 5); // 0, 10, 20, 30, 40 ms, then a final 5 ms wait.
 });
 
 test('waitForTarget stops with interrupted on AbortSignal', async () => {

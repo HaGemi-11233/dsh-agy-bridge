@@ -17,6 +17,9 @@
  *   MOCK_ACP_ERROR_MESSAGE=<text>  message used by rpc-error mode
  *   MOCK_ACP_NEW_ERROR_MESSAGE=<text>  make session/new fail with this message (T10 acquire path)
  *   MOCK_ACP_RESUME_FAIL=1    make session/resume fail (forces session/new fallback)
+ *   MOCK_ACP_CURRENT_MODEL=<id|''>  currentModelId returned by session/new|resume ('' = unknown, Issue #1)
+ *   MOCK_ACP_SET_MODEL_ERROR=<text>  reject session/set_model with this message (Issue #1)
+ *   MOCK_ACP_SET_MODEL_SILENT=1    never answer session/set_model (driver-side timeout, Issue #1)
  *   MOCK_ACP_LOG=<path>       append one JSON record per event (methods + permission outcomes)
  */
 import { appendFileSync } from 'node:fs';
@@ -39,6 +42,15 @@ const AVAILABLE_MODELS = [
   { modelId: 'mock-model-a', name: 'Mock Model A' },
   { modelId: 'mock-model-b', name: 'Mock Model B' },
 ];
+
+/** session/new|resume 回报的 models 字段；currentModelId 缺省即「未知」。 */
+function modelsPayload() {
+  const configured = process.env.MOCK_ACP_CURRENT_MODEL;
+  const currentModelId = configured === undefined ? 'mock-model-a' : String(configured);
+  return currentModelId
+    ? { availableModels: AVAILABLE_MODELS, currentModelId }
+    : { availableModels: AVAILABLE_MODELS };
+}
 
 function record(entry) {
   if (!LOG_PATH) return;
@@ -267,10 +279,11 @@ function handleMessage(message) {
           break;
         }
         const sessionId = randomUUID();
-        sessions.set(sessionId, { cwd: String(message.params?.cwd || '') });
+        const models = modelsPayload();
+        sessions.set(sessionId, { cwd: String(message.params?.cwd || ''), model: String(models.currentModelId || '') });
         reply(message.id, {
           sessionId,
-          models: { availableModels: AVAILABLE_MODELS, currentModelId: 'mock-model-a' },
+          models,
           modes: {
             currentModeId: 'default',
             availableModes: [
@@ -288,10 +301,14 @@ function handleMessage(message) {
           replyError(message.id, -32000, 'mock: resume not possible');
           break;
         }
-        sessions.set(sessionId, { cwd: String(message.params?.cwd || '') });
+        const stored = sessions.get(sessionId);
+        const models = modelsPayload();
+        // 真实 ACP 会回报会话当前模型；mock 记住 set_model 的结果以便测「后续锁模」。
+        if (stored?.model) models.currentModelId = stored.model;
+        sessions.set(sessionId, { cwd: String(message.params?.cwd || ''), model: stored?.model || '' });
         reply(message.id, {
           sessionId,
-          models: { availableModels: AVAILABLE_MODELS, currentModelId: 'mock-model-a' },
+          models,
         });
         break;
       }
@@ -299,6 +316,19 @@ function handleMessage(message) {
         handlePrompt(message.id, message.params || {});
         break;
       case 'session/set_model':
+        if (process.env.MOCK_ACP_SET_MODEL_SILENT === '1') {
+          record({ event: 'set-model-silent' });
+          break;
+        }
+        if (process.env.MOCK_ACP_SET_MODEL_ERROR) {
+          record({ event: 'set-model-rejected' });
+          replyError(message.id, -32602, process.env.MOCK_ACP_SET_MODEL_ERROR);
+          break;
+        }
+        {
+          const entry = sessions.get(String(message.params?.sessionId || ''));
+          if (entry) entry.model = String(message.params?.modelId || '');
+        }
         reply(message.id, {});
         break;
       case 'session/set_mode':

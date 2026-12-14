@@ -261,6 +261,7 @@ export function prepareWorkspaceAndPrompt({ task, cwd, files = [], addDirs = [] 
 }
 
 async function withCliModelFallback({ initialModel, initialCliEffort, bin, runAttempt }) {
+  const requestedModel = String(initialModel || '').trim();
   const tried = new Set();
   let currentModel = initialModel;
   let currentEffort = initialCliEffort;
@@ -273,14 +274,28 @@ async function withCliModelFallback({ initialModel, initialCliEffort, bin, runAt
     lastRes = res;
 
     if (res.ok) {
-      if (currentModel && initialModel && currentModel !== initialModel) {
-        return { ...res, fallbackFrom: initialModel };
+      const accepted = String(res.model || currentModel || '').trim();
+      if (requestedModel && currentModel && currentModel !== requestedModel) {
+        // 纯模型回退：`fallbackFrom` 保留模型来源语义（向后兼容），并额外单列
+        // `modelFallbackFrom` / `requestedModel`，让通道回退字段不被模型语义混用。
+        return {
+          ...res,
+          fallbackFrom: requestedModel,
+          modelFallbackFrom: requestedModel,
+          requestedModel,
+          modelConfirmed: Boolean(accepted),
+          modelUnavailableEvent: true,
+        };
       }
-      return res;
+      return {
+        ...res,
+        requestedModel,
+        modelConfirmed: Boolean(accepted),
+      };
     }
 
     if (!isInvalidModelSelectionError(res.error)) {
-      return res;
+      return { ...res, requestedModel, modelConfirmed: false };
     }
 
     const parsed = parseAvailableModelsFromError(res.error);
@@ -293,7 +308,7 @@ async function withCliModelFallback({ initialModel, initialCliEffort, bin, runAt
 
     if (attempt >= 2) break;
 
-    const nextModel = pickCliFallbackModel(initialModel, lastAvailable, tried, attempt + 1);
+    const nextModel = pickCliFallbackModel(requestedModel || initialModel, lastAvailable, tried, attempt + 1);
     if (!nextModel || tried.has(nextModel)) break;
 
     currentModel = nextModel;
@@ -309,6 +324,9 @@ async function withCliModelFallback({ initialModel, initialCliEffort, bin, runAt
     hint: `CLI 可用模型: ${availText}`,
     availableModels: lastAvailable.length > 0 ? lastAvailable : Object.values(MODEL_CATALOG.cli),
     triedModels: [...tried],
+    requestedModel,
+    modelConfirmed: false,
+    modelUnavailableEvent: true,
   };
 }
 
@@ -620,9 +638,11 @@ async function runViaCliOneShot(opts = {}) {
 
   if (res.ok) {
     const cid = res.conversationId || conversationId;
-    if (cid) {
+    // 只锁定 CLI 实际接受的模型；拿不到模型 id 时不 pin（未知不锁定）。
+    const confirmedModel = String(res.model || '').trim();
+    if (cid && confirmedModel && res.modelConfirmed !== false) {
       rememberPinnedModel(cid, {
-        model: res.model || resolved.model,
+        model: confirmedModel,
         tier: resolved.tier,
         complexity: resolved.complexity,
       });

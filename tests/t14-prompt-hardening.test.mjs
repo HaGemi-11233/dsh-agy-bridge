@@ -280,3 +280,38 @@ test('buildApprovalWakeText: 逃逸载荷被转义，策略声明在标签外', 
   assert.ok(out.includes('＜system-reminder x=1>'), '伪造 system-reminder 应被全角转义');
   assert.ok(out.includes('＜/untrusted_agy_payload\t>'), '伪造闭标签应被全角转义且保留空白');
 });
+
+test('composeAgyRunText: 请求模型 / 已确认模型 / 模型回退 / 切换失败可区分', () => {
+  const out = composeAgyRunText({
+    text: '正文',
+    capped: { text: '正文', truncated: false, totalChars: 2 },
+    res: {
+      engine: 'acp',
+      model: 'gemini-4-hydrogen-medium',
+      modelConfirmed: true,
+      requestedModel: 'gemini-4-carbon-high',
+      modelFallbackFrom: 'gemini-4-carbon-high',
+      modelSwitchFailed: true,
+      modelSwitchFailureKind: 'timeout',
+      conversationId: 'conv-1',
+      elapsedMs: 1000,
+    },
+  });
+  assert.match(out, /model=gemini-4-hydrogen-medium/);
+  assert.match(out, /requested=gemini-4-carbon-high/);
+  assert.match(out, /modelFallbackFrom=gemini-4-carbon-high/);
+  assert.match(out, /modelSwitchFailed=timeout/);
+
+  const same = composeAgyRunText({
+    text: '正文',
+    capped: { text: '正文', truncated: false, totalChars: 2 },
+    res: {
+      engine: 'acp',
+      model: 'gemini-4-carbon-medium',
+      requestedModel: 'gemini-4-carbon-medium',
+      conversationId: 'conv-2',
+      elapsedMs: 1,
+    },
+  });
+  assert.ok(!same.includes('requested='), '请求模型与确认模型一致时不重复输出');
+});

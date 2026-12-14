@@ -471,50 +471,140 @@ export function parseAvailableModelsFromError(errorText) {
   return ids;
 }
 
-function extractModelFamilyKeys(modelId) {
+/**
+ * 已验证（可直接传给 `agy --model`）的模型 id 前缀。
+ * `agy models` 还会列出 `per-...` / `expert-...` 这类条目，但没有任何证据证明它们可作为
+ * 直线生成模型直接传给 `--model`；在拿到真实样本前一律不猜、不参与自动降级。
+ */
+const KNOWN_CLI_MODEL_BASE_RE = /^(gemini|claude|gpt|o\d)[a-z0-9._-]*$/i;
+
+export function isKnownCliModelId(modelId) {
   const s = String(modelId || '').trim().toLowerCase();
-  if (!s) return [];
-  const stripped = s.replace(/-(low|medium|high|xhigh|max|lite|tiered)$/i, '');
-  const parts = stripped.split('-').filter(Boolean);
-  const keys = [];
-  if (stripped) keys.push(stripped);
-  // e.g. gemini-4-neon -> neon, claude-opus-5-5 -> claude-opus
-  if (parts.length >= 2) keys.push(parts.slice(0, 2).join('-'));
-  if (parts.length >= 1) keys.push(parts[0]);
-  return keys;
+  return Boolean(s) && KNOWN_CLI_MODEL_BASE_RE.test(s);
+}
+
+const MODEL_EFFORT_RE = /-(low|medium|high|xhigh|max)$/i;
+const EFFORT_RANK = Object.freeze({ low: 0, medium: 1, high: 2, xhigh: 3, max: 4 });
+
+/** 去掉 effort 后缀的模型基名（`gemini-4-neon-high` → `gemini-4-neon`）。 */
+export function modelBaseId(modelId) {
+  const s = String(modelId || '').trim().toLowerCase();
+  return s ? s.replace(MODEL_EFFORT_RE, '') : '';
+}
+
+/** 取 effort 后缀，没有则返回空串。 */
+export function modelEffort(modelId) {
+  const m = MODEL_EFFORT_RE.exec(String(modelId || '').trim().toLowerCase());
+  return m ? m[1].toLowerCase() : '';
+}
+
+/**
+ * 同族键：家族名 + 该家族内的具体系列，而不是任意公共前缀。
+ * - `gemini-4-neon-high` → `gemini-4-neon`
+ * - `claude-opus-5-5-low` → `claude-opus`
+ * 这样 `gemini-4` / `gemini` 不会再被当成同族键，避免把任意 gemini 模型误判成同族。
+ */
+export function modelFamilyKey(modelId) {
+  const base = modelBaseId(modelId);
+  if (!base) return '';
+  const gem = /^(gemini)-(\d+)-([a-z0-9]+)(?:-|$)/.exec(base);
+  if (gem) return `${gem[1]}-${gem[2]}-${gem[3]}`;
+  const claude = /^(claude)-([a-z]+)(?:-|$)/.exec(base);
+  if (claude) return `${claude[1]}-${claude[2]}`;
+  const gpt = /^(gpt)-(\d+)(?:-|$)/.exec(base);
+  if (gpt) return `${gpt[1]}-${gpt[2]}`;
+  const oSeries = /^(o\d+)(?:-|$)/.exec(base);
+  if (oSeries) return oSeries[1];
+  return base.split('-')[0] || '';
+}
+
+/**
+ * 跨族稳定排序用的固定家族偏好：先小模型，再按体积/成本递进。
+ * 这里的顺序与 `agy models` 的输出顺序无关，只用于打平局时确定性地选一个。
+ */
+const CLI_FAMILY_PREFERENCE = Object.freeze([
+  'gemini-4-hydrogen',
+  'gemini-4-carbon',
+  'gemini-4-neon',
+  'gemini-4-argon',
+]);
+
+function modelFamilyRank(family) {
+  const idx = CLI_FAMILY_PREFERENCE.indexOf(family);
+  if (idx >= 0) return idx;
+  if (family.startsWith('gemini-')) return 50;
+  if (family.startsWith('claude-')) return 60;
+  if (family.startsWith('gpt-')) return 70;
+  if (/^o\d/.test(family)) return 80;
+  return 90;
+}
+
+/**
+ * 候选排序（纯函数，不受输入列表顺序影响）：
+ * 1. effort 档位距离（同档优先）
+ * 2. 不降档优先（同距离时升档优于降档，避免只因列表顺序把任务降档）
+ * 3. 固定家族偏好
+ * 4. effort 从低到高
+ * 5. 模型 id 字典序
+ */
+function rankCliModelCandidates(candidates, failedModel) {
+  const failedRank = EFFORT_RANK[modelEffort(failedModel)];
+  const targetRank = failedRank === undefined ? EFFORT_RANK.medium : failedRank;
+  return candidates
+    .map((id) => {
+      const family = modelFamilyKey(id);
+      const effortRank = EFFORT_RANK[modelEffort(id)];
+      const rank = effortRank === undefined ? EFFORT_RANK.medium : effortRank;
+      return {
+        id,
+        distance: Math.abs(rank - targetRank),
+        downgrade: rank < targetRank ? 1 : 0,
+        familyRank: modelFamilyRank(family),
+        effortRank: rank,
+      };
+    })
+    .sort(
+      (a, b) =>
+        a.distance - b.distance ||
+        a.downgrade - b.downgrade ||
+        a.familyRank - b.familyRank ||
+        a.effortRank - b.effortRank ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    )
+    .map((entry) => entry.id);
 }
 
 /**
  * Picks the next fallback CLI model after an `invalid model selection` error:
- * - attempt 1: first same-family model from `availableModels` not yet tried
- * - attempt 2: channel `medium` fallback (`MODEL_CATALOG.cli.medium`), or first untried non-orchestrator model
+ * - attempt 1: 精确同族（家族 + 系列一致）候选里按档位距离排第一；
+ * - attempt >= 1（无同族时）: 跨族候选按「同档优先 + 固定家族序」稳定排序取第一；
+ * - 没有可用列表时退回目录 `medium`（历史兼容）。
+ * 不接受 `per-` / `expert-` 等未验证前缀，也不把 orchestrator 当生成模型。
  */
 export function pickCliFallbackModel(failedModel, availableModels = [], triedModels = new Set(), attempt = 1) {
-  const tried = triedModels instanceof Set ? triedModels : new Set(triedModels);
-  const candidates = (Array.isArray(availableModels) ? availableModels : []).filter(
-    (m) => m && !tried.has(m) && !/^gemini-pro-orchestrator/i.test(m),
-  );
+  const tried = triedModels instanceof Set ? triedModels : new Set(triedModels || []);
+  const seen = new Set();
+  const candidates = [];
+  for (const raw of Array.isArray(availableModels) ? availableModels : []) {
+    const id = String(raw || '').trim().toLowerCase();
+    if (!id || seen.has(id) || tried.has(id)) continue;
+    if (!isKnownCliModelId(id)) continue;
+    if (/^gemini-pro-orchestrator/i.test(id)) continue;
+    seen.add(id);
+    candidates.push(id);
+  }
 
-  if (attempt === 1 && candidates.length > 0) {
-    const familyKeys = extractModelFamilyKeys(failedModel);
-    for (const key of familyKeys) {
-      const hit = candidates.find((c) => c === key || c.startsWith(`${key}-`) || c.includes(`-${key}-`));
-      if (hit) return hit;
+  const failedFamily = modelFamilyKey(failedModel);
+  if (candidates.length > 0) {
+    if (attempt === 1 && failedFamily) {
+      const sameFamily = candidates.filter((id) => modelFamilyKey(id) === failedFamily);
+      if (sameFamily.length > 0) return rankCliModelCandidates(sameFamily, failedModel)[0];
     }
+    return rankCliModelCandidates(candidates, failedModel)[0];
   }
 
   const mediumFallback = MODEL_CATALOG.cli.medium;
-  if (!tried.has(mediumFallback) && (candidates.length === 0 || candidates.includes(mediumFallback))) {
-    return mediumFallback;
-  }
-
-  if (candidates.length > 0) {
-    return candidates[0];
-  }
-
-  if (!tried.has(mediumFallback)) {
-    return mediumFallback;
-  }
+  if (!tried.has(mediumFallback)) return mediumFallback;
   return '';
 }
 
@@ -536,7 +626,8 @@ export function parseAgyModelsOutput(stdout) {
     if (!trimmed || /^fetching available models/i.test(trimmed)) continue;
     const tabIdx = trimmed.indexOf('\t');
     const id = (tabIdx >= 0 ? trimmed.slice(0, tabIdx) : trimmed.split(/\s+/)[0]).trim().toLowerCase();
-    if (/^(gemini|claude|gpt|o\d)[a-z0-9._-]*$/i.test(id) && !seen.has(id)) {
+    // 只收已验证家族；`per-` / `expert-` 等未证实条目故意丢弃（见 isKnownCliModelId 注释）。
+    if (isKnownCliModelId(id) && !seen.has(id)) {
       seen.add(id);
       ids.push(id);
     }

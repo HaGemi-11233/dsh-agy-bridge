@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { AcpClient } from '../dsh-plugin/lib/acp-driver.mjs';
 
 import {
   DEFAULT_TIMEOUT_SEC,
@@ -14,6 +17,7 @@ import {
   buildCliPermissionArgs,
   classifyTaskComplexity,
   displayNameToCliModelId,
+  mergeAcpCliFallback,
   parseAgyModelsOutput,
   parseAgyStreamJson,
   parseAvailableModelsFromError,
@@ -22,12 +26,28 @@ import {
   resolveDispatchEngine,
   resolveModel,
   resolveModelAndEffort,
+  resolvePinnableModel,
   runAgy,
   runViaCli,
   selectModelForTask,
   stripCustomAgentArgs,
 } from '../dsh-plugin/lib/agy-driver.mjs';
 import * as driver from '../dsh-plugin/lib/agy-driver.mjs';
+import { probeAgyUsage } from '../dsh-plugin/lib/usage-probe.mjs';
+
+test('failed dispatch leaves no pending or cached background usage probe', async () => {
+  const agyBin = join(tmpdir(), 'missing-agy-' + process.pid, 'offline');
+  const result = await runAgy({ engine: 'cli', task: 'offline', agyBin, model: 'gemini-3.8-flash-low' });
+  assert.equal(result.ok, false);
+  let called = false;
+  await probeAgyUsage(agyBin, {
+    runner(_bin, _args, _opts, done) {
+      called = true;
+      queueMicrotask(() => done(null, '', ''));
+    },
+  });
+  assert.equal(called, true, 'a previous probe would reuse its promise or cached result');
+});
 import {
   PIN_CACHE_LIMIT,
   clearPinnedModels,
@@ -402,6 +422,8 @@ test('runViaCli --add-dir：外部文件目录进入 argv，复杂任务选中 N
   const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-agy-adddir-'));
   const extDir = join(tmpDir, 'ext');
   const extFile = join(extDir, 'spec.md');
+  const cwd = join(tmpDir, 'workspace');
+  mkdirSync(cwd);
   mkdirSync(extDir, { recursive: true });
   writeFileSync(extFile, 'spec', 'utf8');
   const argvLog = join(tmpDir, 'argv.jsonl');
@@ -424,6 +446,7 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: cid, st
     const res = await runViaCli({
       task: '对这份规格做深度架构评审与重构方案设计',
       files: [extFile],
+      cwd,
       effort: 'high', // auto 档位必须忽略 effort
       agyBin: process.execPath,
       extraArgs: [mockScript],
@@ -634,4 +657,156 @@ test('parseAvailableModelsFromError, displayNameToCliModelId, parseAgyModelsOutp
   const cliModelsOut =
     'Fetching available models...\ngemini-4-neon-medium\tGemini 4 Neon (Medium)\nclaude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n';
   assert.deepEqual(parseAgyModelsOutput(cliModelsOut), ['gemini-4-neon-medium', 'claude-sonnet-5-5-low']);
+});
+
+// ---------------------------------------------------------------------------
+// Issue #1：请求模型 / 已确认模型 / 模型级回退 / 通道回退 分开记录
+// ---------------------------------------------------------------------------
+
+const MOCK_ACP_SERVER = fileURLToPath(new URL('./fixtures/mock-acp-server.mjs', import.meta.url));
+
+test('mergeAcpCliFallback: 双回退保留 acp 通道语义并单列模型来源', () => {
+  const merged = mergeAcpCliFallback(
+    {
+      ok: true,
+      engine: 'cli',
+      model: 'gemini-4-hydrogen-medium',
+      fallbackFrom: 'claude-opus-9-9-high',
+      requestedModel: 'claude-opus-9-9-high',
+      text: 'x',
+    },
+    { error: 'acp crashed' },
+  );
+  assert.equal(merged.fallbackFrom, 'acp', '通道回退字段保持 acp 语义');
+  assert.equal(merged.fallbackReason, 'acp crashed');
+  assert.equal(merged.modelFallbackFrom, 'claude-opus-9-9-high', '模型来源必须单列保留');
+  assert.equal(merged.requestedModel, 'claude-opus-9-9-high');
+  assert.equal(merged.model, 'gemini-4-hydrogen-medium');
+
+  const noModelFallback = mergeAcpCliFallback(
+    { ok: true, model: 'gemini-4-carbon-medium', requestedModel: 'gemini-4-carbon-medium' },
+    { error: 'x' },
+  );
+  assert.equal(noModelFallback.fallbackFrom, 'acp');
+  assert.equal(noModelFallback.modelFallbackFrom, undefined);
+});
+
+test('resolvePinnableModel: 未确认模型不参与会话锁定', () => {
+  assert.equal(resolvePinnableModel({ model: 'gemini-4-carbon-medium', modelConfirmed: true }), 'gemini-4-carbon-medium');
+  assert.equal(resolvePinnableModel({ model: 'gemini-4-carbon-medium' }), 'gemini-4-carbon-medium');
+  assert.equal(resolvePinnableModel({ model: 'gemini-4-carbon-medium', modelConfirmed: false }), '');
+  assert.equal(resolvePinnableModel({ model: '' }), '');
+});
+
+test('runAgy: ACP 失败转 CLI 且 CLI 又换模型时，双重回退字段互不覆盖', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-agy-dfb-'));
+  const mockCli = writeMockCli(
+    tmpDir,
+    'mock-double.mjs',
+    `
+const args = process.argv.slice(2);
+const model = args[args.indexOf('--model') + 1] || '';
+const avail = 'Available models:\\n  Gemini 4 Hydrogen (Medium)\\n  Gemini 4 Neon (Medium)';
+if (model === 'claude-opus-9-9-high') {
+  console.error('error: invalid model selection (--model "' + model + '"): not recognized\\n' + avail);
+  process.exit(1);
+}
+if (model === 'gemini-4-hydrogen-medium') {
+  console.log(JSON.stringify({ event: 'init', conversation_id: 'dfb-conv', init: { model, tools: [] } }));
+  console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'dfb-conv', status: 'SUCCESS', response: 'DOUBLE_OK', num_turns: 1 } }));
+  process.exit(0);
+}
+console.error('error: invalid model selection');
+process.exit(1);
+`,
+  );
+  const acp = new AcpClient({
+    agyBin: process.execPath,
+    extraArgs: [MOCK_ACP_SERVER],
+    env: { MOCK_ACP_MODE: 'crash-pre' },
+    idleTimeoutMs: 60_000,
+    requestTimeoutMs: 4_000,
+    connectTimeoutMs: 4_000,
+  });
+
+  try {
+    const res = await runAgy({
+      task: 'hello',
+      engine: 'acp',
+      acpClient: acp,
+      agyBin: process.execPath,
+      extraArgs: [mockCli],
+      model: 'claude-opus-9-9-high',
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.text, 'DOUBLE_OK');
+    assert.equal(res.fallbackFrom, 'acp', '通道回退仍标记 acp');
+    assert.equal(res.modelFallbackFrom, 'claude-opus-9-9-high', 'CLI 的模型级回退不得被 acp 覆盖');
+    assert.equal(res.requestedModel, 'claude-opus-9-9-high');
+    assert.equal(res.model, 'gemini-4-hydrogen-medium');
+  } finally {
+    await acp.dispose();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runAgy: ACP 成功只锁定协议已确认的模型', async () => {
+  clearPinnedModels();
+  const acp = new AcpClient({
+    agyBin: process.execPath,
+    extraArgs: [MOCK_ACP_SERVER],
+    env: { MOCK_ACP_MODE: 'normal' },
+    idleTimeoutMs: 60_000,
+    requestTimeoutMs: 4_000,
+    connectTimeoutMs: 4_000,
+  });
+  try {
+    const res = await runAgy({
+      task: 'pin me',
+      engine: 'acp',
+      acpClient: acp,
+      agyBin: process.execPath,
+      model: 'mock-model-b',
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.model, 'mock-model-b');
+    assert.equal(res.modelConfirmed, true);
+    const pin = getPinnedModel(res.conversationId);
+    assert.equal(pin?.model, 'mock-model-b', '确认过的模型应参与会话锁定');
+  } finally {
+    await acp.dispose();
+    clearPinnedModels();
+  }
+});
+
+test('runAgy: 模型未知且切换失败时不写会话锁定', async () => {
+  clearPinnedModels();
+  const acp = new AcpClient({
+    agyBin: process.execPath,
+    extraArgs: [MOCK_ACP_SERVER],
+    env: {
+      MOCK_ACP_MODE: 'normal',
+      MOCK_ACP_CURRENT_MODEL: '',
+      MOCK_ACP_SET_MODEL_ERROR: 'no such model',
+    },
+    idleTimeoutMs: 60_000,
+    requestTimeoutMs: 4_000,
+    connectTimeoutMs: 4_000,
+  });
+  try {
+    const res = await runAgy({
+      task: 'unknown model',
+      engine: 'acp',
+      acpClient: acp,
+      agyBin: process.execPath,
+      model: 'mock-model-b',
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.model, '', '未知模型不得回填请求值');
+    assert.equal(res.modelConfirmed, false);
+    assert.equal(getPinnedModel(res.conversationId), null, '未确认模型不得被锁定');
+  } finally {
+    await acp.dispose();
+    clearPinnedModels();
+  }
 });

@@ -252,6 +252,13 @@ export function summarizeBridgeAudit({
       retriedCount,
       retryRecoveredCount,
       acpFallbackCount: agyRuns.filter((event) => String(event.fallbackFrom || '') === 'acp').length,
+      // Issue #1：通道回退与模型级回退分开计数，双回退会同时计入两者。
+      modelFallbackCount: agyRuns.filter((event) => {
+        if (String(event.modelFallbackFrom || '').trim()) return true;
+        const from = String(event.fallbackFrom || '').trim();
+        return Boolean(from) && from !== 'acp';
+      }).length,
+      modelSwitchFailedCount: agyRuns.filter((event) => event.modelSwitchFailed === true).length,
       quotaDowngradedCount: agyRuns.filter((event) => event.quotaDowngraded === true).length,
       budgetHintFiredCount: events.filter(
         (event) => event.type === 'agy_run_budget_hint' || event.budgetHintFired === true,
@@ -300,6 +307,12 @@ export function formatBridgeStatsLine(stats) {
     `重试挽回 ${agyRun.retryRecoveredCount}`,
     `dsh_exec/agy_run ${delegation.execToAgyRatio}`,
   ];
+  // 零值不出现：保持旧摘要文本对既有断言/人读都稳定。
+  if (Number(agyRun.acpFallbackCount) > 0) parts.push(`ACP 回退 ${agyRun.acpFallbackCount}`);
+  if (Number(agyRun.modelFallbackCount) > 0) parts.push(`模型回退 ${agyRun.modelFallbackCount}`);
+  if (Number(agyRun.modelSwitchFailedCount) > 0) {
+    parts.push(`模型切换失败 ${agyRun.modelSwitchFailedCount}`);
+  }
   if (fd && (fd.dshSessionCount > 0 || fd.dshWaitCount > 0)) {
     parts.push(
       `正向委派 ${fd.dshSessionCount} 会话/${fd.dshWaitCount} 等待（完工 ${fd.completedCount}）`,

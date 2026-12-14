@@ -260,3 +260,65 @@ test('t18-7 正向委派 create_dsh_session 与 dsh_wait 聚合统计', () => {
     },
   );
 });
+
+test('t18-9 模型回退 / 切换失败分开计数，且与 ACP 通道回退不混用', () => {
+  return withAuditFile(
+    [
+      // 纯模型回退（CLI 内部换模型）
+      at(-1 * HOUR, {
+        type: 'agy_run',
+        ok: true,
+        code: 'OK',
+        model: 'gemini-4-hydrogen-medium',
+        requestedModel: 'claude-opus-9-9-high',
+        modelFallbackFrom: 'claude-opus-9-9-high',
+        fallbackFrom: 'claude-opus-9-9-high',
+        modelConfirmed: true,
+      }),
+      // 双重回退：通道回退 + 模型回退，两者都算
+      at(-2 * HOUR, {
+        type: 'agy_run',
+        ok: true,
+        code: 'OK',
+        model: 'gemini-4-hydrogen-medium',
+        requestedModel: 'gemini-4-neon-high',
+        modelFallbackFrom: 'gemini-4-neon-high',
+        fallbackFrom: 'acp',
+        modelConfirmed: true,
+      }),
+      // 仅 ACP 切换失败（仍成功），不产生模型回退
+      at(-3 * HOUR, {
+        type: 'agy_run',
+        ok: true,
+        code: 'OK',
+        model: 'gemini-4-carbon-medium',
+        requestedModel: 'gemini-4-neon-high',
+        modelSwitchFailed: true,
+        modelSwitchFailureKind: 'timeout',
+        fallbackFrom: '',
+        modelConfirmed: true,
+      }),
+      // 旧记录：只有 fallbackFrom 模型 id
+      at(-4 * HOUR, {
+        type: 'agy_run',
+        ok: true,
+        code: 'OK',
+        model: 'gemini-4-hydrogen-medium',
+        fallbackFrom: 'gemini-4-carbon-medium',
+      }),
+      // 无任何回退
+      at(-5 * HOUR, { type: 'agy_run', ok: true, code: 'OK', model: 'gemini-4-carbon-medium' }),
+    ],
+    ({ auditFile }) => {
+      const stats = summarizeBridgeAudit({ auditFile, windowMs: 24 * HOUR, now: NOW });
+      assert.equal(stats.agyRun.acpFallbackCount, 1, 'ACP 通道回退只数 fallbackFrom==="acp"');
+      assert.equal(stats.agyRun.modelFallbackCount, 3, '模型级回退含旧字段兼容路径');
+      assert.equal(stats.agyRun.modelSwitchFailedCount, 1);
+
+      const line = formatBridgeStatsLine(stats);
+      assert.match(line, /ACP 回退 1/);
+      assert.match(line, /模型回退 3/);
+      assert.match(line, /模型切换失败 1/);
+    },
+  );
+});
