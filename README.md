@@ -1,6 +1,6 @@
 # DSH-AGY-Bridge
 
-[先导片](https://www.bilibili.com/video/BV1efCBzbEqP) · 正式宣传片（待发布）
+[先导片](https://www.bilibili.com/video/BV1efCBzbEqP) · 正式宣传片(https://www.bilibili.com/video/BV1ZfC9zCE2J)
 <!-- EP1_VIDEO_URL 发布后将上方占位文字换成 [正式宣传片](视频链接) -->
 
 **让 Gemini 拿主意，让 DeepSeek 干粗活。两边都能发起。**
