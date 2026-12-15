@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { join } from 'node:path';
@@ -156,6 +156,137 @@ test('切换 conversationId 时自动重置轮次计数，不跨会话串扰', (
     assertProtoJsonCompatible(fresh.json, fresh.stdout);
     assert.equal(fresh.json.decision, 'allow', fresh.stdout);
     assert.doesNotMatch(fresh.json.reason, /预算前置交接/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PreToolUse: dsh_wait 写入共享绝对 cacheDeadlineAt 状态（args > env > TTL clamp）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 't1-hook-deadline-'));
+  const statePath = join(dir, 'wait-deadline-state.json');
+  try {
+    const baseEnv = {
+      DSH_BRIDGE_HOOK_BUDGET: 'off',
+      DSH_BRIDGE_HOOK_WAIT_CONTINUE: 'on',
+      DSH_BRIDGE_WAIT_DEADLINE_STATE_FILE: statePath,
+      DSH_BRIDGE_CACHE_DEADLINE_AT: '',
+    };
+
+    // 1) 显式 args.cacheDeadlineAt 优先于环境变量与 TTL
+    const explicitCall = {
+      conversationId: 'agy-conv-t1',
+      toolCall: {
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'dsh-agy-bridge_dsh',
+          ToolName: 'dsh_wait',
+          Arguments: { sessionId: 's1', cacheDeadlineAt: 1800000000000 },
+        },
+      },
+    };
+    const explicit = runHook(explicitCall, {
+      ...baseEnv,
+      DSH_BRIDGE_CACHE_DEADLINE_AT: '1700000000000',
+      DSH_BRIDGE_CACHE_TTL_SEC: '60',
+    });
+    assert.equal(explicit.code, 0, explicit.stderr);
+    assertProtoJsonCompatible(explicit.json, explicit.stdout);
+    assert.equal(explicit.json.decision, 'allow', explicit.stdout);
+    const explicitWaitId = explicit.json.overwrite?.Arguments?.waitId;
+    assert.match(explicitWaitId, /^wrc_/);
+    let state = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.equal(state[explicitWaitId].cacheDeadlineAt, 1800000000000);
+    assert.equal(state[explicitWaitId].toolName, 'dsh_wait');
+    assert.equal(typeof state[explicitWaitId].startedAt, 'number');
+
+    // 2) 环境变量 DSH_BRIDGE_CACHE_DEADLINE_AT 次之
+    const fromEnv = runHook(lazy('dsh-agy-bridge_dsh', 'dsh_wait'), {
+      ...baseEnv,
+      DSH_BRIDGE_CACHE_DEADLINE_AT: '1700000000000',
+      DSH_BRIDGE_CACHE_TTL_SEC: '60',
+    });
+    assert.equal(fromEnv.code, 0, fromEnv.stderr);
+    const envWaitId = fromEnv.json.overwrite?.Arguments?.waitId;
+    assert.match(envWaitId, /^wrc_/);
+    state = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.equal(state[envWaitId].cacheDeadlineAt, 1700000000000);
+
+    // 3) 缺省 TTL：来自 now + clamp(DSH_BRIDGE_CACHE_TTL_SEC, 30..600)，并扣除调度余量后的绝对时间
+    const before = Date.now();
+    const fromTtl = runHook(lazy('dsh-agy-bridge_dsh', 'dsh_wait'), {
+      ...baseEnv,
+      DSH_BRIDGE_CACHE_TTL_SEC: '5',
+    });
+    const after = Date.now();
+    assert.equal(fromTtl.code, 0, fromTtl.stderr);
+    const ttlWaitId = fromTtl.json.overwrite?.Arguments?.waitId;
+    assert.match(ttlWaitId, /^wrc_/);
+    state = JSON.parse(readFileSync(statePath, 'utf8'));
+    const ttlDeadline = state[ttlWaitId].cacheDeadlineAt;
+    assert.ok(
+      ttlDeadline >= before + 30_000 && ttlDeadline <= after + 30_000,
+      `expected clamped TTL deadline around +30s, got ${ttlDeadline} (before=${before}, after=${after})`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PreToolUse: dsh_create_session(waitTimeoutSec>0) 保持 ask，仅附加 overwrite 并写共享截止状态', () => {
+  const dir = mkdtempSync(join(tmpdir(), 't1-hook-create-deadline-'));
+  const statePath = join(dir, 'wait-deadline-state.json');
+  try {
+    const env = {
+      DSH_BRIDGE_HOOK_BUDGET: 'off',
+      DSH_BRIDGE_HOOK_WAIT_CONTINUE: 'on',
+      DSH_BRIDGE_WAIT_DEADLINE_STATE_FILE: statePath,
+      DSH_BRIDGE_CACHE_DEADLINE_AT: '',
+      DSH_BRIDGE_CACHE_TTL_SEC: '60',
+    };
+    const input = {
+      conversationId: 'agy-conv-t1',
+      toolCall: {
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'dsh-agy-bridge_dsh',
+          ToolName: 'dsh_create_session',
+          Arguments: { cwd: '/tmp/x', prompt: 'go', waitTimeoutSec: 30 },
+        },
+      },
+    };
+    const before = Date.now();
+    const r = runHook(input, env);
+    const after = Date.now();
+    assert.equal(r.code, 0, r.stderr);
+    assertProtoJsonCompatible(r.json, r.stdout);
+    assert.equal(r.json.decision, 'ask', r.stdout);
+    const waitId = r.json.overwrite?.Arguments?.waitId;
+    assert.match(waitId, /^wrc_/);
+    const state = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.equal(state[waitId].toolName, 'dsh_create_session');
+    assert.ok(
+      state[waitId].cacheDeadlineAt >= before + 60_000 &&
+        state[waitId].cacheDeadlineAt <= after + 60_000,
+      `expected shared cacheDeadlineAt around +60s, got ${state[waitId].cacheDeadlineAt}`,
+    );
+
+    // waitTimeoutSec<=0 时保持严格最小 ask 回包（无 overwrite，不写截止状态）
+    const zeroWait = runHook(
+      {
+        conversationId: 'agy-conv-t1',
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: 'dsh-agy-bridge_dsh',
+            ToolName: 'dsh_create_session',
+            Arguments: { cwd: '/tmp/x', prompt: 'go', waitTimeoutSec: 0 },
+          },
+        },
+      },
+      env,
+    );
+    assert.equal(zeroWait.code, 0, zeroWait.stderr);
+    assert.deepEqual(zeroWait.json, { decision: 'ask' });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

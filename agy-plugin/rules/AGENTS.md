@@ -26,7 +26,7 @@
 1. **双向分工与叙事归属**：AGY 负责方案、拆解、审计与产品/架构/README 文案；DSH 负责写码、机械改文件、批量脚本与免费联网取证（`web-search`/`web-fetch`）。
 2. **代码交接判定式**：仅同时满足 **`≤150 行` 且 `≤3 文件` 且 `不含新增模块`** 才在 AGY 直接改；否则出只读修改计划/分块契约交 DSH 实施。Carbon（audit 档）仅限只读，紧急热修上限 `≤30 行` 且打包成单脚本走 `dsh_exec`。
 3. **派发给 DSH 的 Prompt 纪律**：强制附加「**写完即停、禁止多轮静态通读自检、禁止调用 `ask_user_question`（遇范围冲突或歧义直接书面汇报并结束回合交由主控裁决）**」；编译/单测/构建验收一律交宿主 `dsh_exec`，不要让 DSH 在无编译器沙箱内反复通读耗尽等待预算。
-4. **多独立目标强制分块与严禁子智能体**：含 ≥2 个互不重叠文件域且串行预计 >4 分钟的任务，**禁止塞进单个 DSH 会话**，亦**严禁自行派生 sub-agent**（4x 计费）；先用 `bridge_plan_chunks` 校验分块契约（`chunkId`/`ownedFiles`/`readOnlyRefs`/`verifyCmd`/`dependsOn`）并排波次，并发 ≤3 个 DSH 会话。
+4. **多独立目标强制分块与严禁子智能体**：含 ≥2 个互不重叠文件域且串行预计 >4 分钟的任务，**禁止塞进单个 DSH 会话**，亦**严禁自行派生 sub-agent**（4x 计费）；先用 `bridge_plan_chunks` 校验分块契约（`chunkId`/`ownedFiles`/`readOnlyRefs`/`verifyCmd`/`dependsOn`）并排波次，并发 ≤3 个 DSH 会话；**面对 ≥2 个独立、无写冲突的工作包，默认按波次并发派发（单波 ≤3 路）+ `dsh_wait({ targets: [...] })` 批量回收**，避免惯性串行单派。
 5. **复杂写入/多步命令单文件打包**：严禁逐条转发琐碎 `dsh_exec`（每次均吃全量上下文与 Stage 2）；合并为单脚本（`.mjs`/`.ps1`/`.sh`）走 `dsh_exec({ file, args, cwd })`。注意 `file` 必须传**绝对路径**，且参数禁止含 `.dsh` 等凭据目录。
 6. **跨仓盲搜上限**：查 DSH 宿主根因最多 2 轮 `batch_search`（排除 `backups/`、`payloads/`、`android/`），未命中立即改用 `dsh_ask`。
 7. **轮次、上下文与换仓红线（先到者触发）**：
@@ -55,7 +55,7 @@
 `dsh_context` 只用来取增量正文：回包出现 `unchanged: true` 说明没有新活动，立即转 `dsh_wait`，不得原地换个体位重试。
 
 - **短任务等待（W1a）**：≤150s 可直接在 `dsh_create_session` 传 `waitTimeoutSec` + 唯一 `requestId`；返回 `waitCompleted: true` 或 `receiptStatus === 'completed'` 后**禁止**再重复调用 `dsh_wait`。
-- **自动无思考续等（W1b）**：`PostToolUse(dsh_wait)` 仅对 `receiptStatus === 'still_running_budget'` 自动续等并合并结果（`overwriteResult`），其余状态直接透传；一键退回开关 `DSH_BRIDGE_HOOK_WAIT_CONTINUE=off`（也支持 `0/false/no/disabled`）。
+- **自动无思考续等（W1b）**：`PostToolUse(dsh_wait)` 仅对 `receiptStatus === 'still_running_budget'` 自动续等并合并结果（`overwriteResult`），其余状态直接透传；现已同时支持 `dsh_create_session(waitTimeoutSec)` 续等、共享绝对 `cacheDeadlineAt`（不击穿 5 分钟缓存窗口）以及用户 Steer 中断秒停；一键退回开关 `DSH_BRIDGE_HOOK_WAIT_CONTINUE=off`（也支持 `0/false/no/disabled`）。
 
 **优先增量游标与摘要**：`dsh_context({ sessionId, sinceSeq })` 只取新增正文；单条回包过大时传 `maxMessageChars`
 取摘要（附 `truncated` / `originalChars`），确需全文再显式 `full: true` 展开。`dsh_wait` 可加 `waitMode: 'turn_end'`

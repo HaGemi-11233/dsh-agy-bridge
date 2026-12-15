@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   buildWaitIdOverwrite,
+  handlePreToolUse,
   isWaitContinueHookEnabled,
   matchDshTool,
 } from '../agy-plugin/bin/hook-pre-tool-use.mjs';
@@ -1148,10 +1149,12 @@ test('wait-continue config defaults and bounds are clamped', () => {
   assert.deepEqual(defaults, {
     enabled: true,
     maxContinues: 3,
-    sliceSec: 45,
+    sliceSec: 20,
     deadlineSec: 150,
     marginSec: 10,
     receiptTimeoutMs: 3000,
+    defaultCacheTtlSec: 270,
+    steerCheckEnabled: true,
   });
   const clampedHigh = readWaitContinueConfig({
     DSH_BRIDGE_HOOK_WAIT_MAX_CONTINUES: '999',
@@ -1159,24 +1162,332 @@ test('wait-continue config defaults and bounds are clamped', () => {
     DSH_BRIDGE_HOOK_WAIT_DEADLINE_SEC: '999',
     DSH_BRIDGE_HOOK_WAIT_MARGIN_SEC: '999',
     DSH_BRIDGE_HOOK_WAIT_RECEIPT_TIMEOUT_MS: '999999',
+    DSH_BRIDGE_CACHE_TTL_SEC: '9999',
   });
   assert.equal(clampedHigh.maxContinues, 10);
   assert.equal(clampedHigh.sliceSec, 120);
   assert.equal(clampedHigh.deadlineSec, 170);
   assert.equal(clampedHigh.marginSec, 600);
   assert.equal(clampedHigh.receiptTimeoutMs, 60000);
+  assert.equal(clampedHigh.defaultCacheTtlSec, 600);
   const clampedLow = readWaitContinueConfig({
     DSH_BRIDGE_HOOK_WAIT_MAX_CONTINUES: '0',
     DSH_BRIDGE_HOOK_WAIT_SLICE_SEC: '-5',
     DSH_BRIDGE_HOOK_WAIT_DEADLINE_SEC: '1',
     DSH_BRIDGE_HOOK_WAIT_RECEIPT_TIMEOUT_MS: '1',
+    DSH_BRIDGE_CACHE_TTL_SEC: '1',
   });
   assert.equal(clampedLow.maxContinues, 1);
   assert.equal(clampedLow.sliceSec, 1);
   assert.equal(clampedLow.deadlineSec, 5);
   assert.equal(clampedLow.marginSec, 10);
   assert.equal(clampedLow.receiptTimeoutMs, 10);
+  assert.equal(clampedLow.defaultCacheTtlSec, 30);
   assert.equal(readWaitContinueConfig({ DSH_BRIDGE_HOOK_WAIT_CONTINUE: 'off' }).enabled, false);
+  assert.equal(readWaitContinueConfig({}).steerCheckEnabled, true);
+  for (const value of ['off', '0', 'false', 'no', 'disabled']) {
+    assert.equal(
+      readWaitContinueConfig({ DSH_BRIDGE_HOOK_STEER_CHECK: value }).steerCheckEnabled,
+      false,
+      value,
+    );
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 6b. Unified absolute cacheDeadlineAt + dsh_create_session + steer
+ * ------------------------------------------------------------------ */
+
+test('cacheDeadlineAt 硬截断：即使 deadlineSec=150 也在共享绝对截止时间提前停止并标 cache_deadline', async (t) => {
+  const bridge = await createMockBridge(t);
+  const waitId = 'wrc_cache_deadline_state';
+  const sessionId = 'session-cache';
+  const start = 1_700_000_000_000;
+  let clock = start;
+
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-wait-deadline-'));
+  const statePath = path.join(stateDir, 'wait-deadline-state.json');
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+
+  const pre = handlePreToolUse(
+    {
+      conversationId: 'conv-cache',
+      toolCall: singleWaitToolCall(waitId, { sessionId }),
+    },
+    {
+      DSH_BRIDGE_HOOK_BUDGET: 'off',
+      DSH_BRIDGE_CACHE_TTL_SEC: '40',
+    },
+    { waitDeadlineStatePath: statePath, now: () => start },
+  );
+  assert.equal(pre.decision, 'allow');
+  const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  assert.equal(state[waitId].toolName, 'dsh_wait');
+  assert.equal(state[waitId].cacheDeadlineAt, start + 40_000);
+  assert.equal(state[waitId].startedAt, start);
+
+  bridge.record(waitId, 'wait', {
+    ok: true,
+    sessionId,
+    status: 'running',
+    running: true,
+    replyReceived: false,
+    timedOut: true,
+    stalled: false,
+    messages: [{ seq: 1, role: 'assistant', text: 'part 1' }],
+    lastSeq: 1,
+  });
+  let round = 0;
+  const advance = (ms) => () => {
+    clock += ms;
+    round += 1;
+    return {
+      ok: true,
+      sessionId,
+      status: 'running',
+      running: true,
+      replyReceived: false,
+      timedOut: true,
+      stalled: false,
+      messages: [{ seq: round + 1, role: 'assistant', text: `part ${round + 1}` }],
+      lastSeq: round + 1,
+    };
+  };
+  bridge.scriptWait(waitId, advance(20_000), advance(20_000));
+
+  const result = await runPostToolUse(
+    { toolCall: singleWaitToolCall(waitId, { sessionId }) },
+    {
+      env: {
+        ...bridge.baseEnv,
+        DSH_BRIDGE_WAIT_DEADLINE_STATE_FILE: statePath,
+        DSH_BRIDGE_HOOK_WAIT_DEADLINE_SEC: '150',
+        DSH_BRIDGE_HOOK_WAIT_MARGIN_SEC: '0',
+        DSH_BRIDGE_HOOK_WAIT_SLICE_SEC: '20',
+        DSH_BRIDGE_HOOK_WAIT_MAX_CONTINUES: '10',
+      },
+      now: () => clock,
+    },
+  );
+  assert.equal(typeof result.overwriteResult, 'string');
+  const payload = JSON.parse(result.overwriteResult);
+  assert.equal(payload.hookContinued, true);
+  assert.equal(payload.receiptStatus, 'still_running_budget');
+  assert.equal(payload._hookContinue?.stoppedReason, 'cache_deadline');
+  assert.equal(payload._hookContinue?.cacheDeadlineAt, start + 40_000);
+  assert.deepEqual(payload.messages.map((message) => message.seq), [1, 2, 3]);
+
+  const waits = bridge.waitRequests();
+  assert.equal(waits.length, 2, 'must stop at cacheDeadlineAt instead of deadlineSec=150');
+  assert.equal(waits[0].body.timeoutSec, 20);
+  assert.equal(waits[1].body.timeoutSec, 20);
+});
+
+test('PostToolUse: dsh_create_session(waitTimeoutSec) 的 still_running_budget 走 /bridge/wait 续等且不重创会话', async (t) => {
+  const bridge = await createMockBridge(t);
+  const waitId = 'wrc_create_session_continue';
+  const sessionId = 'session-created-1';
+
+  bridge.record(waitId, 'wait', {
+    ok: true,
+    sessionId,
+    status: 'running',
+    running: true,
+    replyReceived: false,
+    timedOut: true,
+    stalled: false,
+    messages: [{ seq: 1, role: 'assistant', text: 'created part 1' }],
+    lastSeq: 1,
+  });
+  bridge.scriptWait(waitId, {
+    ok: true,
+    sessionId,
+    status: 'completed',
+    running: false,
+    replyReceived: true,
+    timedOut: false,
+    stalled: false,
+    messages: [{ seq: 2, role: 'assistant', text: 'created part 2' }],
+    lastSeq: 2,
+  });
+
+  const toolCall = {
+    name: 'call_mcp_tool',
+    args: {
+      ServerName: 'dsh-agy-bridge_dsh',
+      ToolName: 'dsh_create_session',
+      Arguments: {
+        cwd: '/tmp/work',
+        prompt: 'do the work',
+        waitTimeoutSec: 30,
+        waitId,
+      },
+    },
+  };
+  const result = await runPostToolUse(
+    { toolCall },
+    {
+      env: {
+        ...bridge.baseEnv,
+        DSH_BRIDGE_HOOK_WAIT_SLICE_SEC: '5',
+        DSH_BRIDGE_HOOK_WAIT_MAX_CONTINUES: '2',
+      },
+    },
+  );
+  assert.equal(typeof result.overwriteResult, 'string');
+  const payload = JSON.parse(result.overwriteResult);
+  assert.equal(payload.waitId, waitId);
+  assert.equal(payload.hookContinued, true);
+  assert.equal(payload.receiptStatus, 'completed');
+  assert.deepEqual(payload.messages.map((message) => message.seq), [1, 2]);
+
+  const waits = bridge.waitRequests();
+  assert.equal(waits.length, 1);
+  assert.equal(waits[0].path, '/bridge/wait');
+  assert.equal(waits[0].body.waitId, waitId);
+  assert.equal(waits[0].body.sessionId, sessionId);
+  assert.equal(waits[0].body.sinceSeq, 1);
+  assert.equal(waits[0].body.timeoutSec, 5);
+  assert.equal(waits[0].body.prompt, undefined);
+  assert.equal(waits[0].body.cwd, undefined);
+  assert.equal(waits[0].body.waitTimeoutSec, undefined);
+  assert.ok(
+    bridge.requests.every(
+      (request) => request.path !== '/bridge/session/create' && request.path !== '/bridge/create-session',
+    ),
+    'must never create the session twice',
+  );
+
+  assert.equal(
+    matchWaitTool({
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'dsh-agy-bridge_dsh',
+        ToolName: 'dsh_create_session',
+        Arguments: { waitTimeoutSec: 30, waitId: 'wrc_x' },
+      },
+    })?.tool,
+    'dsh_create_session',
+  );
+  assert.equal(
+    matchWaitTool({
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'dsh-agy-bridge_dsh',
+        ToolName: 'dsh_create_session',
+        Arguments: { waitTimeoutSec: 0, waitId: 'wrc_x' },
+      },
+    }),
+    null,
+  );
+  assert.equal(
+    matchWaitTool({
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'dsh-agy-bridge_dsh',
+        ToolName: 'dsh_create_session',
+        Arguments: { waitTimeoutSec: 30 },
+      },
+    }),
+    null,
+  );
+});
+
+test('PostToolUse: 注入的 checkSteerInterrupt 回调检测到中断后立即中止续等并标 user_steer_interrupt', async (t) => {
+  const bridge = await createMockBridge(t);
+  const waitId = 'wrc_steer_callback';
+  const sessionId = 'session-steer-callback';
+  const running = (seq) => ({
+    ok: true,
+    sessionId,
+    status: 'running',
+    running: true,
+    replyReceived: false,
+    timedOut: true,
+    stalled: false,
+    messages: [{ seq, role: 'assistant', text: `steer part ${seq}` }],
+    lastSeq: seq,
+  });
+
+  bridge.record(waitId, 'wait', running(1));
+  bridge.scriptWait(waitId, running(2), running(3));
+  let checks = 0;
+  const result = await runPostToolUse(
+    { toolCall: singleWaitToolCall(waitId, { sessionId }) },
+    {
+      env: {
+        ...bridge.baseEnv,
+        DSH_BRIDGE_HOOK_WAIT_DEADLINE_SEC: '150',
+        DSH_BRIDGE_HOOK_WAIT_MARGIN_SEC: '0',
+        DSH_BRIDGE_HOOK_WAIT_SLICE_SEC: '5',
+        DSH_BRIDGE_HOOK_WAIT_MAX_CONTINUES: '5',
+      },
+      checkSteerInterrupt: () => {
+        checks += 1;
+        return checks >= 2;
+      },
+    },
+  );
+  assert.equal(typeof result.overwriteResult, 'string');
+  const payload = JSON.parse(result.overwriteResult);
+  assert.equal(payload.hookContinued, true);
+  assert.equal(payload._hookContinue?.stoppedReason, 'user_steer_interrupt');
+  assert.equal(bridge.waitRequests().length, 1, 'must stop before the next slice');
+  assert.equal(checks, 2);
+  assert.deepEqual(payload.messages.map((message) => message.seq), [1, 2]);
+});
+
+test('PostToolUse: 用户 steer 标志文件（未消费且时间戳>=startedAt）同样中止续等', async (t) => {
+  const bridge = await createMockBridge(t);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-steer-signal-'));
+  const signalFile = path.join(dir, 'steer-interrupt.json');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const waitId = 'wrc_steer_file';
+  const sessionId = 'session-steer-file';
+  const start = 1_700_000_000_000;
+  let clock = start;
+  const running = (seq) => ({
+    ok: true,
+    sessionId,
+    status: 'running',
+    running: true,
+    replyReceived: false,
+    timedOut: true,
+    stalled: false,
+    messages: [{ seq, role: 'assistant', text: `file part ${seq}` }],
+    lastSeq: seq,
+  });
+
+  bridge.record(waitId, 'wait', running(1));
+  let round = 0;
+  bridge.scriptWait(waitId, () => {
+    round += 1;
+    clock += 1000;
+    fs.writeFileSync(signalFile, JSON.stringify({ timestamp: clock, consumed: false }));
+    return running(round + 1);
+  });
+
+  const result = await runPostToolUse(
+    { toolCall: singleWaitToolCall(waitId, { sessionId }) },
+    {
+      env: {
+        ...bridge.baseEnv,
+        DSH_BRIDGE_STEER_SIGNAL_FILE: signalFile,
+        DSH_BRIDGE_HOOK_WAIT_DEADLINE_SEC: '150',
+        DSH_BRIDGE_HOOK_WAIT_MARGIN_SEC: '0',
+        DSH_BRIDGE_HOOK_WAIT_SLICE_SEC: '5',
+        DSH_BRIDGE_HOOK_WAIT_MAX_CONTINUES: '5',
+      },
+      now: () => clock,
+    },
+  );
+  assert.equal(typeof result.overwriteResult, 'string');
+  const payload = JSON.parse(result.overwriteResult);
+  assert.equal(payload.hookContinued, true);
+  assert.equal(payload._hookContinue?.stoppedReason, 'user_steer_interrupt');
+  assert.equal(bridge.waitRequests().length, 1);
+  assert.deepEqual(payload.messages.map((message) => message.seq), [1, 2]);
 });
 
 /* ------------------------------------------------------------------ *

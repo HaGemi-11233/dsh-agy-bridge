@@ -23,7 +23,7 @@
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { evaluateReadFileGuard, hashFilePath, recordReadGuardMetric } from './read-guard.mjs';
@@ -123,7 +123,7 @@ function generateWaitId() {
  */
 export function buildWaitIdOverwrite(toolCall, matched, env = process.env, makeWaitId = generateWaitId) {
   if (!isWaitContinueHookEnabled(env)) return null;
-  if (!matched || matched.tool !== 'dsh_wait') return null;
+  if (!matched || !isWaitDeadlineCandidate(toolCall, matched)) return null;
   if (!toolCall || typeof toolCall !== 'object') return null;
 
   const args = toolCall.args && typeof toolCall.args === 'object' && !Array.isArray(toolCall.args)
@@ -144,6 +144,187 @@ export function buildWaitIdOverwrite(toolCall, matched, env = process.env, makeW
 
   if (isNonEmptyString(args.waitId)) return null;
   return { waitId: nextWaitId };
+}
+
+/* ------------------------------------------------------------------ *
+ * A3. 统一绝对 cacheDeadlineAt（W1b+）
+ * ------------------------------------------------------------------ */
+
+export const WAIT_DEADLINE_DEFAULTS = Object.freeze({
+  defaultCacheTtlSec: 270,
+  minCacheTtlSec: 30,
+  maxCacheTtlSec: 600,
+  stateFileName: 'wait-deadline-state.json',
+});
+
+function clampNumber(raw, fallback, min, max, integer = false) {
+  if (raw === undefined || raw === null) return fallback;
+  const text = String(raw).trim();
+  if (text === '') return fallback;
+  let numeric = Number(text);
+  if (!Number.isFinite(numeric)) return fallback;
+  if (integer) numeric = Math.floor(numeric);
+  return Math.min(max, Math.max(min, numeric));
+}
+
+function toEpochMs(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric <= 0) return null;
+  return Math.floor(numeric);
+}
+
+/** 读取 toolCall 的有效参数（Lazy 取内层 Arguments/arguments，Direct 取顶层 args）。 */
+function effectiveWaitArgs(toolCall, matched) {
+  const args =
+    toolCall && typeof toolCall === 'object' && toolCall.args && typeof toolCall.args === 'object' && !Array.isArray(toolCall.args)
+      ? toolCall.args
+      : {};
+  if (matched && matched.form === 'lazy') {
+    const hasOwn = (key) => Object.prototype.hasOwnProperty.call(args, key);
+    const argKey = hasOwn('Arguments') ? 'Arguments' : hasOwn('arguments') ? 'arguments' : 'Arguments';
+    const inner = args[argKey] && typeof args[argKey] === 'object' && !Array.isArray(args[argKey]) ? args[argKey] : {};
+    return { outer: args, inner, argKey };
+  }
+  return { outer: args, inner: args, argKey: null };
+}
+
+function hasPositiveWaitTimeout(toolCall, matched) {
+  const { inner, outer } = effectiveWaitArgs(toolCall, matched);
+  const raw = inner.waitTimeoutSec !== undefined ? inner.waitTimeoutSec : outer.waitTimeoutSec;
+  const numeric = Number(raw);
+  return Number.isFinite(numeric) && numeric > 0;
+}
+
+/**
+ * 识别本桥 dsh_create_session（安全判定仍为 ask，仅用于 waitTimeoutSec>0 的等待截止状态与 waitId 注入）。
+ */
+export function matchCreateSessionWaitTool(toolCall) {
+  if (!toolCall || typeof toolCall !== 'object') return null;
+  const rawName = String(toolCall.name || '').trim();
+  const args = toolCall.args && typeof toolCall.args === 'object' ? toolCall.args : {};
+
+  const serverArg = String(args.ServerName ?? args.serverName ?? '').trim();
+  const toolArg = String(args.ToolName ?? args.toolName ?? '').trim();
+  if (
+    ['call_mcp_tool', 'mcp_tool', 'mcp'].includes(rawName) &&
+    ALLOWED_SERVERS.has(serverArg) &&
+    toolArg === 'dsh_create_session'
+  ) {
+    return { server: serverArg, tool: 'dsh_create_session', form: 'lazy' };
+  }
+
+  const match = /^(?:mcp_+)?(dsh-agy-bridge_dsh|dsh-bridge_dsh|dsh)(?:__|[_:/])([a-z][a-z0-9_]*)$/i.exec(rawName);
+  if (match && match[2].toLowerCase() === 'dsh_create_session') {
+    return { server: match[1], tool: 'dsh_create_session', form: 'direct' };
+  }
+  return null;
+}
+
+/** dsh_wait 始终需要 waitId/截止状态；dsh_create_session 仅 waitTimeoutSec>0 时需要。 */
+export function isWaitDeadlineCandidate(toolCall, matched) {
+  if (!matched || typeof matched !== 'object') return false;
+  if (matched.tool === 'dsh_wait') return true;
+  if (matched.tool === 'dsh_create_session') return hasPositiveWaitTimeout(toolCall, matched);
+  return false;
+}
+
+export function readCacheTtlSec(env = process.env) {
+  return clampNumber(
+    env && env.DSH_BRIDGE_CACHE_TTL_SEC,
+    WAIT_DEADLINE_DEFAULTS.defaultCacheTtlSec,
+    WAIT_DEADLINE_DEFAULTS.minCacheTtlSec,
+    WAIT_DEADLINE_DEFAULTS.maxCacheTtlSec,
+    true,
+  );
+}
+
+/**
+ * 共享绝对 cacheDeadlineAt 来源优先级：
+ * args.cacheDeadlineAt（显式传入）→ DSH_BRIDGE_CACHE_DEADLINE_AT → now + clamp(TTL,30..600) 秒。
+ */
+export function resolveCacheDeadlineAt(toolCall, matched, env = process.env, nowMs = Date.now()) {
+  const { inner, outer } = effectiveWaitArgs(toolCall, matched);
+  const explicit = toEpochMs(inner.cacheDeadlineAt) ?? toEpochMs(outer.cacheDeadlineAt);
+  if (explicit !== null) return explicit;
+  const fromEnv = toEpochMs(env && env.DSH_BRIDGE_CACHE_DEADLINE_AT);
+  if (fromEnv !== null) return fromEnv;
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  return Math.floor(now + readCacheTtlSec(env) * 1000);
+}
+
+export function resolveWaitDeadlineStatePath(env = process.env, deps = {}) {
+  const d = deps && typeof deps === 'object' ? deps : {};
+  for (const candidate of [
+    d.waitDeadlineStatePath,
+    d.waitDeadlineStateFile,
+    d.deadlineStatePath,
+    d.deadlineStateFile,
+    d.statePath,
+  ]) {
+    if (isNonEmptyString(candidate)) return candidate.trim();
+  }
+  if (env && isNonEmptyString(env.DSH_BRIDGE_WAIT_DEADLINE_STATE_FILE)) {
+    return env.DSH_BRIDGE_WAIT_DEADLINE_STATE_FILE.trim();
+  }
+  return join(homedir(), '.dsh', WAIT_DEADLINE_DEFAULTS.stateFileName);
+}
+
+function readWaitDeadlineState(statePath) {
+  try {
+    const parsed = JSON.parse(readFileSync(statePath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * 将 waitId -> { cacheDeadlineAt, startedAt, toolName } 写入轻量本地状态（原子写、读写容错不抛错）。
+ * @returns {boolean} 是否成功写入
+ */
+export function recordWaitDeadlineState(waitId, info = {}, env = process.env, deps = {}) {
+  try {
+    const id = isNonEmptyString(waitId) ? waitId.trim() : '';
+    if (!id) return false;
+    const cacheDeadlineAt = toEpochMs(info.cacheDeadlineAt);
+    if (cacheDeadlineAt === null) return false;
+    const now = typeof deps.now === 'function' ? Number(deps.now()) : Date.now();
+    const nowSafe = Number.isFinite(now) && now > 0 ? Math.floor(now) : Date.now();
+    const startedAt = toEpochMs(info.startedAt) ?? nowSafe;
+    const toolName = isNonEmptyString(info.toolName) ? info.toolName.trim() : 'dsh_wait';
+    const statePath = resolveWaitDeadlineStatePath(env, deps);
+    const state = readWaitDeadlineState(statePath);
+
+    // 清理过期项（默认状态只服务于分钟级续等）并按 startedAt 限制条目数量。
+    const cutoff = nowSafe - 3_600_000;
+    for (const key of Object.keys(state)) {
+      const entry = state[key];
+      const ts = entry && typeof entry === 'object' ? Number(entry.startedAt) : NaN;
+      if (Number.isFinite(ts) && ts < cutoff) delete state[key];
+    }
+    state[id] = { cacheDeadlineAt, startedAt, toolName };
+
+    const entries = Object.entries(state).sort(
+      (left, right) => Number(left[1]?.startedAt || 0) - Number(right[1]?.startedAt || 0),
+    );
+    if (entries.length > 200) {
+      for (const [key] of entries.slice(0, entries.length - 200)) delete state[key];
+    }
+    return saveState(statePath, state);
+  } catch {
+    return false;
+  }
+}
+
+function waitIdFromOverwrite(overwrite) {
+  if (!overwrite || typeof overwrite !== 'object') return '';
+  if (isNonEmptyString(overwrite.waitId)) return overwrite.waitId.trim();
+  for (const key of ['Arguments', 'arguments']) {
+    const inner = overwrite[key];
+    if (inner && typeof inner === 'object' && isNonEmptyString(inner.waitId)) return inner.waitId.trim();
+  }
+  return '';
 }
 
 /* ------------------------------------------------------------------ *
@@ -416,7 +597,40 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   }
 
   const matched = matchDshTool(safeInput.toolCall);
-  if (!matched) return { decision: 'ask' };
+  const makeWaitId = typeof deps.makeWaitId === 'function' ? deps.makeWaitId : generateWaitId;
+  const nowMs = typeof deps.now === 'function' ? Number(deps.now()) : Date.now();
+  const safeNowMs = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : Date.now();
+
+  if (!matched) {
+    // dsh_create_session 仍属敏感工具，安全判定保持 ask；只在 waitTimeoutSec>0 且开关开启时
+    // 注入 waitId 并记录共享绝对 cacheDeadlineAt（严格 protojson 只允许新增 overwrite）。
+    const createMatched = matchCreateSessionWaitTool(safeInput.toolCall);
+    if (
+      createMatched &&
+      isWaitContinueHookEnabled(env) &&
+      isWaitDeadlineCandidate(safeInput.toolCall, createMatched)
+    ) {
+      const createOverwrite = buildWaitIdOverwrite(safeInput.toolCall, createMatched, env, makeWaitId);
+      const effective = effectiveWaitArgs(safeInput.toolCall, createMatched).inner;
+      const waitId =
+        waitIdFromOverwrite(createOverwrite) ||
+        (isNonEmptyString(effective.waitId) ? effective.waitId.trim() : '');
+      if (waitId !== '') {
+        recordWaitDeadlineState(
+          waitId,
+          {
+            cacheDeadlineAt: resolveCacheDeadlineAt(safeInput.toolCall, createMatched, env, safeNowMs),
+            startedAt: safeNowMs,
+            toolName: 'dsh_create_session',
+          },
+          env,
+          deps,
+        );
+      }
+      return createOverwrite ? { decision: 'ask', overwrite: createOverwrite } : { decision: 'ask' };
+    }
+    return { decision: 'ask' };
+  }
 
   const payload = {
     decision: 'allow',
@@ -431,8 +645,28 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
     payload.reason += `\n${handoff.prompt}`;
   }
 
-  // W1b：仅为本桥 dsh_wait 注入唯一 waitId；严格 protojson 顶层只新增 overwrite。
-  const overwrite = buildWaitIdOverwrite(safeInput.toolCall, matched, env);
+  // W1b：为本桥 dsh_wait（以及 waitTimeoutSec>0 的 dsh_create_session）注入唯一 waitId；
+  // 严格 protojson 顶层只新增 overwrite，并写入共享绝对 cacheDeadlineAt 状态供 PostToolUse 读取。
+  const waitCapable = isWaitDeadlineCandidate(safeInput.toolCall, matched);
+  const overwrite = waitCapable ? buildWaitIdOverwrite(safeInput.toolCall, matched, env, makeWaitId) : null;
+  if (waitCapable) {
+    const effective = effectiveWaitArgs(safeInput.toolCall, matched).inner;
+    const waitId =
+      waitIdFromOverwrite(overwrite) ||
+      (isNonEmptyString(effective.waitId) ? effective.waitId.trim() : '');
+    if (waitId !== '') {
+      recordWaitDeadlineState(
+        waitId,
+        {
+          cacheDeadlineAt: resolveCacheDeadlineAt(safeInput.toolCall, matched, env, safeNowMs),
+          startedAt: safeNowMs,
+          toolName: matched.tool,
+        },
+        env,
+        deps,
+      );
+    }
+  }
   if (overwrite) payload.overwrite = overwrite;
 
   return payload;

@@ -33,9 +33,37 @@ const REPO = fileURLToPath(new URL('..', import.meta.url));
 const DEP = '@local/dsh-agy-bridge';
 const SANDBOXES = [];
 
+function stripDirLinksBeforeRm(dir) {
+  let entries;
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    const full = join(dir, name);
+    let st;
+    try {
+      st = lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (isDirLink(full, st)) {
+      try {
+        removeDirLink(full);
+      } catch {
+        /* best effort */
+      }
+      continue;
+    }
+    if (st.isDirectory()) stripDirLinksBeforeRm(full);
+  }
+}
+
 after(() => {
   for (const dir of SANDBOXES) {
     try {
+      stripDirLinksBeforeRm(dir);
       rmSync(dir, { recursive: true, force: true });
     } catch {
       /* Windows 偶发占用：测试收尾失败不应污染结论 */

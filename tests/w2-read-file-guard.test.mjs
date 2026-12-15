@@ -18,8 +18,10 @@ import { fileURLToPath } from 'node:url';
 import {
   evaluateReadFileGuard,
   getReadGuardMaxBytes,
+  getReadGuardRangedMaxBytes,
   handleReadGuardCli,
   hashFilePath,
+  isReadGuardDedupEnabled,
   isReadGuardEnabled,
   recordReadGuardMetric,
   resolveReadGuardMetricsPath,
@@ -36,6 +38,16 @@ function makeTempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-w2-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+function createMemoryStateStore() {
+  const map = new Map();
+  return {
+    get: (key) => map.get(key),
+    set: (key, value) => {
+      map.set(key, value);
+    },
+  };
 }
 
 function assertStrictProtojson(payload) {
@@ -324,7 +336,8 @@ test('handlePreToolUse: read_file deny/allow 均符合严格 protojson（绝不�
 test('handleReadGuardCli: read_file 放行返回 {"decision":"allow"}，拦截返回 deny+reason，严格 protojson', (t) => {
   const dir = makeTempDir(t);
   const big = path.join(dir, 'big.txt');
-  fs.writeFileSync(big, 'x'.repeat(20 * 1024));
+  // 多行大文件：整文件 >16KB，但 1-10 行仍小于范围阈值。
+  fs.writeFileSync(big, `${'x'.repeat(1024)}\n`.repeat(20));
   const env = { DSH_BRIDGE_HOOK_BUDGET: 'off', DSH_BRIDGE_READ_GUARD_METRICS: 'off' };
 
   const allowed = handleReadGuardCli(
@@ -607,6 +620,341 @@ test('summarizeReadGuardMetrics 按 cid + pathHash 隔离', () => {
   assert.equal(summary.potentialFalsePositiveCount, 1);
   assert.equal(summary.estimatedFalsePositiveRate, 1 / 2);
   assert.equal(summary.savedBytesEstimate, 300);
+});
+
+/* ------------------------------------------------------------------ *
+ * Wave B1: 范围字节上限 + 同会话重复读取去重
+ * ------------------------------------------------------------------ */
+
+test('getReadGuardRangedMaxBytes / isReadGuardDedupEnabled 开关与阈值', () => {
+  assert.equal(getReadGuardRangedMaxBytes({}), 16384);
+  assert.equal(getReadGuardRangedMaxBytes({ DSH_BRIDGE_READ_GUARD_MAX_BYTES: '4096' }), 4096);
+  assert.equal(getReadGuardRangedMaxBytes({ DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES: '2048' }), 2048);
+  assert.equal(getReadGuardRangedMaxBytes({ DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES: '0' }), 0);
+  assert.equal(getReadGuardRangedMaxBytes({ DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES: '-5' }), 0);
+  assert.equal(getReadGuardRangedMaxBytes({ DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES: 'not-a-number' }), 16384);
+
+  for (const value of ['off', '0', 'false', 'no', 'disabled', ' OFF ', 'False']) {
+    assert.equal(isReadGuardDedupEnabled({ DSH_BRIDGE_READ_GUARD_DEDUP: value }), false, `expected off: ${value}`);
+  }
+  assert.equal(isReadGuardDedupEnabled({}), true);
+  assert.equal(isReadGuardDedupEnabled({ DSH_BRIDGE_READ_GUARD_DEDUP: 'on' }), true);
+});
+
+test('范围字节精确计算：StartLine/EndLine 组合、超阈值拦截与未超阈值放行', (t) => {
+  const dir = makeTempDir(t);
+  const file = path.join(dir, 'ranged-lines.txt');
+  // 11 + 21 + 31 = 63 字节（每行含换行符）。
+  fs.writeFileSync(file, `${'a'.repeat(10)}\n${'b'.repeat(20)}\n${'c'.repeat(30)}\n`);
+  const stateStore = createMemoryStateStore();
+  const baseEnv = {
+    DSH_BRIDGE_SESSION_ID: 'sess-ranged-bytes',
+    DSH_BRIDGE_READ_GUARD_DEDUP: 'off',
+    DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES: '40',
+  };
+
+  // 仅 StartLine=2：从第 2 行算到文件尾，21 + 31 = 52 > 40。
+  const startOnly = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: file, StartLine: 2 } },
+    baseEnv,
+    { stateStore },
+  );
+  assert.equal(startOnly.decision, 'deny');
+  assert.equal(startOnly.action, 'deny_ranged_oversize');
+  assert.equal(startOnly.ext, '.txt');
+  assert.equal(startOnly.bytes, 52);
+  assert.equal(startOnly.maxBytes, 40);
+  assert.equal('rangedSpan' in startOnly, false);
+  assert.match(startOnly.reason, /\[dsh-bridge read-guard\]/);
+  assert.ok(startOnly.reason.includes('StartLine/EndLine'));
+  assert.ok(startOnly.reason.includes('200'));
+  assert.ok(startOnly.reason.includes('quick_outline'));
+  assert.ok(startOnly.reason.includes('batch_search'));
+  assert.ok(startOnly.reason.includes('DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES=0'));
+
+  // 仅 EndLine=2：从第 1 行算起，11 + 21 = 32 <= 40 放行。
+  const endOnly = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: file, EndLine: 2 } },
+    baseEnv,
+    { stateStore },
+  );
+  assert.equal(endOnly.decision, 'allow');
+  assert.equal(endOnly.action, 'allow_ranged');
+  assert.equal('rangedSpan' in endOnly, false);
+
+  // 2-2 行 = 21 字节，放行并保留 rangedSpan。
+  const exact = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: file, StartLine: 2, EndLine: 2 } },
+    baseEnv,
+    { stateStore },
+  );
+  assert.equal(exact.decision, 'allow');
+  assert.equal(exact.action, 'allow_ranged');
+  assert.equal(exact.rangedSpan, 1);
+
+  // 1-3 行 = 63 字节 > 40，拦截且带 rangedSpan。
+  const fullRange = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: file, StartLine: 1, EndLine: 3 } },
+    baseEnv,
+    { stateStore },
+  );
+  assert.equal(fullRange.decision, 'deny');
+  assert.equal(fullRange.action, 'deny_ranged_oversize');
+  assert.equal(fullRange.bytes, 63);
+  assert.equal(fullRange.maxBytes, 40);
+  assert.equal(fullRange.rangedSpan, 3);
+
+  // 默认阈值 16384 下同一范围放行。
+  const defaultAllowed = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: file, StartLine: 1, EndLine: 3 } },
+    { DSH_BRIDGE_SESSION_ID: 'sess-ranged-bytes', DSH_BRIDGE_READ_GUARD_DEDUP: 'off' },
+    { stateStore },
+  );
+  assert.equal(defaultAllowed.decision, 'allow');
+  assert.equal(defaultAllowed.action, 'allow_ranged');
+  assert.equal(defaultAllowed.rangedSpan, 3);
+});
+
+test('deps.readFileSync 注入计算范围字节（含 ByteOffset）', () => {
+  const content = `${'z'.repeat(99)}\n`.repeat(10); // 1000 字节，10 行
+  const makeDeps = () => ({ readFileSync: () => content });
+  const env = {
+    DSH_BRIDGE_SESSION_ID: 'sess-injected-content',
+    DSH_BRIDGE_READ_GUARD_DEDUP: 'off',
+    DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES: '500',
+  };
+  const pathValue = '/virtual/injected.txt';
+
+  const lineDenied = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: pathValue, StartLine: 1, EndLine: 10 } },
+    env,
+    makeDeps(),
+  );
+  assert.equal(lineDenied.decision, 'deny');
+  assert.equal(lineDenied.action, 'deny_ranged_oversize');
+  assert.equal(lineDenied.bytes, 1000);
+  assert.equal(lineDenied.maxBytes, 500);
+  assert.equal(lineDenied.rangedSpan, 10);
+
+  const lineAllowed = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: pathValue, StartLine: 1, EndLine: 5 } },
+    env,
+    makeDeps(),
+  );
+  assert.equal(lineAllowed.decision, 'allow');
+  assert.equal(lineAllowed.action, 'allow_ranged');
+  assert.equal(lineAllowed.rangedSpan, 5);
+
+  const byteDenied = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: pathValue, ByteOffset: 0 } },
+    env,
+    makeDeps(),
+  );
+  assert.equal(byteDenied.decision, 'deny');
+  assert.equal(byteDenied.action, 'deny_ranged_oversize');
+  assert.equal(byteDenied.bytes, 1000);
+  assert.equal('rangedSpan' in byteDenied, false);
+
+  const byteAllowed = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: pathValue, ByteOffset: 600 } },
+    env,
+    makeDeps(),
+  );
+  assert.equal(byteAllowed.decision, 'allow');
+  assert.equal(byteAllowed.action, 'allow_ranged');
+});
+
+test('同会话重复读取未修改文件拦截 deny_duplicate_read，跨会话不受影响', (t) => {
+  const dir = makeTempDir(t);
+  const file = path.join(dir, 'small-dup.txt');
+  fs.writeFileSync(file, 'hello');
+  const stateStore = createMemoryStateStore();
+  const deps = { stateStore };
+  const env = { DSH_BRIDGE_SESSION_ID: 'sess-dup-a' };
+
+  const first = evaluateReadFileGuard({ name: 'read_file', args: { Path: file } }, env, deps);
+  assert.deepEqual(first, {
+    decision: 'allow',
+    action: 'allow_small',
+    ext: '.txt',
+    bytes: 5,
+    maxBytes: 16384,
+  });
+
+  const second = evaluateReadFileGuard({ name: 'read_file', args: { Path: file } }, env, deps);
+  assert.equal(second.decision, 'deny');
+  assert.equal(second.action, 'deny_duplicate_read');
+  assert.equal(second.ext, '.txt');
+  assert.ok(second.reason.includes('请勿重复读取'));
+  assert.ok(second.reason.includes('DSH_BRIDGE_READ_GUARD_DEDUP=off'));
+
+  const otherSession = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: file } },
+    { DSH_BRIDGE_SESSION_ID: 'sess-dup-b' },
+    deps,
+  );
+  assert.equal(otherSession.decision, 'allow');
+  assert.equal(otherSession.action, 'allow_small');
+});
+
+test('同会话重复读取未修改范围拦截（含重叠率 >= 0.8）', (t) => {
+  const dir = makeTempDir(t);
+  const file = path.join(dir, 'big-ranged-dup.txt');
+  fs.writeFileSync(file, `${'x'.repeat(200)}\n`.repeat(100)); // 20100 字节
+  const stateStore = createMemoryStateStore();
+  const deps = { stateStore };
+  const env = { DSH_BRIDGE_SESSION_ID: 'sess-dup-ranged' };
+
+  const first = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: file, StartLine: 1, EndLine: 10 } },
+    env,
+    deps,
+  );
+  assert.equal(first.decision, 'allow');
+  assert.equal(first.action, 'allow_ranged');
+  assert.equal(first.rangedSpan, 10);
+
+  const sameRange = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: file, StartLine: 1, EndLine: 10 } },
+    env,
+    deps,
+  );
+  assert.equal(sameRange.decision, 'deny');
+  assert.equal(sameRange.action, 'deny_duplicate_read');
+
+  // [3, 11] 与 [1, 10] 重叠 8/9 行 >= 0.8，视为重复读取。
+  const overlapping = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: file, StartLine: 3, EndLine: 11 } },
+    env,
+    deps,
+  );
+  assert.equal(overlapping.decision, 'deny');
+  assert.equal(overlapping.action, 'deny_duplicate_read');
+
+  const newRange = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: file, StartLine: 20, EndLine: 25 } },
+    env,
+    deps,
+  );
+  assert.equal(newRange.decision, 'allow');
+  assert.equal(newRange.action, 'allow_ranged');
+  assert.equal(newRange.rangedSpan, 6);
+});
+
+test('文件 mtime/size 变化后同会话重读放行（绝不误伤编辑后重读）', (t) => {
+  const dir = makeTempDir(t);
+  const file = path.join(dir, 'editable.txt');
+  fs.writeFileSync(file, 'hello');
+  const stateStore = createMemoryStateStore();
+  const deps = { stateStore };
+  const env = { DSH_BRIDGE_SESSION_ID: 'sess-edit-reopen' };
+
+  const first = evaluateReadFileGuard({ name: 'read_file', args: { Path: file } }, env, deps);
+  assert.equal(first.action, 'allow_small');
+
+  // 仅 mtime 变化（内容与 size 不变）-> 放行并刷新快照。
+  const baseStat = fs.statSync(file);
+  const bumped = new Date(Math.floor(baseStat.mtimeMs) + 5000);
+  fs.utimesSync(file, bumped, bumped);
+  const mtimeStat = fs.statSync(file);
+  assert.notEqual(mtimeStat.mtimeMs, baseStat.mtimeMs);
+
+  const afterMtime = evaluateReadFileGuard({ name: 'read_file', args: { Path: file } }, env, deps);
+  assert.equal(afterMtime.decision, 'allow');
+  assert.equal(afterMtime.action, 'allow_small');
+
+  const repeated = evaluateReadFileGuard({ name: 'read_file', args: { Path: file } }, env, deps);
+  assert.equal(repeated.decision, 'deny');
+  assert.equal(repeated.action, 'deny_duplicate_read');
+
+  // size 与 mtime 再次变化 -> 放行。
+  fs.writeFileSync(file, 'hello world');
+  const grownStat = fs.statSync(file);
+  assert.notEqual(grownStat.size, 5);
+  const afterEdit = evaluateReadFileGuard({ name: 'read_file', args: { Path: file } }, env, deps);
+  assert.equal(afterEdit.decision, 'allow');
+  assert.equal(afterEdit.action, 'allow_small');
+  assert.equal(afterEdit.bytes, 11);
+
+  const afterEditRepeat = evaluateReadFileGuard({ name: 'read_file', args: { Path: file } }, env, deps);
+  assert.equal(afterEditRepeat.decision, 'deny');
+  assert.equal(afterEditRepeat.action, 'deny_duplicate_read');
+});
+
+test('环境变量关闭开关：DEDUP=off 放行重复读，RANGED_MAX_BYTES=0 关闭范围字节上限', (t) => {
+  const dir = makeTempDir(t);
+  const small = path.join(dir, 'small-off.txt');
+  fs.writeFileSync(small, 'hello');
+  const big = path.join(dir, 'big-off.txt');
+  fs.writeFileSync(big, `${'q'.repeat(200)}\n`.repeat(100)); // 20100 字节
+  const stateStore = createMemoryStateStore();
+  const deps = { stateStore };
+
+  const dedupOffEnv = {
+    DSH_BRIDGE_SESSION_ID: 'sess-dedup-off',
+    DSH_BRIDGE_READ_GUARD_DEDUP: 'off',
+  };
+  const first = evaluateReadFileGuard({ name: 'read_file', args: { Path: small } }, dedupOffEnv, deps);
+  const second = evaluateReadFileGuard({ name: 'read_file', args: { Path: small } }, dedupOffEnv, deps);
+  assert.equal(first.action, 'allow_small');
+  assert.equal(second.action, 'allow_small');
+
+  const rangedOffEnv = {
+    DSH_BRIDGE_SESSION_ID: 'sess-ranged-off',
+    DSH_BRIDGE_READ_GUARD_DEDUP: 'off',
+    DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES: '0',
+  };
+  const hugeRange = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: big, StartLine: 1, EndLine: 90 } },
+    rangedOffEnv,
+    deps,
+  );
+  assert.equal(hugeRange.decision, 'allow');
+  assert.equal(hugeRange.action, 'allow_ranged');
+  assert.equal(hugeRange.rangedSpan, 90);
+
+  const customEnv = {
+    DSH_BRIDGE_SESSION_ID: 'sess-ranged-custom',
+    DSH_BRIDGE_READ_GUARD_DEDUP: 'off',
+    DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES: '1024',
+  };
+  const customAllowed = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: big, StartLine: 1, EndLine: 5 } },
+    customEnv,
+    deps,
+  );
+  assert.equal(customAllowed.action, 'allow_ranged');
+  const customDenied = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: big, StartLine: 1, EndLine: 6 } },
+    customEnv,
+    deps,
+  );
+  assert.equal(customDenied.decision, 'deny');
+  assert.equal(customDenied.action, 'deny_ranged_oversize');
+  assert.equal(customDenied.bytes, 1206);
+  assert.equal(customDenied.maxBytes, 1024);
+});
+
+test('summarizeReadGuardMetrics 兼容统计 deny_ranged_oversize / deny_duplicate_read', () => {
+  const summary = summarizeReadGuardMetrics([
+    { ts: 1000, cid: 'c1', pathHash: 'h1', action: 'deny', bytes: 20480 },
+    { ts: 1100, cid: 'c1', pathHash: 'h1', action: 'deny_ranged_oversize', bytes: 50000 },
+    { ts: 1200, cid: 'c1', pathHash: 'h1', action: 'deny_duplicate_read' },
+    { ts: 1300, cid: 'c1', pathHash: 'h1', action: 'allow_small', bytes: 100 },
+    { ts: 1400, cid: 'c1', pathHash: 'h1', action: 'allow_ranged', rangedSpan: 10 },
+  ]);
+  assert.equal(summary.totalCalls, 5);
+  assert.equal(summary.deniedCount, 1);
+  assert.equal(summary.denyRangedOversizeCount, 1);
+  assert.equal(summary.denyDuplicateReadCount, 1);
+  assert.equal(summary.allowSmallCount, 1);
+  assert.equal(summary.allowRangedCount, 1);
+  assert.equal(summary.allowMediaCount, 0);
+  assert.equal(summary.allowBypassCount, 0);
+  assert.equal(summary.allowStatErrorCount, 0);
+  assert.equal(summary.denyRate, 1 / 5);
+  assert.equal(summary.recoveredByRangeCount, 1);
+  assert.equal(summary.savedBytesEstimate, 20480);
 });
 
 /* ------------------------------------------------------------------ *
