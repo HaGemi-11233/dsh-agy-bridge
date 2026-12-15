@@ -1,15 +1,22 @@
 # DSH-AGY-Bridge
 
-[Teaser](https://www.bilibili.com/video/BV1efCBzbEqP) · Official video (coming soon)
-<!-- EP1_VIDEO_URL Replace the placeholder above with [Official video](URL) -->
+[Teaser](https://www.bilibili.com/video/BV1efCBzbEqP) · [Official video](https://www.bilibili.com/video/BV1ZfC9zCE2J)
 
 **Let Gemini make design decisions and DeepSeek carry them out. Start from either side.**
 
 Connect **Google Antigravity (AGY)** and **DeepSeek Harness (DSH)**. When renaming an API, let Gemini decide which old calls must still work. DeepSeek finds callers, updates the code and runs tests. Gemini checks for omissions. Give the instructions in one window.
 
-**What can you save?** Delegating searches and test runs can stretch your Gemini quota. In the author's heavy development sample, the same AGY quota could cover [an estimated 3–5 times as much comparable work](#quota-estimate). DeepSeek charges are separate. For quick questions or one-line edits, staying in one session may be faster.
+**What can you save?** Delegating searches and test runs keeps your Gemini quota for planning and review (DeepSeek charges are separate). For quick questions or one-line edits, staying in one session is faster. Below is the sanitized evidence pack summary—run `node evidence/verify.mjs` locally with zero dependencies and no API keys to recompute every figure:
 
-[Install with AI](#install) · [First task](#first-task) · [Reduce usage](#reduce-usage) · [Plugin settings](#plugin-settings) · [Manual installation](#manual-installation) · [Troubleshooting](#troubleshooting) · [中文](README.md)
+| Core Observed Metric | Value | Scope & Boundaries (see [evidence/](evidence/README.md)) |
+| :--- | :--- | :--- |
+| **Same-unit Character Funnel** | **`158.3 : 1`** | DSH raw work chars vs. chars returned to AGY across 37 matched delegated sessions (`11,984,839 → 75,687`, `-99.37%`; **character ratio / aggregate-verified**, per-session P50/P90 unavailable) |
+| **Long-cycle Token Reconciliation** | **`1.281B / 171h`** | Cross-version local logs since `v0.2.0` with `0` reconciliation delta across mutually exclusive buckets (`1,281,393,984` tokens; AGY bucketed by `tEnd`, see [LIMITATIONS.md](evidence/LIMITATIONS.md)) |
+| **DSH Token Share** *(temporary slot)* | **`89.1%`** | DSH share of recorded tokens in the 171h window (**workload distribution, not a cost savings rate**); to be replaced by `Controller Wakeups per Accepted Task` reduction once [paired-ab](evidence/paired-ab/README.md) runs complete |
+
+> **Evidence grading**: The `3.3–4.7×` endurance range is a [Grade-D scenario estimate](#quota-estimate) (the `103h` sample is a subset of `171h` and must not be added); `91% / 86.7%` are single-session ACP warm-continuation microbenchmarks; `433B` (bytes) is a deterministic handoff demonstration; the legacy `95,400 → 14,800` synthetic baseline is isolated under `evidence/synthetic/`. Full claims and disclosed failures live in [CLAIMS.json](evidence/CLAIMS.json) and [LIMITATIONS.md](evidence/LIMITATIONS.md).
+
+[Install with AI](#install) · [First task](#first-task) · [Reduce usage](#reduce-usage) · [Plugin settings](#plugin-settings) · [Evidence](evidence/README.md) · [Manual installation](#manual-installation) · [Troubleshooting](#troubleshooting) · [中文](README.md)
 
 Experienced agent users can jump to [both directions](#both-directions), [permissions](#permissions), [session history](#resume-a-conversation), [tools](#tools-and-protocols) or [release history](#release-history).
 
@@ -68,7 +75,9 @@ New DSH sessions default to `workspace-write` and `ask`. AGY hooks preapprove se
 
 ## Quota estimate
 
-The estimated 3–5× workload per AGY quota depends on what can be delegated and how much work AGY would need to perform the delegated tasks itself.
+> **Evidence grade: Grade-D scenario estimate (not a measured billing reduction).** Recomputable parameters live in [evidence/estimates/endurance-scenarios.json](evidence/estimates/endurance-scenarios.json). The `103h` sample is a time subset of the `171h` window and must not be added to it.
+
+The estimated 3.3–4.7× (roughly 3–5×) workload per AGY quota depends on what can be delegated and how much work AGY would need to perform the delegated tasks itself.
 
 The following weights are an analytical assumption, independent of provider billing rules. A and D are in millions of weighted tokens.
 
@@ -90,9 +99,11 @@ Here `k` is the fraction of D that AGY would consume to do the same work. At 50%
 These are three scenarios for one sample. To test your own workload, start both runs at the same commit with identical instructions and acceptance tests. Track usage on both sides, elapsed time and retries.
 
 <details>
-<summary>A separate observation about the 91% input reduction</summary>
+<summary>Microbenchmarks & mechanism demos: ACP warm continuation (-91% / -86.7%) and 433B handoff</summary>
 
-In a separate ACP session, the author observed 24,250 input tokens on the first turn and 2,162 on a warm follow-up, about 91% less. This comparison covers two turns only and is excluded from the quota calculation.
+- **ACP cold vs. warm microbenchmarks**: Single-session comparisons observed `24,250 → 2,162` input tokens (`-91%`) and `17,688 → 2,356` input tokens (`-86.7%`). These cover two turns only and are excluded from the quota calculation.
+- **Deterministic excerpt handoff (`433B`)**: Measured at **433 bytes** (`1ms` local generation, zero model rewrite; bytes, not tokens). See [evidence/observed/handoff-433b/sample.json](evidence/observed/handoff-433b/sample.json).
+- **Offline verification**: Run `node evidence/verify.mjs` from the repository root (zero dependencies, no network) to recompute all published figures and inspect disclosed `[WARN]` caveats and failure samples.
 
 </details>
 

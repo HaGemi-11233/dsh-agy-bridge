@@ -1,15 +1,22 @@
 # DSH-AGY-Bridge
 
-[先导片](https://www.bilibili.com/video/BV1efCBzbEqP) · 正式宣传片(https://www.bilibili.com/video/BV1ZfC9zCE2J)
-<!-- EP1_VIDEO_URL 发布后将上方占位文字换成 [正式宣传片](视频链接) -->
+[先导片](https://www.bilibili.com/video/BV1efCBzbEqP) · [正式宣传片](https://www.bilibili.com/video/BV1ZfC9zCE2J)
 
 **让 Gemini 拿主意，让 DeepSeek 干粗活。两边都能发起。**
 
 把 **Google Antigravity（AGY）** 和 **DeepSeek Harness（DSH）** 接在一起。比如重构接口，只需在一个窗口交代任务。Gemini 定方案、做验收，DeepSeek 翻代码、改文件、跑测试。
 
-**能省什么？** 反复读源码、跑测试交给 DeepSeek，少耗 Gemini 额度。按作者重度开发样本估算，同一份 AGY 额度约能撑[原来 3～5 倍的活](#续航估算)（DeepSeek 另计费）。随手问答或改几行代码，留在原窗口更快。
+**能省什么？** 反复读源码、跑测试交给 DeepSeek，少耗 Gemini 额度（DeepSeek 另计费）。随手问答或改几行代码，留在原窗口更快。以下为脱敏实测证据包摘要，克隆仓库后无需 API Key、无需联网即可运行 `node evidence/verify.mjs` 一键复算：
 
-[一键安装](#安装) · [第一次协作](#第一次协作) · [怎么用更省](#怎么用更省) · [插件设置](#插件设置) · [手动安装](#手动安装) · [排障与卸载](#排障与卸载) · [English](README.en.md)
+| 核心实测指标 | 数值 | 口径与边界（详见 [evidence/](evidence/README.md)） |
+| :--- | :--- | :--- |
+| **同口径字符漏斗** | **`158.3 : 1`** | 37 个匹配委派会话中 DSH 原始工作字符与实际回传字符比（`11,984,839 → 75,687`，减幅 `99.37%`；**字符比 / 聚合级**，暂缺逐会话 P50/P90 分布） |
+| **长周期日志对账** | **`1.281B / 171h`** | `v0.2.0` 起跨版本真实日志总规模，全周期与分桶对账差额为 `0`（`1,281,393,984` Token；AGY 按 `tEnd` 归桶，详见 [局限性说明](evidence/LIMITATIONS.md)） |
+| **DSH 负载占比** *(临时席位)* | **`89.1%`** | 171h 窗口内 DSH 记录 Token 占比（**工作负载分布，非费用节省率**）；待 [配对 A/B 基准](evidence/paired-ab/README.md) 跑满后替换为 `Controller Wakeups per Accepted Task` 降幅 |
+
+> **证据分级透明披露**：`3.3~4.7×` 续航倍数为 [D 级情景推演](#续航估算)（`103h` 为 `171h` 子集，不可叠加）；`91% / 86.7%` 仅为 ACP 冷暖启动单会话微基准；`433B`（Bytes）为确定性交接机制演示；旧版 `95,400 → 14,800` 模拟基线已物理隔离至 `evidence/synthetic/`。完整主张与失败样本见 [CLAIMS.json](evidence/CLAIMS.json) 与 [LIMITATIONS.md](evidence/LIMITATIONS.md)。
+
+[一键安装](#安装) · [第一次协作](#第一次协作) · [怎么用更省](#怎么用更省) · [插件设置](#插件设置) · [实测证据](evidence/README.md) · [手动安装](#手动安装) · [排障与卸载](#排障与卸载) · [English](README.en.md)
 
 熟悉 Agent 可直达以下章节
 
@@ -70,7 +77,9 @@ DSH 新会话默认 `workspace-write` 与 `ask`。AGY 钩子默认只预授权�
 
 ## 续航估算
 
-同一份 AGY 额度能支撑约 3～5 倍同类工作的估算，取决于能交给 DSH 多少工作，以及换回 AGY 后需要多少轮才能做完。
+> **证据分级：D 级情景推演（非实测费用节省率）**。原始参数与复算逻辑见 [evidence/estimates/endurance-scenarios.json](evidence/estimates/endurance-scenarios.json)，其中 `103h` 样本为上方 `171h` 窗口的时间子集，不得相加。
+
+同一份 AGY 额度能支撑约 3.3～4.7 倍（约 3～5 倍）同类工作的估算，取决于能交给 DSH 多少工作，以及换回 AGY 后需要多少轮才能做完。
 
 为了比较不同输入、缓存和输出比例的任务，这里采用一组分析权重。它只用于本次估算，不代表供应商的计费公式。
 
@@ -92,9 +101,11 @@ DSH 新会话默认 `workspace-write` 与 `ask`。AGY 钩子默认只预授权�
 按上方展示值计算，末位取整。三行是同一样本的三种假设。想衡量自己的收益，可以选同一个提交、同一条需求和同一组验收测试，分别跑单端和双端，记录两边的用量、耗时与返工次数。
 
 <details>
-<summary>单次会话的输入为什么少了约 91%？</summary>
+<summary>微基准与机制演示：ACP 热续接（-91% / -86.7%）与 433B 原文交接</summary>
 
-**另一个观察来自单次会话。** 作者在一次 ACP 热续接中记录到，首轮输入 24,250 Token，续接轮输入 2,162 Token，下降约 91%。这个差值只比较两轮输入，不能直接推算整周费用，也不参与上表计算。
+- **ACP 冷暖启动微基准**：单会话冷启动与热续接对比分别记录到 `24,250 → 2,162` Token（`-91%`）与 `17,688 → 2,356` Token（`-86.7%`）。仅反映单次续接的输入差值，不能直接推算整周费用，也不参与上表计算。
+- **确定性原文交接（`433B`）**：实测交接快照为 **433 Bytes**（`1ms` 本地生成，0 模型改写；单位为字节而非 Token），详见 [evidence/observed/handoff-433b/sample.json](evidence/observed/handoff-433b/sample.json)。
+- **离线一键复算**：在仓库根目录运行 `node evidence/verify.mjs`（零依赖、无需联网）可复算全部公开指标并查看透明 `[WARN]` 局限性与失败样本。
 
 </details>
 
