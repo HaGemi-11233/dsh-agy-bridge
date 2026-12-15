@@ -974,11 +974,159 @@ export function verifyEvidence(options = {}) {
       'acceptancePassRate.currentValue 应为 {native-controller:1, full-bridge:0.5}',
     );
 
+    const waveB2 = data.waveB2Rerun;
+    assert(
+      waveB2 && typeof waveB2 === 'object' && !Array.isArray(waveB2),
+      'paired-ab 缺少 waveB2Rerun 复测记录',
+    );
+    assert(
+      waveB2.repoCommit === 'b9097f9' &&
+        waveB2.executedAt === '2026-12-15T15:39:26Z' &&
+        Number.isFinite(Date.parse(waveB2.executedAt)) &&
+        waveB2.arm === 'full-bridge' &&
+        typeof waveB2.purpose === 'string' &&
+        waveB2.purpose.includes('Wave B2'),
+      'waveB2Rerun 元数据应为 repoCommit=b9097f9 / executedAt=2026-12-15T15:39:26Z / arm=full-bridge / purpose 含 Wave B2',
+    );
+    const waveRuns = waveB2.runs;
+    assert(
+      Array.isArray(waveRuns) && waveRuns.length === 4,
+      'waveB2Rerun 应包含 4 条 full-bridge 复测 runs',
+    );
+    const waveRunIds = new Set();
+    const waveTaskIds = new Set();
+    let waveAcceptedRuns = 0;
+    let waveMetadataFailures = 0;
+    let waveWorkerRegressions = 0;
+    let waveWakeups = 0;
+    let waveToolCalls = 0;
+    for (const item of waveRuns) {
+      assert(
+        typeof item.runId === 'string' && item.runId.length > 0 && !waveRunIds.has(item.runId),
+        `waveB2Rerun runId 非法或重复: ${item.runId}`,
+      );
+      waveRunIds.add(item.runId);
+      assert(taskIds.has(item.taskId), `waveB2Rerun 未知 taskId: ${item.taskId}`);
+      assert(!waveTaskIds.has(item.taskId), `waveB2Rerun taskId 重复: ${item.taskId}`);
+      waveTaskIds.add(item.taskId);
+      assert(
+        item.arm === 'full-bridge' && item.repoCommit === 'b9097f9',
+        `waveB2Rerun 每条 run 应为 full-bridge / b9097f9: ${item.runId}`,
+      );
+      assert(
+        item.runId === `${item.taskId}:full-bridge:2`,
+        `waveB2Rerun runId 不符合二轮复测命名: ${item.runId}`,
+      );
+      const expectedHashes = taskFileHashes.get(item.taskId);
+      assert(
+        item.promptSha256 === expectedHashes.promptSha256 &&
+          item.verifySha256 === expectedHashes.verifySha256,
+        `waveB2Rerun prompt/verify SHA-256 与冻结任务文件不一致: ${item.runId}`,
+      );
+      assert(
+        typeof item.strictAcceptancePass === 'boolean',
+        `waveB2Rerun strictAcceptancePass 必须为布尔: ${item.runId}`,
+      );
+      if (item.strictAcceptancePass) {
+        waveAcceptedRuns += 1;
+        assert(
+          item.failureCode === null && item.failureReason === null,
+          `waveB2Rerun 通过运行不得带失败字段: ${item.runId}`,
+        );
+      } else {
+        assert(
+          typeof item.failureCode === 'string' && item.failureCode.length > 0,
+          `waveB2Rerun 失败运行缺少 failureCode: ${item.runId}`,
+        );
+        assert(
+          typeof item.failureReason === 'string' && item.failureReason.length > 0,
+          `waveB2Rerun 失败运行缺少 failureReason: ${item.runId}`,
+        );
+      }
+      if (item.failureCode === 'DSH_HOST_METADATA_SIDEEFFECT') waveMetadataFailures += 1;
+      if (item.failureCode === 'WORKER_REGRESSION') waveWorkerRegressions += 1;
+      for (const field of [
+        'controllerWakeups',
+        'controllerToolCalls',
+        'dshModelTurns',
+        'dshStreamedChars',
+        'verifyMs',
+      ]) {
+        assert(
+          Number.isInteger(item[field]) && item[field] >= 0,
+          `waveB2Rerun ${field} 必须为非负整数: ${item.runId}`,
+        );
+      }
+      assert(
+        item.elapsedMs === null || (Number.isFinite(item.elapsedMs) && item.elapsedMs >= 0),
+        `waveB2Rerun elapsedMs 非法: ${item.runId}`,
+      );
+      assert(
+        item.costUsd === null,
+        `waveB2Rerun 订阅制未计量 USD，costUsd 应为 null: ${item.runId}`,
+      );
+      waveWakeups += item.controllerWakeups;
+      waveToolCalls += item.controllerToolCalls;
+    }
+    assert(
+      waveTaskIds.size === 4 && waveRunIds.size === 4,
+      'waveB2Rerun 4 条 runs 必须覆盖全部 4 个任务且不重复',
+    );
+    assert(
+      waveAcceptedRuns === 3 &&
+        waveMetadataFailures === 0 &&
+        waveWorkerRegressions === 1,
+      `waveB2Rerun 复算应为 accepted=3 / metadataFailures=0 / workerRegressions=1，实际 ${waveAcceptedRuns}/${waveMetadataFailures}/${waveWorkerRegressions}`,
+    );
+    const waveAgg = waveB2.aggregate || {};
+    assert(
+      waveAgg.totalRuns === 4 &&
+        waveAgg.acceptedRuns === 3 &&
+        waveAgg.acceptancePassRate === 0.75 &&
+        waveAgg.metadataSideEffectFailures === 0 &&
+        waveAgg.workerRegressionFailures === 1,
+      'waveB2Rerun.aggregate 应为 totalRuns=4 / acceptedRuns=3 / acceptancePassRate=0.75 / metadataSideEffectFailures=0 / workerRegressionFailures=1',
+    );
+    assert(
+      waveAgg.totalControllerWakeups === 7 &&
+        waveWakeups === waveAgg.totalControllerWakeups &&
+        waveAgg.totalControllerToolCalls === 8 &&
+        waveToolCalls === waveAgg.totalControllerToolCalls &&
+        closeTo(waveAgg.controllerWakeupsPerAcceptedTask, 7 / 3, 1e-9),
+      'waveB2Rerun.aggregate 复算应为 wakeups=7 / toolCalls=8 / wakeupsPerAccepted=7/3',
+    );
+    assert(
+      waveAgg.batchWave3TasksWallMs === 54825 && waveAgg.tinyEditElapsedMs === 18522,
+      'waveB2Rerun.aggregate 应记录 batchWave3TasksWallMs=54825 与 tinyEditElapsedMs=18522',
+    );
+    const waveTinyRun = waveRuns.find((item) => item.taskId === 'ab-04-negative-tiny-edit');
+    assert(
+      waveTinyRun &&
+        waveTinyRun.elapsedMs === waveAgg.tinyEditElapsedMs &&
+        waveTinyRun.strictAcceptancePass === true,
+      'waveB2Rerun ab-04 elapsedMs 应与 aggregate.tinyEditElapsedMs 一致且严格通过',
+    );
+    const waveAb02 = waveRuns.find((item) => item.taskId === 'ab-02-three-file-refactor');
+    assert(
+      waveAb02 &&
+        waveAb02.strictAcceptancePass === false &&
+        waveAb02.failureCode === 'WORKER_REGRESSION',
+      'waveB2Rerun ab-02 应如实保留 WORKER_REGRESSION 失败',
+    );
+    assert(
+      typeof waveB2.notes === 'string' &&
+        waveB2.notes.includes('2/4') &&
+        waveB2.notes.includes('3/4') &&
+        waveB2.notes.includes('WORKER_REGRESSION') &&
+        waveB2.notes.includes('.dsh-ops'),
+      'waveB2Rerun.notes 应披露 2/4 → 0/4、2/4 → 3/4、WORKER_REGRESSION 与 .dsh-ops 写盘竞态',
+    );
+
     warn(
       'PAIRED_AB_SEED_CAVEATS',
-      'C 级 paired-ab 首批 8 次种子实跑（n=1）中，full-bridge 有 2/4 因 DSH 宿主自动创建 .dsh-context/.dsh-ops 触发严格目录洁净度失败（DSH_HOST_METADATA_SIDEEFFECT）；AGY 订阅制未暴露单轮实时 USD/Token，costUsd 与加权 Token 记为 null；每任务每臂仅 n=1，不是统计显著结论。',
+      'C 级 paired-ab 首批 8 次种子实跑（n=1）中，full-bridge 有 2/4 因 DSH 宿主自动创建 .dsh-context/.dsh-ops 触发严格目录洁净度失败（DSH_HOST_METADATA_SIDEEFFECT）；AGY 订阅制未暴露单轮实时 USD/Token，costUsd 与加权 Token 记为 null；每任务每臂仅 n=1，不是统计显著结论。Wave B2 复测（b9097f9，full-bridge 4 项）：宿主元数据副作用失败 2/4 → 0/4、严格通过 3/4，但 ab-02 如实保留 1 例 WORKER_REGRESSION 与 Windows 回合末 .dsh-ops/panel 写盘竞态，4 条 costUsd 仍为 null。',
     );
-    return `seed_runs_completed, completedRuns=8, native=4/4 (rate=1.0, wakeups=8, wakeups/accepted=2.0, tools=18), full-bridge=2/4 (rate=0.5, wakeups=7, wakeups/accepted=3.5, tools=8), metadataFailures=2, USD=null`;
+    return `seed_runs_completed, completedRuns=8, native=4/4 (rate=1.0, wakeups=8, wakeups/accepted=2.0, tools=18), full-bridge=2/4 (rate=0.5, wakeups=7, wakeups/accepted=3.5, tools=8), metadataFailures=2, USD=null; waveB2(b9097f9 full-bridge)=3/4 (rate=0.75, wakeups=7, wakeups/accepted=2.3333, tools=8, metadataFailures=0, workerRegressionFailures=1, USD=null)`;
   });
 
   return {

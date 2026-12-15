@@ -604,7 +604,7 @@ export function auditWorkspaceDiff(options = {}) {
         throw error;
       }
       if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
-      fs.rmSync(target, { recursive: true, force: true });
+      fs.rmSync(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       cleanedHostMetadata.push(dir);
       for (const effect of hostMetadataSideEffects) {
         if (effect.hostDir === dir) effect.cleaned = true;

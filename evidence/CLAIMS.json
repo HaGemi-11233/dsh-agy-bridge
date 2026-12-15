@@ -158,13 +158,15 @@
       "grade": "C",
       "verificationLevel": "seed_runs_completed",
       "sourceFile": "evidence/paired-ab/results.json",
-      "claim": "C 级配对 A/B 首批 8 次种子实跑完成（4 任务 × 2 臂，每格 n=1，repoCommit=54dc978，executedAt=2026-12-15T13:31:22Z）：native-controller 4/4 通过、acceptancePassRate=1.0、totalControllerWakeups=8、controllerWakeupsPerAcceptedTask=2.0、totalControllerToolCalls=18；full-bridge 2/4 通过（ab-01/ab-03 因 DSH 自动创建 .dsh-context/.dsh-ops 触发严格目录洁净度失败，failureCode=DSH_HOST_METADATA_SIDEEFFECT）、acceptancePassRate=0.5、totalControllerWakeups=7、controllerWakeupsPerAcceptedTask=3.5、totalControllerToolCalls=8。ab-04 极小改动用桥 elapsedMs=36554（约 36.6s），坐实负收益基线。",
+      "claim": "C 级配对 A/B 首批 8 次种子实跑完成（4 任务 × 2 臂，每格 n=1，repoCommit=54dc978，executedAt=2026-12-15T13:31:22Z）：native-controller 4/4 通过、acceptancePassRate=1.0、totalControllerWakeups=8、controllerWakeupsPerAcceptedTask=2.0、totalControllerToolCalls=18；full-bridge 2/4 通过（ab-01/ab-03 因 DSH 自动创建 .dsh-context/.dsh-ops 触发严格目录洁净度失败，failureCode=DSH_HOST_METADATA_SIDEEFFECT）、acceptancePassRate=0.5、totalControllerWakeups=7、controllerWakeupsPerAcceptedTask=3.5、totalControllerToolCalls=8。ab-04 极小改动用桥 elapsedMs=36554（约 36.6s），坐实负收益基线。Wave B2 复测（repoCommit=b9097f9，full-bridge 4 项，executedAt=2026-12-15T15:39:26Z）：宿主元数据副作用失败 2/4 → 0/4，严格通过 3/4（acceptedRuns=3，acceptancePassRate=0.75，metadataSideEffectFailures=0），totalControllerWakeups=7、controllerWakeupsPerAcceptedTask≈2.3333、totalControllerToolCalls=8；ab-01/ab-03 转为严格通过，ab-02 新增真实 Worker 回归（failureCode=WORKER_REGRESSION，2/3 pass、1/3 fail）如实保留，ab-04 极小改动 elapsedMs=18522。",
       "caveats": [
         "仅每任务每臂 n=1 的最小种子规模，不是统计显著结论；失败任务的唤醒已保留在分子中。",
         "full-bridge 的 2/4 失败源自真实宿主副作用：DSH 自动创建 .dsh-context 与 .dsh-ops 目录（DSH_HOST_METADATA_SIDEEFFECT），不是功能性修复失败；列为 Wave B 头号修复项。",
         "AGY 主控为订阅制，会话内不暴露单轮实时 USD 与 Token，costUsd 与 weightedTokens 如实记为 null，costPerAcceptedTask 与 controllerEffectiveCostPerAcceptedTask 的 currentValue 为 null；不得估算或编造 USD。",
         "ab-04 极小改动为刻意保留的负收益基线：full-bridge elapsedMs=36554，证明极小任务不应委派。",
-        "4 套 prompt/verify 文件的 LF 归一化 SHA-256 已与 runs 中记录逐一核对一致。"
+        "4 套 prompt/verify 文件的 LF 归一化 SHA-256 已与 runs 中记录逐一核对一致。",
+        "Wave B2 复测（b9097f9）单独记录在 results.json 的 waveB2Rerun，不覆盖首批 54dc978 的 8 次种子数据；原 2/4 宿主元数据副作用失败仍保留在历史样本中，不得只引用复测结果洗白历史。",
+        "Wave B2 复测中 ab-02 新增 1 例真实 Worker 回归（WORKER_REGRESSION，抽取 shared-normalize.mjs 的 backslash escape 回归，suite.test.mjs 2/3 pass、1/3 fail）如实保留、不补跑洗白；同时披露 Windows 回合末 .dsh-ops/panel 写盘竞态导致 .dsh-ops 残留；复测 4 条 costUsd 均为 null，未编造 USD。"
       ]
     }
   ]

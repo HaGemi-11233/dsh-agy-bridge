@@ -2904,7 +2904,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
               try {
                 const stat = lstatSync(targetDir);
                 if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
-                rmSync(targetDir, { recursive: true, force: true });
+                rmSync(targetDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
                 guardCleanedHostMetadata.push(dir);
               } catch (error) {
                 if (error && error.code === 'ENOENT') continue;
