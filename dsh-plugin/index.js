@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { BridgeStore } from './lib/bridge-store.mjs';
 import { startBridgeServer } from './lib/bridge-server.mjs';
+import { SqliteDeltaLedger, isSqliteAvailable } from './lib/sqlite-ledger.mjs';
 import { registerDshBridgeTools } from './lib/dsh-tools.mjs';
 import { shutdownAll as shutdownAllJobs } from './lib/job-runtime.mjs';
 import { closeAllCliSessions } from './lib/agy-driver.mjs';
@@ -68,7 +69,26 @@ export function apply(ctx, rawConfig = {}) {
     }
   };
 
-  const serverReady = startBridgeServer(ctx, store, config)
+  // ── W3-C：SQLite Delta 账本（双端 agy / dsh 用量账本）──────────────────────
+  // 构造失败（原生 sqlite 缺失 / 路径不可写）只静默降级为 null，绝不阻塞插件启动；
+  // 服务端收到 null 时三条账本路由返回 available:false，其余能力完全不受影响。
+  let deltaLedger = null;
+  try {
+    if (isSqliteAvailable()) {
+      const ledgerPath =
+        typeof config.deltaLedgerPath === 'string' && config.deltaLedgerPath.trim()
+          ? config.deltaLedgerPath.trim()
+          : '';
+      deltaLedger = new SqliteDeltaLedger(ledgerPath ? { dbPath: ledgerPath } : {});
+    }
+  } catch (err) {
+    deltaLedger = null;
+    logWarn(`delta ledger unavailable: ${err?.message || err}`);
+  }
+  // 服务端配置保持原样，仅追加账本实例（不用修改 config 对象本身）。
+  const serverConfig = deltaLedger ? { ...config, deltaLedger } : config;
+
+  const serverReady = startBridgeServer(ctx, store, serverConfig)
     .then((srv) => {
       if (disposed) {
         return srv.close().catch(() => {});
@@ -87,6 +107,15 @@ export function apply(ctx, rawConfig = {}) {
     closeAllCliSessions();
     void closeAllAcpSessions().catch(() => {});
     store.dispose();
+    // W3-C：账本连接必须随插件停用关闭；关闭失败不影响停用流程。
+    if (deltaLedger) {
+      try {
+        deltaLedger.close();
+      } catch {
+        /* 账本关闭失败不影响停用 */
+      }
+      deltaLedger = null;
+    }
     // B4：插件停用时兜底收口共享 JobRuntime（bridge-server.close() 一般已先收口，
     // 这里是「服务未启动/启动失败」路径的唯一清理点）。失败不影响停用流程。
     try {

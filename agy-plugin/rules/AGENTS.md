@@ -54,6 +54,9 @@
 `returnWhen` 三档：`all`（默认，等满共享 deadline）/ `any`（任一路完成或异常即唤醒）/ `all_or_urgent`（推荐，等全部完成但异常秒醒）。
 `dsh_context` 只用来取增量正文：回包出现 `unchanged: true` 说明没有新活动，立即转 `dsh_wait`，不得原地换个体位重试。
 
+- **短任务等待（W1a）**：≤150s 可直接在 `dsh_create_session` 传 `waitTimeoutSec` + 唯一 `requestId`；返回 `waitCompleted: true` 或 `receiptStatus === 'completed'` 后**禁止**再重复调用 `dsh_wait`。
+- **自动无思考续等（W1b）**：`PostToolUse(dsh_wait)` 仅对 `receiptStatus === 'still_running_budget'` 自动续等并合并结果（`overwriteResult`），其余状态直接透传；一键退回开关 `DSH_BRIDGE_HOOK_WAIT_CONTINUE=off`（也支持 `0/false/no/disabled`）。
+
 **优先增量游标与摘要**：`dsh_context({ sessionId, sinceSeq })` 只取新增正文；单条回包过大时传 `maxMessageChars`
 取摘要（附 `truncated` / `originalChars`），确需全文再显式 `full: true` 展开。`dsh_wait` 可加 `waitMode: 'turn_end'`
 （回合仍在跑时只有内容冻结才算 stall）与 `compactUnsettled`（默认 true，未定局的空占位不占回包）。
@@ -82,6 +85,7 @@ MCP 侧**不暴露 `force`**——全量重建只允许离线执行，不要试�
 - **写后零整文件重读**：DSH 改完代码后一律由宿主 `dsh_exec` 末尾附 `git diff --stat` / 关键 diff 验收，严禁 AGY 用 `read_file` 整文件重读刚写完的代码。
 - **单会话对话优先切片**：用户给出 Session ID、要看某会话的「可见输入输出 / 纯对话 / 历史讨论」时，一律 `dsh_quote_session({ sessionId, provider: "auto", view: "dialogue", fromTurn?, toTurn? })`，**禁止直接读原生** `transcript_full.jsonl` / `rollout-*.jsonl` 等日志；`provider:"auto"` 撞多宿主会返回 `AMBIGUOUS_SESSION_ID`，按回包 `candidates` 显式指定 `provider: "dsh"` 或 `provider: "agy"` 重试，不要猜宿主。
 - **工具原始日志才用 evidence**：仅在用户追问某轮的工具调用/命令/输出时切 `view: "evidence"` 并给 `turn`（可加 `maxChars` 限长）；要整段对话仍回 `view: "dialogue"`。
+- **大文件整读拦截（W2 Read Guard）**：原生 `read_file` 无 `StartLine`/`EndLine` 且文件 >16KB（非多媒体）会被 `PreToolUse` 拦截（`deny`），先 `quick_outline` / `batch_search` 定位再分段读（单次 ≤200 行）；一键退回开关 `DSH_BRIDGE_HOOK_READ_GUARD=off`（阈值 `DSH_BRIDGE_READ_GUARD_MAX_BYTES`，默认 `16384`）。
 
 ## 授权与公开进度
 

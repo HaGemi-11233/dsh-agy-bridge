@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { hardenFileAclWindows } from './protocol.mjs';
+import { WaitReceiptStore } from './wait-receipt.mjs';
 
 const MAX_NOTIFICATIONS = 200;
 const MAX_SETTLED_RECORDS = 200;
@@ -15,6 +16,8 @@ const DEFAULT_LATE_REPLY_WINDOW_MS = 10 * 60_000;
 const DEFAULT_NOTIFICATION_TTL_MS = 10 * 60_000;
 const DEFAULT_MAX_AUDIT_BYTES = 5 * 1024 * 1024;
 const AUDIT_ROTATE_EVERY = 50;
+/** W1a：`requestId -> sessionId` 幂等记录默认寿命（24h）。 */
+const DEFAULT_SESSION_CREATE_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 /** 公开正文 live 预览上限（T31）：只保留尾部、只存内存、回合结束即清空。 */
 const LIVE_TEXT_MAX_CHARS = 512;
 
@@ -225,6 +228,32 @@ export class BridgeStore {
       typeof options.dialogueArchiveRoot === 'string' && options.dialogueArchiveRoot.trim()
         ? options.dialogueArchiveRoot.trim()
         : '';
+    // ── W1a：等待回执（严格按 waitId 寻址）+ 建会话幂等 ──────────────────────
+    this.waitReceipts =
+      options.waitReceipts instanceof WaitReceiptStore
+        ? options.waitReceipts
+        : new WaitReceiptStore({
+            ...(options.waitReceiptMaxEntries !== undefined
+              ? { maxEntries: options.waitReceiptMaxEntries }
+              : {}),
+            ...(options.waitReceiptTtlMs !== undefined ? { ttlMs: options.waitReceiptTtlMs } : {}),
+            ...(typeof options.waitReceiptNow === 'function' ? { now: options.waitReceiptNow } : {}),
+          });
+    /** @type {Map<string, object>} requestId -> { fingerprint, sessionId, baseResult, createdAt, expiresAt } */
+    this.createSessionIdempotency = new Map();
+    const idempotencyTtl = Number(options.sessionCreateIdempotencyTtlMs);
+    this.sessionCreateIdempotencyTtlMs =
+      Number.isFinite(idempotencyTtl) && idempotencyTtl > 0
+        ? Math.floor(idempotencyTtl)
+        : DEFAULT_SESSION_CREATE_IDEMPOTENCY_TTL_MS;
+    this.sessionCreateIdempotencyNow =
+      typeof options.sessionCreateIdempotencyNow === 'function'
+        ? options.sessionCreateIdempotencyNow
+        : () => Date.now();
+    /** @type {Map<string, number>} sessionId -> 最近观测到的 lastSeq（回执游标基线） */
+    this.sessionSeqs = new Map();
+    /** @type {Map<string, string>} sessionId -> 取消原因（取消后仍 running 的回执必须可辨） */
+    this.sessionCancelReasons = new Map();
     this.#rebuildAgyRunCounts();
     this.disposed = false;
   }
@@ -548,6 +577,9 @@ export class BridgeStore {
     this.lastActiveSessionId = id;
     const prev = this.sessionState.get(id) || {};
     const now = Date.now();
+    // 新一轮开始即清除「上一轮被取消」的标记：取消原因只对取消当时的那个回合有效，
+    // 否则后续正常回合会被回执误判成 cancelled。
+    if (running === true) this.sessionCancelReasons.delete(id);
     // lastEventAt：最近一次「收到该会话活动」的单调时间戳，供 waitForTurn 的卡死早退判定；
     // updatedAt 语义保持原样（每次 note 都会刷新），两者分开以便调用方区分「状态变更」与「有事件」。
     const nextState = {
@@ -588,6 +620,111 @@ export class BridgeStore {
   getLastEventAt(sessionId) {
     const state = this.getSessionActivity(sessionId);
     return state ? state.lastEventAt : 0;
+  }
+
+  /**
+   * W1a：记录某会话最近观测到的事件序号（等待收口时由服务端回写）。
+   * 仅作回执游标基线，未知会话/非法序号一律忽略。
+   *
+   * @param {string} sessionId
+   * @param {number} lastSeq
+   */
+  noteSessionSeq(sessionId, lastSeq) {
+    const id = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!id) return;
+    const seq = Number(lastSeq);
+    if (!Number.isFinite(seq) || seq < 0) return;
+    this.sessionSeqs.set(id, Math.floor(seq));
+    trimMapBySize(this.sessionSeqs, MAX_MAP_ENTRIES);
+  }
+
+  /**
+   * W1a：把「本回合被取消」记到 session 上，供回执把 completed/timeout 纠正为 cancelled。
+   *
+   * @param {string} sessionId
+   * @param {string} [reason]
+   */
+  noteSessionCancelled(sessionId, reason = 'cancelled') {
+    const id = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!id) return;
+    this.sessionCancelReasons.set(id, String(reason || 'cancelled'));
+    trimMapBySize(this.sessionCancelReasons, MAX_MAP_ENTRIES);
+  }
+
+  /**
+   * W1a：构建回执/游标所需的会话事实。双端版没有消息台账，因此 `lastSeq` 只在
+   * 服务端回写过时才出现；`modelTurns` 交给回执从本次返回的消息里推导。
+   *
+   * @param {string} sessionId
+   * @returns {{ sessionId: string, found: boolean, pendingApprovalsCount: number,
+   *             pendingAsksCount: number, cancelReason: string, lastSeq?: number }}
+   */
+  sessionWaitInfo(sessionId) {
+    const id = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!id) {
+      return {
+        sessionId: '',
+        found: false,
+        pendingApprovalsCount: 0,
+        pendingAsksCount: 0,
+        cancelReason: '',
+      };
+    }
+    const info = {
+      sessionId: id,
+      found: this.sessionState.has(id) || id === this.lastActiveSessionId,
+      pendingApprovalsCount: this.listPendingApprovals({ sessionId: id }).length,
+      pendingAsksCount: this.listPendingAsks({ sessionId: id }).length,
+      cancelReason: String(this.sessionCancelReasons.get(id) || ''),
+    };
+    const lastSeq = this.sessionSeqs.get(id);
+    if (Number.isFinite(Number(lastSeq))) info.lastSeq = Number(lastSeq);
+    return info;
+  }
+
+  /**
+   * W1a 幂等读：只返回未过期记录，过期即删除并返回 `null`。
+   *
+   * @param {string} requestId
+   * @returns {object|null}
+   */
+  getSessionCreateIdempotency(requestId) {
+    const key = typeof requestId === 'string' ? requestId.trim() : '';
+    if (!key) return null;
+    const record = this.createSessionIdempotency.get(key);
+    if (!record || typeof record !== 'object') return null;
+    const now = this.sessionCreateIdempotencyNow();
+    const createdAt = Number.isFinite(Number(record.createdAt)) ? Number(record.createdAt) : 0;
+    const expiresAt = Number.isFinite(Number(record.expiresAt))
+      ? Number(record.expiresAt)
+      : createdAt + this.sessionCreateIdempotencyTtlMs;
+    if (now >= expiresAt) {
+      this.createSessionIdempotency.delete(key);
+      return null;
+    }
+    return record;
+  }
+
+  /**
+   * W1a 幂等写：补上 `createdAt` / `expiresAt`，并按共享上限裁剪最旧记录。
+   *
+   * @param {string} requestId
+   * @param {object} record `{ fingerprint, sessionId, baseResult, createdAt? }`
+   * @returns {object|null}
+   */
+  setSessionCreateIdempotency(requestId, record) {
+    const key = typeof requestId === 'string' ? requestId.trim() : '';
+    if (!key || !record || typeof record !== 'object') return null;
+    const now = this.sessionCreateIdempotencyNow();
+    const createdAt = Number.isFinite(Number(record.createdAt)) ? Number(record.createdAt) : now;
+    const stored = {
+      ...record,
+      createdAt,
+      expiresAt: createdAt + this.sessionCreateIdempotencyTtlMs,
+    };
+    this.createSessionIdempotency.set(key, stored);
+    trimMapBySize(this.createSessionIdempotency, MAX_MAP_ENTRIES);
+    return stored;
   }
 
   onSessionActivity(listener) {
@@ -1194,6 +1331,15 @@ export class BridgeStore {
     this.reverseBindings.clear();
     this.steerQueue.clear();
     this.sessionListeners.clear();
+    // W1a 旁路状态：回执/幂等/seq 缓存都必须随插件停用一起释放。
+    try {
+      this.waitReceipts.clear();
+    } catch {
+      /* 回执表清理失败不影响停用 */
+    }
+    this.createSessionIdempotency.clear();
+    this.sessionSeqs.clear();
+    this.sessionCancelReasons.clear();
   }
 
   #publicAsk(entry) {

@@ -255,11 +255,13 @@ function buildWhitelist(repoRoot) {
   addTree('agy-plugin/rules', { predicate: (rel, name) => name.endsWith('.md') });
   addTree('agy-plugin/ui/src');
   addTree('dsh-mcp-compat', { predicate: (rel, name) => name.endsWith('.mjs') });
+  if (existsSync(join(repoRoot, 'contracts'))) addTree('contracts');
   addTree('scripts/lib', { predicate: (rel, name) => name.endsWith('.mjs') });
   addTree('snippets');
   addTree('docs', { predicate: (rel, name) => name.endsWith('.md'), skipDirs: ['archive', 'docs/archive'] });
   addTree('tests');
   for (const rel of SCRIPT_FILES) add(`scripts/${rel}`);
+  if (existsSync(join(repoRoot, 'scripts/ledger-report.mjs'))) add('scripts/ledger-report.mjs');
 
   return { files: [...new Set(files)].sort(), missing: [...new Set(missing)].sort() };
 }

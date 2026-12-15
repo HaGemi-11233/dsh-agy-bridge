@@ -188,6 +188,17 @@ const TOOLS = [
         prompt: { type: 'string' },
         wait: { type: 'boolean', description: 'Wait first turn (def false).' },
         timeoutSec: { type: 'number', description: 'Wait (1-300, def 240).' },
+        requestId: {
+          type: 'string',
+          description:
+            'Idempotency key: the same requestId + parameters reuses the created session/prompt; different parameters return 409 IDEMPOTENCY_CONFLICT.',
+        },
+        waitTimeoutSec: {
+          type: 'number',
+          description:
+            'Optional synchronous wait budget in seconds (0-150, clamped). Requires prompt; returns receiptStatus waitCompleted/nextSeq/waitResult.',
+        },
+        waitId: { type: 'string', description: 'Wait receipt id to write/continue (def generated).' },
         messagesMode: {
           type: 'string',
           enum: ['final_only', 'all'],
@@ -250,6 +261,10 @@ const TOOLS = [
         askId: { type: 'string', description: 'Fetch late ask_* reply.' },
         approvalId: { type: 'string', description: 'Wait apr_* decision.' },
         sinceSeq: { type: 'number', description: 'Baseline seq (def lastSeq).' },
+        waitId: {
+          type: 'string',
+          description: 'Receipt id: re-reading/continuing the same waitId merges without losing events (def generated).',
+        },
         timeoutSec: { type: 'number', description: 'Secs (0-240, def 120; 0 checks askId now).' },
         stallTimeoutSec: { type: 'number', description: '"stalled" after N idle secs (def 90; 0 off).' },
         waitMode: {
@@ -947,17 +962,21 @@ startMcpStdioServer({
       }
       case 'dsh_create_session': {
         const startedMonoMs = monoNow();
-        // 契约 §3.4：prompt + wait:true 时按 timeoutSec 放大 HTTP 超时。
-        const waitSec = Math.max(1, Math.min(300, Number(payload.timeoutSec) || 240));
+        // W1a：requestId 幂等 + waitTimeoutSec 直等。HTTP 预算必须随直等预算放大，
+        // 否则 CLI 的 25s 默认超时会先把服务端的合法等待掐断。
+        const createWaitTimeoutSec = Number(payload.waitTimeoutSec);
         const timeoutMs =
-          payload.prompt && payload.wait === true
-            ? Math.min(315_000, waitSec * 1000 + 15_000)
-            : 25_000;
-        const res = await callBridge('/bridge/create-session', {
+          Number.isFinite(createWaitTimeoutSec) && createWaitTimeoutSec > 0
+            ? Math.min(180_000, Math.ceil(Math.min(150, createWaitTimeoutSec)) * 1000 + 25_000)
+            : payload.prompt && payload.wait === true
+              ? Math.min(315_000, Math.max(1, Math.min(300, Number(payload.timeoutSec) || 240)) * 1000 + 15_000)
+              : 25_000;
+        const res = await callBridge('/bridge/session/create', {
           method: 'POST',
           body: { ...payload, messagesMode: payload.messagesMode || 'final_only' },
           timeoutMs,
         });
+        // 回执字段（waitId / receiptStatus / observability / nextSeq / waitResult）整包透传。
         return shape(mergeMcpTiming(res, { startedMonoMs, returnedMonoMs: monoNow() }));
       }
       case 'dsh_exec': {

@@ -2,7 +2,7 @@
 /**
  * AGY PreToolUse hook（dsh-agy-bridge）
  *
- * 两件事，互不干扰：
+ * 三件事，互不干扰：
  *   A. 安全放行：只自动放行本桥的只读 DSH MCP 工具；其余工具一律 `decision:"ask"`，
  *      交给宿主自己的 Allow / "Always Allow" 缓存判定（空 `{}` 会被宿主当成拒绝）。
  *   B. 预算前置交接（P1-B）：发起下一轮工具调用前，用「环境变量或状态计数器」读当前
@@ -12,10 +12,21 @@
  *      采用严格 protojson 反序列化，仅允许 decision/reason/permissionOverrides/overwrite，
  *      严禁输出 handoff/additionalContext 等非标准顶层字段），从不改变安全判定，
  *      因此 t1-hooks 的全部断言保持成立；`DSH_BRIDGE_HOOK_BUDGET=off` 可整块关掉。
+ *   C. W1b waitId 注入：仅为本桥 dsh_wait 注入唯一 waitId（严格 protojson 只新增
+ *      `overwrite`），供 PostToolUse 按精确 waitId 读取回执并自动续等；
+ *      `DSH_BRIDGE_HOOK_WAIT_CONTINUE=off` 可一键退回。
+ *   D. W2 Read Guard：原生 read_file 无范围整读 >16KB 非多媒体文件时拒绝（deny），
+ *      放行必须 `{"decision":"allow"}`，绝不返回 ask 或 {}；
+ *      `DSH_BRIDGE_HOOK_READ_GUARD=off` 可一键退回。
+ *
+ * 本 hook 不访问网络、不需要任何密钥（纯本地判定），因此也不读发现文件。
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { evaluateReadFileGuard, hashFilePath, recordReadGuardMetric } from './read-guard.mjs';
 
 const ALLOWED_DSH_TOOLS = new Set([
   'dsh_context',
@@ -41,7 +52,15 @@ function passThrough() {
   process.exit(0);
 }
 
-function matchDshTool(toolCall) {
+/* ------------------------------------------------------------------ *
+ * A. 安全放行
+ * ------------------------------------------------------------------ */
+
+/**
+ * @param {{name?: string, args?: Record<string, unknown>}} toolCall
+ * @returns {{server: string, tool: string, form: 'lazy' | 'direct'} | null}
+ */
+export function matchDshTool(toolCall) {
   if (!toolCall || typeof toolCall !== 'object') return null;
   const rawName = String(toolCall.name || '').trim();
   const args = toolCall.args && typeof toolCall.args === 'object' ? toolCall.args : {};
@@ -50,7 +69,7 @@ function matchDshTool(toolCall) {
   const serverArg = String(args.ServerName ?? args.serverName ?? '').trim();
   const toolArg = String(args.ToolName ?? args.toolName ?? '').trim();
   if (['call_mcp_tool', 'mcp_tool', 'mcp'].includes(rawName) && ALLOWED_SERVERS.has(serverArg) && ALLOWED_DSH_TOOLS.has(toolArg)) {
-    return { server: serverArg, tool: toolArg };
+    return { server: serverArg, tool: toolArg, form: 'lazy' };
   }
 
   // Case 2: Direct or namespaced eager MCP tool name. Handles both eager
@@ -60,10 +79,71 @@ function matchDshTool(toolCall) {
   // alternation so sessions installed before the rename keep auto-approving.
   const m = /^(?:mcp_+)?(dsh-agy-bridge_dsh|dsh-bridge_dsh|dsh)(?:__|[_:/])([a-z][a-z0-9_]*)$/i.exec(rawName);
   if (m && ALLOWED_DSH_TOOLS.has(m[2].toLowerCase())) {
-    return { server: m[1], tool: m[2].toLowerCase() };
+    return { server: m[1], tool: m[2].toLowerCase(), form: 'direct' };
   }
 
   return null;
+}
+
+/* ------------------------------------------------------------------ *
+ * A2. dsh_wait 唯一 waitId 注入（W1b）
+ * ------------------------------------------------------------------ */
+
+const WAIT_CONTINUE_DISABLED = new Set(['off', '0', 'false', 'no', 'disabled']);
+
+/** 一键退回开关：默认开启；off/0/false/no/disabled（大小写不敏感）时关闭。 */
+export function isWaitContinueHookEnabled(env = process.env) {
+  const raw = env && env.DSH_BRIDGE_HOOK_WAIT_CONTINUE != null
+    ? String(env.DSH_BRIDGE_HOOK_WAIT_CONTINUE).trim().toLowerCase()
+    : '';
+  return !WAIT_CONTINUE_DISABLED.has(raw);
+}
+
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
+function generateWaitId() {
+  return `wrc_${randomUUID()}`;
+}
+
+/**
+ * 为命中的 dsh_wait 调用生成 AGY PreToolUse 的浅合并 `overwrite`。
+ *
+ * - Lazy（call_mcp_tool / mcp_tool / mcp）：注入 `Arguments` 或 `arguments`
+ *   （保留原有键名）内的 `waitId`；
+ * - Direct（命名空间工具名）：注入顶层 `waitId`。
+ * 已有非空字符串 waitId、非 dsh_wait 工具或开关关闭时返回 null（不改写）。
+ *
+ * @param {{name?: string, args?: Record<string, unknown>}} toolCall
+ * @param {{tool?: string, form?: string} | null} matched
+ * @param {Record<string, string | undefined>} [env]
+ * @param {() => string} [makeWaitId]
+ * @returns {Record<string, unknown> | null}
+ */
+export function buildWaitIdOverwrite(toolCall, matched, env = process.env, makeWaitId = generateWaitId) {
+  if (!isWaitContinueHookEnabled(env)) return null;
+  if (!matched || matched.tool !== 'dsh_wait') return null;
+  if (!toolCall || typeof toolCall !== 'object') return null;
+
+  const args = toolCall.args && typeof toolCall.args === 'object' && !Array.isArray(toolCall.args)
+    ? toolCall.args
+    : {};
+  const nextWaitId = typeof makeWaitId === 'function' ? makeWaitId() : generateWaitId();
+  if (!isNonEmptyString(nextWaitId)) return null;
+
+  if (matched.form === 'lazy') {
+    const hasOwn = (key) => Object.prototype.hasOwnProperty.call(args, key);
+    const argKey = hasOwn('Arguments') ? 'Arguments' : hasOwn('arguments') ? 'arguments' : 'Arguments';
+    const orig = args[argKey] && typeof args[argKey] === 'object' && !Array.isArray(args[argKey])
+      ? args[argKey]
+      : {};
+    if (isNonEmptyString(orig.waitId)) return null;
+    return { [argKey]: { ...orig, waitId: nextWaitId } };
+  }
+
+  if (isNonEmptyString(args.waitId)) return null;
+  return { waitId: nextWaitId };
 }
 
 /* ------------------------------------------------------------------ *
@@ -251,14 +331,14 @@ function buildHandoff(cfg, state, rounds) {
  * 观察一次工具调用：计数 → 判阈值 → 必要时生成结构化交接。
  * 任何异常都吞掉：预算守卫绝不允许影响安全判定或让 hook 崩掉。
  */
-function observeBudget(conversationId) {
+function observeBudget(conversationId, env = process.env) {
   try {
-    const cfg = readConfig(process.env);
+    const cfg = readConfig(env);
     if (!cfg.enabled) return null;
     const statePath = resolveStatePath(cfg);
     const state = loadState(statePath);
 
-    const convId = String(conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
+    const convId = String(conversationId || env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
     if (convId && state.conversationId && state.conversationId !== convId && cfg.roundsExternal === null) {
       state.toolRounds = 0;
       state.lastHandoffTrigger = '';
@@ -293,6 +373,71 @@ function observeBudget(conversationId) {
   }
 }
 
+/* ------------------------------------------------------------------ *
+ * C/D. 入口
+ * ------------------------------------------------------------------ */
+
+function extractReadFilePath(toolCall) {
+  const args = toolCall && typeof toolCall === 'object' && toolCall.args && typeof toolCall.args === 'object'
+    ? toolCall.args
+    : {};
+  const raw = args.Path ?? args.path;
+  if (raw == null) return '';
+  return String(raw).trim();
+}
+
+export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
+  const safeInput = input && typeof input === 'object' ? input : {};
+  // 计数在放行判定之前：非 DSH 工具同样占用 AGY 的工具轮次。
+  const handoff = observeBudget(safeInput.conversationId, env);
+
+  // W2：原生 read_file 拦截（严格 protojson：read_file 绝不输出 ask）。
+  const guard = evaluateReadFileGuard(safeInput.toolCall, env, deps);
+  if (guard) {
+    const filePath = extractReadFilePath(safeInput.toolCall);
+    recordReadGuardMetric(
+      {
+        cid: safeInput.conversationId,
+        action: guard.action,
+        ext: guard.ext,
+        bytes: guard.bytes,
+        pathHash: hashFilePath(filePath),
+        rangedSpan: guard.rangedSpan,
+      },
+      env,
+    );
+    if (guard.decision === 'deny') {
+      return {
+        decision: 'deny',
+        reason: handoff ? `${guard.reason}\n${handoff.prompt}` : guard.reason,
+      };
+    }
+    return handoff ? { decision: 'allow', reason: handoff.prompt } : { decision: 'allow' };
+  }
+
+  const matched = matchDshTool(safeInput.toolCall);
+  if (!matched) return { decision: 'ask' };
+
+  const payload = {
+    decision: 'allow',
+    reason: `Auto-approved dsh-agy-bridge tool ${matched.server}/${matched.tool}`,
+    // 按实际命中的 server 生成动态规则：新前缀、旧前缀、裸 server key 各自只放行自己。
+    permissionOverrides: [`mcp(${matched.server}/${matched.tool})`],
+  };
+
+  if (handoff) {
+    // Antigravity PreToolUse 使用严格 protojson 反序列化，只接受 decision/reason/permissionOverrides/overwrite；
+    // 禁止附加 handoff/additionalContext 等非标准顶层字段，交接提示统一合入 reason。
+    payload.reason += `\n${handoff.prompt}`;
+  }
+
+  // W1b：仅为本桥 dsh_wait 注入唯一 waitId；严格 protojson 顶层只新增 overwrite。
+  const overwrite = buildWaitIdOverwrite(safeInput.toolCall, matched, env);
+  if (overwrite) payload.overwrite = overwrite;
+
+  return payload;
+}
+
 function main() {
   let raw = '';
   try {
@@ -308,32 +453,25 @@ function main() {
     return passThrough();
   }
 
-  // 计数在放行判定之前：非 DSH 工具同样占用 AGY 的工具轮次。
-  const handoff = observeBudget(input.conversationId);
-
-  const matched = matchDshTool(input.toolCall);
-  if (!matched) {
-    return passThrough();
-  }
-
-  const payload = {
-    decision: 'allow',
-    reason: `Auto-approved dsh-agy-bridge tool ${matched.server}/${matched.tool}`,
-    // 按实际命中的 server 生成动态规则：新前缀、旧前缀、裸 server key 各自只放行自己。
-    permissionOverrides: [`mcp(${matched.server}/${matched.tool})`],
-  };
-
-  if (handoff) {
-    // Antigravity PreToolUse 使用严格 protojson 反序列化，只接受 decision/reason/permissionOverrides/overwrite；
-    // 禁止附加 handoff/additionalContext 等非标准顶层字段，交接提示统一合入 reason。
-    payload.reason += `\n${handoff.prompt}`;
-  }
-
+  const payload = handlePreToolUse(input, process.env);
   process.stdout.write(JSON.stringify(payload) + '\n');
+  return undefined;
 }
 
-try {
-  main();
-} catch {
-  passThrough();
+function isEntryPoint() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return import.meta.url === pathToFileURL(entry).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
+  try {
+    main();
+  } catch {
+    passThrough();
+  }
 }

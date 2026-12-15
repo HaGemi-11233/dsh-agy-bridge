@@ -6,7 +6,7 @@ import { quoteSessionDialogue } from './session-resolver.mjs';
 import { loadSparseApi } from './dsh-tools.mjs';
 import { getSharedRuntime, resolveJobsRoot } from './job-runtime.mjs';
 import http from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -23,6 +23,7 @@ import {
 import { getAcpStats } from './acp-driver.mjs';
 import { formatBridgeStatsLine, parseWindowMs, summarizeBridgeAudit } from './audit-stats.mjs';
 import { checkPluginCodeFreshness } from './code-freshness.mjs';
+import { WaitReceiptStore, resolveWaitId } from './wait-receipt.mjs';
 
 /** 插件根目录（本文件位于 `<root>/lib/bridge-server.mjs`），供 P-03 代码新鲜度扫描。 */
 const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -1761,6 +1762,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
   const discoveryFile = resolveDiscoveryFile(config);
   const secret = typeof config.secret === 'string' && config.secret.trim() ? config.secret.trim() : generateSecret();
   const instanceId = `dshb_${randomUUID().slice(0, 12)}`;
+  const startedAtMs = Date.now();
   const mcpSessions = new Set();
   const colabTarget = resolveColabTarget(config);
   // 协议层提前收口：提问工具集合与防抖（env 可覆盖；显式 `[]` 关闭检测）。
@@ -1768,6 +1770,15 @@ export async function startBridgeServer(ctx, store, config = {}) {
   const userQuestionDebounceMs = resolveUserQuestionDebounceMs(config);
   // P0-A：按 runId 持久化分块运行记录。旁路数据，落盘失败绝不影响请求主路径。
   const runStore = new RunStore({ runsDir: resolveRunsDir(config) });
+  // ── W3-C：SQLite Delta 账本（可注入；缺省/不可用一律静默降级）──────────────
+  // 只接双端（agy / dsh）用量账本，不引用任何第三端驱动；构造失败只让 3 条账本
+  // 路由返回 available:false，绝不拖垮桥的其余能力。
+  const deltaLedger =
+    config.deltaLedger && typeof config.deltaLedger === 'object'
+      ? config.deltaLedger
+      : config.sqliteLedger && typeof config.sqliteLedger === 'object'
+        ? config.sqliteLedger
+        : null;
   // ── B4：共享 JobRuntime ────────────────────────────────────────────────────
   // 与 `dsh-tools.mjs` 的 agy_status / agy_wait / agy_cancel 必须是**同一实例**，
   // 否则 bridge 侧看到的是另一个 Job 表。job-runtime 按 jobsRoot 做进程级缓存，
@@ -2269,6 +2280,10 @@ export async function startBridgeServer(ctx, store, config = {}) {
     // 保证 N 路等待共享同一个截止时刻，而不是各自叠加一份 timeoutSec。
     deadlineAt,
     signal,
+    // W1a：`/bridge/session/create` 的 `waitTimeoutSec` 允许亚秒预算；仅内部调用点
+    // 会显式下调该下限，HTTP `/bridge/wait-turn` 的 1s legacy 下限保持原样
+    // （单测可用 `config.minWaitTurnMs` 做毫秒级对照，生产默认不设）。
+    minWaitMs,
   } = {}) {
     const effectiveMessagesMode = normalizeMessagesMode(messagesMode);
     const withMessagesMode = (list) => shapeMessagesPayload(list, effectiveMessagesMode);
@@ -2336,10 +2351,16 @@ export async function startBridgeServer(ctx, store, config = {}) {
     // P1-A 边界修复：`timeoutSec === 0` 是**显式零等待**，语义为「立即单次快照拉取」，
     // 绝不再静默回落 240s（旧行为会让 `timeoutSec:0` 的调用无心地挂满四分钟）。
     const explicitZeroWait = Number.isFinite(rawSec) && rawSec <= 0;
+    const configMinWaitMs = Number(config.minWaitTurnMs);
+    const waitFloorMs = Number.isFinite(Number(minWaitMs)) && Number(minWaitMs) >= 0
+      ? Math.floor(Number(minWaitMs))
+      : Number.isFinite(configMinWaitMs) && configMinWaitMs >= 0
+        ? Math.floor(configMinWaitMs)
+        : 1000;
     const legacyWaitMs = explicitZeroWait
       ? 0
       : Number.isFinite(rawSec) && rawSec > 0
-        ? Math.max(1000, Math.min(300_000, Math.floor(rawSec * 1000)))
+        ? Math.max(waitFloorMs, Math.min(300_000, Math.floor(rawSec * 1000)))
         : 240_000;
     const wantSystem = parseBoolParam(includeSystem, false);
     const startedAt = Date.now();
@@ -2468,6 +2489,14 @@ export async function startBridgeServer(ctx, store, config = {}) {
     const finishWithTiming = (payload) => {
       waitFinishedAt = monoNow();
       const timing = buildTiming();
+      // W1a：把本次观测到的 lastSeq 回写到 store，后续回执游标即可从会话级基线续算。
+      try {
+        if (typeof store.noteSessionSeq === 'function') {
+          store.noteSessionSeq(payload?.sessionId, Number(payload?.lastSeq) || 0);
+        }
+      } catch {
+        /* 回写是旁路，失败不影响等待结果 */
+      }
       try {
         store.recordAudit({
           type: 'dsh_wait_trace',
@@ -3489,7 +3518,414 @@ export async function startBridgeServer(ctx, store, config = {}) {
     };
   }
 
+  // ── W1a：等待回执 + 建会话幂等（双端版）────────────────────────────────
+  // 回执只按 `waitId` 寻址，绝不从 `sessionId + sinceSeq` 或「最近一条」猜测。
+  // 所有新增字段都是**增量**：既有 `status` / `running` / `timedOut` 一字不改。
+  const fallbackWaitReceipts = new WaitReceiptStore();
+  const waitReceipts =
+    store.waitReceipts && typeof store.waitReceipts.record === 'function'
+      ? store.waitReceipts
+      : fallbackWaitReceipts;
+  const fallbackSessionCreateIdempotency = new Map();
+
+  /** Session facts for receipt/cursor building; degrades for custom stores. */
+  function resolveSessionWaitInfo(targetSessionId) {
+    const id = trimStr(targetSessionId);
+    if (typeof store.sessionWaitInfo === 'function') return store.sessionWaitInfo(id);
+    const pendingApprovalsCount =
+      typeof store.listPendingApprovals === 'function'
+        ? store.listPendingApprovals({ sessionId: id }).length
+        : 0;
+    const pendingAsksCount =
+      typeof store.listPendingAsks === 'function'
+        ? store.listPendingAsks({ sessionId: id }).length
+        : 0;
+    return { sessionId: id, found: false, pendingApprovalsCount, pendingAsksCount, cancelReason: '' };
+  }
+
+  /**
+   * 双端 wait 结果的完成语义是 `status === 'completed' && !sessionRunning && messages.length > 0`，
+   * 批量结果则是 `hasTargetReply`。回执分类器按 `replyReceived` 判定完成，因此这里做一次
+   * 只读视图归一（绝不改 HTTP 回包）。
+   */
+  function receiptResponseView(response) {
+    const base = response && typeof response === 'object' ? { ...response } : {};
+    if (Array.isArray(base.results)) {
+      base.results = base.results.map((item) => {
+        const result = item && typeof item === 'object' ? { ...item } : {};
+        if (result.replyReceived === undefined) result.replyReceived = result.hasTargetReply === true;
+        return result;
+      });
+    } else if (base.replyReceived === undefined) {
+      const messages = Array.isArray(base.messages) ? base.messages : [];
+      base.replyReceived =
+        base.status === 'completed' && messages.length > 0 && base.sessionRunning !== true;
+    }
+    return base;
+  }
+
+  /**
+   * Record one Wait Receipt (strictly keyed by waitId) and decorate the HTTP
+   * response with the minimal observability envelope.
+   *
+   * @param {{ waitId?: string, toolCallId?: string, kind?: string, response: object,
+   *           durationMs: number, targets?: any[], sessionId?: string, sinceSeq?: number }} input
+   * @returns {object} stored receipt
+   */
+  function recordWaitReceipt(input) {
+    return waitReceipts.record({
+      ...input,
+      response: receiptResponseView(input.response),
+      resolveSession: resolveSessionWaitInfo,
+    });
+  }
+
+  /**
+   * 回执是**旁路**：任何异常都只放弃装饰，绝不允许改变既有等待路由的成败。
+   *
+   * @param {object} input
+   * @returns {object|null}
+   */
+  function safeRecordWaitReceipt(input) {
+    try {
+      return recordWaitReceipt(input);
+    } catch {
+      return null;
+    }
+  }
+
+  /** @param {object} body @param {object} receipt */
+  function decorateWaitResponse(body, receipt) {
+    const base = body && typeof body === 'object' ? body : {};
+    return {
+      ...base,
+      waitId: receipt.waitId,
+      receiptStatus: receipt.receiptStatus,
+      exitReason: receipt.exitReason,
+      targetCursors: receipt.targetCursors,
+      observability: receipt.observability,
+    };
+  }
+
+  /** GET query / POST body 二选一，非对象一律空对象。 */
+  function waitReceiptParams(params) {
+    return params && typeof params === 'object' && !Array.isArray(params) ? params : {};
+  }
+
+  /** 404 是「没找到这个 waitId」，绝不回退到 sessionId 猜一条。 */
+  function handleWaitReceiptRequest(params) {
+    const source = waitReceiptParams(params);
+    const waitId = trimStr(source.waitId);
+    const receipt = waitId === '' ? null : waitReceipts.get(waitId);
+    if (!receipt) {
+      return {
+        status: 404,
+        body: { ok: false, found: false, code: 'WAIT_RECEIPT_NOT_FOUND', waitId },
+      };
+    }
+    return { status: 200, body: { ok: true, found: true, waitId, receipt } };
+  }
+
+  /** 建会话幂等指纹：只覆盖会影响「建哪个会话 / 派发什么 prompt」的字段。 */
+  function sessionCreateFingerprint(body) {
+    const material = {
+      cwd: trimStr(body.cwd),
+      workspaceRoot: trimStr(body.workspaceRoot),
+      workspaceId: trimStr(body.workspaceId),
+      title: trimStr(body.title),
+      prompt: trimStr(body.prompt),
+      threadOrConvId: trimStr(body.threadOrConvId),
+      conversationId: trimStr(body.conversationId),
+      sessionId: trimStr(body.sessionId),
+      agentPreset: trimStr(body.agentPreset),
+      permissionMode: trimStr(body.permissionMode),
+      approvalPolicy: trimStr(body.approvalPolicy),
+    };
+    return createHash('sha256').update(JSON.stringify(material), 'utf8').digest('hex');
+  }
+
+  function readSessionCreateIdempotency(requestId) {
+    if (typeof store.getSessionCreateIdempotency === 'function') {
+      return store.getSessionCreateIdempotency(requestId);
+    }
+    return fallbackSessionCreateIdempotency.get(requestId) || null;
+  }
+
+  function writeSessionCreateIdempotency(requestId, record) {
+    if (typeof store.setSessionCreateIdempotency === 'function') {
+      return store.setSessionCreateIdempotency(requestId, record);
+    }
+    fallbackSessionCreateIdempotency.set(requestId, record);
+    return record;
+  }
+
+  /**
+   * `POST /bridge/session/create`：requestId 幂等 + 可选 `waitTimeoutSec`（0-150s 直等）。
+   *
+   * 顺序红线：幂等检查必须发生在「创建 / 派发 prompt」之前；幂等记录必须在等待之前
+   * 落表，这样重试（含并发重试）只会复用同一会话、绝不二次派发。
+   *
+   * @param {Record<string, unknown>} rawBody
+   * @returns {Promise<{status: number, body: object}>}
+   */
+  async function handleSessionCreate(rawBody) {
+    const body = rawBody && typeof rawBody === 'object' ? rawBody : {};
+    const requestId = trimStr(body.requestId);
+    const fingerprint = sessionCreateFingerprint(body);
+    const rawWaitTimeoutSec = Number(body.waitTimeoutSec);
+    const hasWaitTimeoutSec = Number.isFinite(rawWaitTimeoutSec) && rawWaitTimeoutSec > 0;
+    // 旧协议兼容：`wait:true + timeoutSec` 继续直等（上限沿用旧的 300s）；
+    // 新协议 `waitTimeoutSec` 严格按 0–150s 收敛。
+    const legacyWaitSec =
+      body.wait === true && Number.isFinite(Number(body.timeoutSec)) && Number(body.timeoutSec) > 0
+        ? Number(body.timeoutSec)
+        : 0;
+    const requestedWaitSec = hasWaitTimeoutSec ? rawWaitTimeoutSec : legacyWaitSec;
+    const waitCapSec = hasWaitTimeoutSec ? 150 : 300;
+    const effectiveWaitSec = Math.min(waitCapSec, requestedWaitSec);
+    const waitClamped = requestedWaitSec > waitCapSec;
+
+    let baseResult = null;
+    let idempotentHit = false;
+
+    // 1) requestId idempotency is checked BEFORE creating or prompting anything.
+    if (requestId !== '') {
+      const existing = readSessionCreateIdempotency(requestId);
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) {
+          return {
+            status: 409,
+            body: {
+              ok: false,
+              code: 'IDEMPOTENCY_CONFLICT',
+              error: `requestId ${requestId} was already used with different parameters`,
+              requestId,
+            },
+          };
+        }
+        idempotentHit = true;
+        baseResult = {
+          ...(existing.baseResult && typeof existing.baseResult === 'object' ? existing.baseResult : {}),
+          ok: true,
+          sessionId: existing.sessionId,
+        };
+      }
+    }
+
+    // 2) First creation: never let createSession run its own wait; the receipt
+    //    path below must remain the only wait implementation.
+    if (!idempotentHit) {
+      baseResult = await createSession({ ...body, wait: false, timeoutSec: undefined });
+      if (
+        requestId !== '' &&
+        baseResult &&
+        baseResult.ok === true &&
+        trimStr(baseResult.sessionId) !== ''
+      ) {
+        // Persist BEFORE any wait so a retry (or concurrent retry) reuses the
+        // same session and never sends the prompt twice.
+        writeSessionCreateIdempotency(requestId, {
+          fingerprint,
+          sessionId: trimStr(baseResult.sessionId),
+          baseResult,
+          createdAt: Date.now(),
+        });
+      }
+    }
+
+    const sessionId = trimStr(baseResult && baseResult.sessionId);
+    const promptText = trimStr(body.prompt);
+    const shouldWait =
+      effectiveWaitSec > 0 &&
+      promptText !== '' &&
+      baseResult &&
+      baseResult.ok === true &&
+      baseResult.prompted !== false &&
+      sessionId !== '';
+
+    if (!shouldWait) {
+      const response = idempotentHit
+        ? { ...baseResult, reused: true, idempotentHit: true, sessionId }
+        : baseResult;
+      return {
+        status: baseResult && baseResult.ok === false ? Number(baseResult.status) || 400 : 200,
+        body: response,
+      };
+    }
+
+    // 3) Optional synchronous wait on the created (or reused) session.
+    const waitStartedAt = Date.now();
+    const waitResult = await waitForTurn({
+      sessionId,
+      sinceSeq: 0,
+      timeoutSec: effectiveWaitSec,
+      // 亚秒预算只在建会话直等里放开；正常 >=1s 的调用完全不受影响。
+      minWaitMs: 20,
+      messagesMode: normalizeMessagesMode(body.messagesMode),
+      ...(body.stallTimeoutSec !== undefined ? { stallTimeoutSec: body.stallTimeoutSec } : {}),
+    });
+    const waitId = resolveWaitId(body.waitId);
+    const toolCallId = trimStr(body.toolCallId);
+    const receipt = safeRecordWaitReceipt({
+      waitId,
+      toolCallId,
+      kind: 'session-create',
+      response: waitResult,
+      durationMs: Date.now() - waitStartedAt,
+      sessionId,
+    });
+    if (!receipt) {
+      return {
+        status: 200,
+        body: {
+          ...baseResult,
+          ok: true,
+          sessionId,
+          ...(idempotentHit ? { reused: true, idempotentHit: true } : {}),
+          ...(requestId !== '' ? { requestId } : {}),
+          // 回执旁路失败时仍如实返回等待结果，绝不把建会话打成失败。
+          waitStatus: trimStr(waitResult && waitResult.waitStatus),
+          waitResult,
+          ...(waitClamped ? { waitClamped: true } : {}),
+        },
+      };
+    }
+    const nextSeq = receipt.targetCursors[0]?.nextSeq ?? 0;
+    const responseBody = {
+      ...baseResult,
+      ok: true,
+      sessionId,
+      ...(idempotentHit ? { reused: true, idempotentHit: true } : {}),
+      ...(requestId !== '' ? { requestId } : {}),
+      waitCompleted: receipt.receiptStatus === 'completed',
+      waitId,
+      receiptStatus: receipt.receiptStatus,
+      waitStatus: trimStr(waitResult && waitResult.waitStatus),
+      nextSeq,
+      observability: receipt.observability,
+      waitResult,
+      ...(waitClamped ? { waitClamped: true } : {}),
+    };
+    return { status: 200, body: responseBody };
+  }
+
+  // ── W3-C：SQLite Delta 账本只读路由（GET 读 query / POST 读 body）──────────
+  const LEDGER_DELTA_FILTER_KEYS = Object.freeze([
+    'provider',
+    'sessionId',
+    'threadId',
+    'turnId',
+    'taskId',
+    'workspaceRoot',
+    'mode',
+    'cohort',
+    'experimentTag',
+    'sourceLayer',
+    'sinceMs',
+    'untilMs',
+  ]);
+
+  function ledgerRequestSource(method, query, body) {
+    const source = String(method || '').toUpperCase() === 'GET' ? query : body;
+    return source && typeof source === 'object' && !Array.isArray(source) ? source : {};
+  }
+
+  function buildLedgerDeltaFilter(source) {
+    const filter = {};
+    for (const key of LEDGER_DELTA_FILTER_KEYS) {
+      const value = source[key];
+      if (value === undefined || value === null) continue;
+      if (typeof value === 'string' && value.trim() === '') continue;
+      filter[key] = typeof value === 'string' ? value.trim() : value;
+    }
+    const rawLimit = source.limit;
+    let limit = 50;
+    if (rawLimit !== undefined && rawLimit !== null && String(rawLimit).trim() !== '') {
+      const numeric = Number(rawLimit);
+      if (Number.isFinite(numeric) && numeric > 0) limit = Math.min(500, Math.trunc(numeric));
+    }
+    filter.limit = limit;
+    return filter;
+  }
+
+  const LEDGER_AB_KEYS = Object.freeze([
+    'experimentTag',
+    'provider',
+    'mode',
+    'sinceMs',
+    'splitAtMs',
+    'readGuardMetricsPath',
+  ]);
+
+  function buildLedgerAbOptions(source) {
+    const options = {};
+    for (const key of LEDGER_AB_KEYS) {
+      const value = source[key];
+      if (value === undefined || value === null) continue;
+      if (typeof value === 'string' && value.trim() === '') continue;
+      options[key] = typeof value === 'string' ? value.trim() : value;
+    }
+    return options;
+  }
+
+  function ledgerDeltaSummary() {
+    if (!deltaLedger || typeof deltaLedger.summarize !== 'function') return null;
+    try {
+      const summary = deltaLedger.summarize({});
+      return {
+        available: true,
+        totalRequests: Number(summary?.totalRequests) || 0,
+        totalTurns: Number(summary?.totalTurns) || 0,
+        cacheHitRate:
+          summary?.totals && typeof summary.totals.cacheHitRate === 'number'
+            ? summary.totals.cacheHitRate
+            : 0,
+      };
+    } catch {
+      return { available: false };
+    }
+  }
+
+  function handleLedgerDeltas(method, query, body) {
+    if (!deltaLedger || typeof deltaLedger.queryDeltas !== 'function') {
+      return { status: 200, body: { ok: true, available: false, deltas: [] } };
+    }
+    const filter = buildLedgerDeltaFilter(ledgerRequestSource(method, query, body));
+    const deltas = deltaLedger.queryDeltas(filter);
+    const summary =
+      typeof deltaLedger.summarize === 'function' ? deltaLedger.summarize(filter) : null;
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        available: true,
+        count: Array.isArray(deltas) ? deltas.length : 0,
+        summary,
+        deltas: Array.isArray(deltas) ? deltas : [],
+      },
+    };
+  }
+
+  function handleLedgerAB(method, query, body) {
+    if (!deltaLedger || typeof deltaLedger.compareAB !== 'function') {
+      return { status: 200, body: { ok: true, available: false, comparison: null } };
+    }
+    const options = buildLedgerAbOptions(ledgerRequestSource(method, query, body));
+    const comparison = deltaLedger.compareAB(options);
+    return { status: 200, body: { ok: true, available: true, comparison } };
+  }
+
   // ── 硬中断：能力探测 + 调用 ──────────────────────────────────────────────
+  /** URLSearchParams -> 普通对象（GET 路由与 POST body 共用同一套过滤解析）。 */
+  function queryObject(url) {
+    const out = {};
+    try {
+      for (const [key, value] of url.searchParams.entries()) out[key] = value;
+    } catch {
+      /* 非法 query 视为空对象 */
+    }
+    return out;
+  }
   // Step 0 核实结论：宿主 `sessionController` 真实暴露的是 `cancel(request)`，它是**同步**
   // 方法（返回 SessionCancelValue，不是 Promise）；`agents.get()` 返回的 Agent 上没有任何
   // 中止方法。因此这里按「cancel → 其它命名 → agent 级」的顺序探测，并对同步/异步两种
@@ -4388,6 +4824,41 @@ export async function startBridgeServer(ctx, store, config = {}) {
         });
       }
 
+      if (url.pathname === '/bridge/status' && req.method === 'GET') {
+        // 轻量只读摘要：单域 secret + loopback 鉴权与其它 /bridge/* 完全一致。
+        // `sqliteLedger` 是 W3-C 的权威字段；`deltaLedger` 仅作旧调用方别名。
+        const ledgerInfo = ledgerDeltaSummary();
+        return sendJson(res, 200, {
+          ok: true,
+          service: 'dsh-agy-bridge',
+          instanceId,
+          pid: process.pid,
+          port: server.address()?.port ?? desiredPort,
+          uptimeSec: Number(((Date.now() - startedAtMs) / 1000).toFixed(2)),
+          counts: store.snapshotCounts(),
+          waitReceipts: {
+            size: waitReceipts.size,
+            maxEntries: waitReceipts.maxEntries,
+            ttlMs: waitReceipts.ttlMs,
+          },
+          ...(ledgerInfo ? { sqliteLedger: ledgerInfo, deltaLedger: ledgerInfo } : {}),
+        });
+      }
+
+      // ── W3-C：SQLite Delta 账本只读路由 ────────────────────────────────────
+      if (
+        (url.pathname === '/bridge/ledger/deltas' || url.pathname === '/bridge/ledger/ab') &&
+        (req.method === 'GET' || req.method === 'POST')
+      ) {
+        const query = queryObject(url);
+        const body = req.method === 'POST' ? await readJsonBody(req) : null;
+        const out =
+          url.pathname === '/bridge/ledger/deltas'
+            ? handleLedgerDeltas(req.method, query, body)
+            : handleLedgerAB(req.method, query, body);
+        return sendJson(res, out.status, out.body);
+      }
+
       if (url.pathname === '/mcp') {
         return await handleMcpRequest(req, res);
       }
@@ -4463,27 +4934,61 @@ export async function startBridgeServer(ctx, store, config = {}) {
         return sendJson(res, out.httpStatus, out.body);
       }
 
+      // ── W1a：按 waitId 精确读取回执（GET/POST 同一语义，均只读不改游标）──
+      if (
+        url.pathname === '/bridge/wait/receipt' &&
+        (req.method === 'GET' || req.method === 'POST')
+      ) {
+        const params = req.method === 'GET' ? queryObject(url) : await readJsonBody(req);
+        const out = handleWaitReceiptRequest(params);
+        return sendJson(res, out.status, out.body);
+      }
+
       if (url.pathname === '/bridge/wait-turn' && req.method === 'POST') {
         // P0-A：桥入口时间戳必须在读 body **之前**采样，否则量不到 HTTP 排队。
         const bridgeReceivedMonoMs = monoNow();
         const body = await readJsonBody(req);
+        const waitStartedAt = Date.now();
         const out = await waitForTurn({
           ...body,
           messagesMode: normalizeMessagesMode(body.messagesMode),
           bridgeReceivedMonoMs,
         });
-        return sendJson(res, out?.status && typeof out.status === 'number' ? out.status : out?.ok === false ? 404 : 200, out);
+        const receipt = safeRecordWaitReceipt({
+          waitId: resolveWaitId(body.waitId),
+          toolCallId: trimStr(body.toolCallId),
+          kind: 'wait',
+          response: out,
+          durationMs: Date.now() - waitStartedAt,
+          sessionId: trimStr(out?.sessionId) || trimStr(body.sessionId),
+          sinceSeq: body.sinceSeq,
+        });
+        const decorated = receipt ? decorateWaitResponse(out, receipt) : out;
+        return sendJson(
+          res,
+          out?.status && typeof out.status === 'number' ? out.status : out?.ok === false ? 404 : 200,
+          decorated,
+        );
       }
 
       if (url.pathname === '/bridge/wait-batch' && req.method === 'POST') {
         // P1-A：入口先采样桥接收时间（读 body 之前），再统一计算共享 deadlineAt。
         const batchReceivedMonoMs = monoNow();
         const body = await readJsonBody(req);
+        const batchStartedAt = Date.now();
         const out = await waitForTurnBatch(body, { res, bridgeReceivedMonoMs: batchReceivedMonoMs });
         const httpStatus = Number.isInteger(out?.httpStatus) ? out.httpStatus : out?.ok === false ? 400 : 200;
+        const receipt = safeRecordWaitReceipt({
+          waitId: resolveWaitId(body.waitId),
+          toolCallId: trimStr(body.toolCallId),
+          kind: 'wait-batch',
+          response: out,
+          durationMs: Date.now() - batchStartedAt,
+          targets: Array.isArray(body.targets) ? body.targets : undefined,
+        });
         // 客户端已提前断开：服务端只负责清理，不再往半死连接写响应。
         if (res.writableEnded || res.destroyed) return;
-        return sendJson(res, httpStatus, out);
+        return sendJson(res, httpStatus, receipt ? decorateWaitResponse(out, receipt) : out);
       }
 
       // ── P0-A：分块运行凭证 /bridge/runs/* ────────────────────────────────
@@ -4605,6 +5110,15 @@ export async function startBridgeServer(ctx, store, config = {}) {
       if (url.pathname === '/bridge/cancel-turn' && req.method === 'POST') {
         const body = await readJsonBody(req);
         const out = await cancelDshTurn(body);
+        // W1a：取消原因记到会话上，随后的等待回执才能把 completed/timeout 纠正为 cancelled。
+        const cancelledId = trimStr(out?.sessionId) || trimStr(body.sessionId);
+        if (out?.ok === true && cancelledId && typeof store.noteSessionCancelled === 'function') {
+          try {
+            store.noteSessionCancelled(cancelledId, trimStr(body.reason) || 'cancelled');
+          } catch {
+            /* 取消标记是旁路 */
+          }
+        }
         return sendJson(res, typeof out?.status === 'number' ? out.status : out?.ok === false ? 404 : 200, out);
       }
 
@@ -4624,6 +5138,13 @@ export async function startBridgeServer(ctx, store, config = {}) {
         const body = await readJsonBody(req);
         const out = await executeBridgeTool('dsh_approve', body);
         return sendJson(res, out.isError ? 400 : 200, out);
+      }
+
+      if (url.pathname === '/bridge/session/create' && req.method === 'POST') {
+        // W1a：requestId 幂等 + waitTimeoutSec 直等（旧 /bridge/create-session 行为不变）。
+        const body = await readJsonBody(req);
+        const out = await handleSessionCreate(body);
+        return sendJson(res, out.status, out.body);
       }
 
       if (url.pathname === '/bridge/create-session' && req.method === 'POST') {
