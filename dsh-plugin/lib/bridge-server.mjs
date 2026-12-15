@@ -7,7 +7,7 @@ import { loadSparseApi } from './dsh-tools.mjs';
 import { getSharedRuntime, resolveJobsRoot } from './job-runtime.mjs';
 import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +29,12 @@ import { WaitReceiptStore, resolveWaitId } from './wait-receipt.mjs';
 const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url));
 import * as bridgeStoreModule from './bridge-store.mjs';
 import { RunStore, sanitizeChunkId, sanitizeRunId } from './run-store.mjs';
+import {
+  HOST_METADATA_DIRS,
+  WorkspaceLeaseManager,
+  auditWorkspaceDiff,
+  captureBaselineSnapshot,
+} from './workspace-lease.mjs';
 import {
   createBridgeLifecycle,
   defaultLifecycleFilePath,
@@ -1770,6 +1776,17 @@ export async function startBridgeServer(ctx, store, config = {}) {
   const userQuestionDebounceMs = resolveUserQuestionDebounceMs(config);
   // P0-A：按 runId 持久化分块运行记录。旁路数据，落盘失败绝不影响请求主路径。
   const runStore = new RunStore({ runsDir: resolveRunsDir(config) });
+  // ── Wave B2：工作区租约（单写互斥）+ 会话级基线快照守卫 ────────────────────
+  const leaseStoreFile =
+    trimStr(config.leaseStorePath) ||
+    trimStr(config.leasesFilePath) ||
+    join(resolveBridgeStateDir(config), 'workspace-leases.json');
+  const leaseManager =
+    config.workspaceLeaseManager && typeof config.workspaceLeaseManager === 'object'
+      ? config.workspaceLeaseManager
+      : new WorkspaceLeaseManager({ stateFile: leaseStoreFile, storePath: leaseStoreFile });
+  // key = sessionId；记录该会话的租约、模式、ownedFiles 与基线快照（回合末核账用）。
+  const sessionWorkspaceGuard = new Map();
   // ── W3-C：SQLite Delta 账本（可注入；缺省/不可用一律静默降级）──────────────
   // 只接双端（agy / dsh）用量账本，不引用任何第三端驱动；构造失败只让 3 条账本
   // 路由返回 available:false，绝不拖垮桥的其余能力。
@@ -1957,8 +1974,62 @@ export async function startBridgeServer(ctx, store, config = {}) {
       baselineSeq,
       expectedOutputs: Array.isArray(opts.expectedOutputs) ? opts.expectedOutputs : [],
       traceId: trimStr(opts.traceId),
+      ...(trimStr(opts.workspaceRoot) ? { workspaceRoot: trimStr(opts.workspaceRoot) } : {}),
+      ...(trimStr(opts.leaseId) ? { leaseId: trimStr(opts.leaseId) } : {}),
+      ...(opts.leaseMode === 'write' || opts.leaseMode === 'read' ? { leaseMode: opts.leaseMode } : {}),
+      ...(Number.isFinite(Number(opts.fencingToken)) && opts.fencingToken !== null && opts.fencingToken !== undefined
+        ? { fencingToken: Number(opts.fencingToken) }
+        : {}),
+      ...(Array.isArray(opts.ownedFiles) && opts.ownedFiles.length > 0 ? { ownedFiles: opts.ownedFiles } : {}),
     });
     return { runId, chunkId, sessionId, baselineSeq };
+  }
+
+  /** 释放租约（fail-soft）：桥内所有收口路径共用。 */
+  function releaseLeaseSafe(leaseId, fencingToken) {
+    if (!leaseId) return null;
+    try {
+      return leaseManager.releaseLease({ leaseId, fencingToken });
+    } catch {
+      return null;
+    }
+  }
+
+  /** 解析本次建会话对应的真实工作区根（显式 cwd 优先，其次 workspaceId 对应路径）。 */
+  function resolveLeaseWorkspaceRoot(opts) {
+    const requestedCwd = trimStr(opts?.cwd);
+    if (requestedCwd) return resolve(requestedCwd);
+    const workspaceId = trimStr(opts?.workspaceId);
+    if (!workspaceId) return '';
+    const ws = findWorkspaceById(getService(ctx, 'workspaceRegistry'), workspaceId);
+    const wsPath = trimStr(ws?.path);
+    return wsPath ? resolve(wsPath) : '';
+  }
+
+  function isExistingDirectory(target) {
+    if (!target) return false;
+    try {
+      return existsSync(target) && statSync(target).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
+  /** 精简审计摘要（与 RunStore.workspaceAudit 同形状）。 */
+  function buildWorkspaceAuditSummary(audit) {
+    if (!audit || typeof audit !== 'object') return null;
+    return {
+      ok: audit.ok === true,
+      scopeViolation: audit.scopeViolation === true,
+      freezeRequired: audit.freezeRequired === true,
+      mode: audit.mode === 'read' ? 'read' : 'write',
+      outOfScopeFiles: Array.isArray(audit.outOfScopeFiles) ? audit.outOfScopeFiles : [],
+      inScopeFiles: Array.isArray(audit.inScopeFiles) ? audit.inScopeFiles : [],
+      hostMetadataSideEffects: Array.isArray(audit.hostMetadataSideEffects) ? audit.hostMetadataSideEffects : [],
+      cleanedHostMetadata: Array.isArray(audit.cleanedHostMetadata) ? audit.cleanedHostMetadata : [],
+      changedCount: Number.isFinite(Number(audit.changedCount)) ? Number(audit.changedCount) : 0,
+      auditedAt: new Date().toISOString(),
+    };
   }
 
   const blockedSessions = new Set();
@@ -1994,46 +2065,226 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
   async function createSession(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
+    // ── Wave B2：派发前先拿工作区租约（单写互斥）+ 采样基线快照 ──────────────
+    const leaseRoot = resolveLeaseWorkspaceRoot(opts);
+    const explicitLeaseMode =
+      opts.leaseMode === 'write' || opts.leaseMode === 'read' ? opts.leaseMode : '';
+    const requestedRunId = trimStr(opts.runId);
+    const requestedChunkId = trimStr(opts.chunkId);
+    const hasRunChunk = Boolean(requestedRunId && requestedChunkId);
+    const permissionModeForLease =
+      trimStr(opts.permissionMode) || trimStr(config.defaultSessionPermissionMode);
+    const effectiveLeaseMode =
+      explicitLeaseMode ||
+      (['read-only', 'readonly'].includes(permissionModeForLease.toLowerCase()) ? 'read' : 'write');
+    const ownedFiles = Array.isArray(opts.ownedFiles)
+      ? opts.ownedFiles
+      : Array.isArray(opts.expectedOutputs)
+        ? opts.expectedOutputs
+        : [];
+    const shouldAcquireLease =
+      opts.acquireLease !== false && leaseRoot !== '' && (explicitLeaseMode !== '' || hasRunChunk);
+
+    let leaseInfo = null;
+    if (shouldAcquireLease) {
+      const leaseRunId = requestedRunId || 'adhoc';
+      const leaseChunkId = requestedChunkId || randomUUID();
+      let leaseRes;
+      try {
+        leaseRes = leaseManager.acquireLease({
+          workspaceRoot: leaseRoot,
+          runId: leaseRunId,
+          chunkId: leaseChunkId,
+          mode: effectiveLeaseMode,
+          ownedFiles,
+          ...(opts.leaseTtlMs !== undefined && Number.isFinite(Number(opts.leaseTtlMs))
+            ? { ttlMs: Number(opts.leaseTtlMs) }
+            : {}),
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          status: 400,
+          code: err?.code || 'LEASE_ACQUIRE_FAILED',
+          error: err?.message || String(err),
+        };
+      }
+      if (!leaseRes || leaseRes.ok !== true) {
+        if (leaseRes?.code === 'WRITE_LEASE_CONFLICT') {
+          return {
+            ok: false,
+            status: 409,
+            code: 'WRITE_LEASE_CONFLICT',
+            error: 'workspace write lease conflict',
+            conflict: leaseRes.conflict,
+          };
+        }
+        return {
+          ok: false,
+          status: Number(leaseRes?.status) || 400,
+          code: leaseRes?.code || 'LEASE_ACQUIRE_FAILED',
+          error: leaseRes?.error || 'workspace lease acquisition failed',
+          ...(leaseRes?.conflict ? { conflict: leaseRes.conflict } : {}),
+        };
+      }
+      leaseInfo = {
+        leaseId: leaseRes.leaseId || leaseRes.lease?.leaseId || '',
+        fencingToken: leaseRes.fencingToken ?? leaseRes.lease?.fencingToken ?? null,
+        mode: leaseRes.lease?.mode || effectiveLeaseMode,
+        workspaceRoot: leaseRoot,
+        ownedFiles: Array.isArray(leaseRes.lease?.ownedFiles)
+          ? leaseRes.lease.ownedFiles.slice()
+          : ownedFiles.slice(),
+      };
+    }
+
+    const effectiveOwnedFiles = leaseInfo ? leaseInfo.ownedFiles : ownedFiles;
+    let guard = null;
+    if (isExistingDirectory(leaseRoot)) {
+      const wantFullBaseline =
+        leaseInfo !== null || opts.captureBaseline === true || ownedFiles.length > 0;
+      if (wantFullBaseline) {
+        let baseline = null;
+        try {
+          baseline = captureBaselineSnapshot(leaseRoot, {
+            ...(Array.isArray(opts.baselineIgnore) ? { ignore: opts.baselineIgnore } : {}),
+          });
+        } catch {
+          baseline = null;
+        }
+        guard = {
+          workspaceRoot: leaseRoot,
+          baseline,
+          lightweight: false,
+          hostMetadataPresent: baseline?.hostMetadataPresent || null,
+          mode: leaseInfo ? leaseInfo.mode : effectiveLeaseMode,
+          ownedFiles: effectiveOwnedFiles,
+          leaseId: leaseInfo?.leaseId || '',
+          fencingToken: leaseInfo?.fencingToken ?? null,
+          keepLeaseOnViolation: opts.keepLeaseOnViolation === true,
+          cleanupHostMetadata:
+            opts.cleanupHostMetadata !== false && config.cleanupHostMetadata !== false,
+          runId: requestedRunId,
+          chunkId: requestedChunkId,
+          audited: false,
+        };
+      } else if (opts.cleanupHostMetadata !== false && config.cleanupHostMetadata !== false) {
+        let hostMetadataPresent = null;
+        try {
+          hostMetadataPresent = {};
+          for (const dir of HOST_METADATA_DIRS) {
+            hostMetadataPresent[dir] = existsSync(join(leaseRoot, dir));
+          }
+        } catch {
+          hostMetadataPresent = null;
+        }
+        if (hostMetadataPresent) {
+          guard = {
+            workspaceRoot: leaseRoot,
+            baseline: null,
+            lightweight: true,
+            hostMetadataPresent,
+            mode: effectiveLeaseMode,
+            ownedFiles: effectiveOwnedFiles,
+            leaseId: '',
+            fencingToken: null,
+            keepLeaseOnViolation: false,
+            cleanupHostMetadata: true,
+            runId: requestedRunId,
+            chunkId: requestedChunkId,
+            audited: false,
+          };
+        }
+      }
+    }
+
+    let selectedSessionId = '';
+    let dispatchedChunk = null;
+    const releaseFailedLease = () => {
+      if (selectedSessionId) {
+        const current = sessionWorkspaceGuard.get(selectedSessionId);
+        if (current === guard) sessionWorkspaceGuard.delete(selectedSessionId);
+      }
+      if (guard) guard.audited = true;
+      if (leaseInfo?.leaseId) releaseLeaseSafe(leaseInfo.leaseId, leaseInfo.fencingToken);
+    };
+
     // 关键修复：分块登记/基线采样由 onSessionSelected 在「最终会话已选定」后触发，
     // 不再在这里先登记空会话（复用路径会因此把旧消息误收成本次回复）。
-    let dispatchedChunk = null;
-    const out = await createDshSession(ctx, store, opts, {
-      config,
-      lifecycle,
-      blockSession: id => blockedSessions.add(id),
-      defaultSessionPermissionMode: config.defaultSessionPermissionMode,
-      defaultSessionApprovalPolicy: config.defaultSessionApprovalPolicy,
-      sendPromptToDsh,
-      waitForTurn,
-      onSessionSelected: async ({ sessionId: selectedId, reused: selectedReused }) => {
-        dispatchedChunk = await beginRunChunk({
-          runId: opts.runId,
-          chunkId: opts.chunkId,
-          sessionId: selectedId,
-          reused: selectedReused === true,
-          expectedOutputs: opts.expectedOutputs,
-          traceId: opts.traceId,
-        });
-      },
-      colabWorkspacePath: colabTarget.path,
-      colabWorkspaceTitle: colabTarget.title,
-    });
-    if (!dispatchedChunk) return out;
+    let out;
     try {
-      // prompt + wait:true 时内部 waitForTurn 已把状态推到 reply_received，
-      // 这里只在仍是 dispatched 时补 running，绝不降级已收口状态。
-      const current = runStore.getChunk(dispatchedChunk.runId, dispatchedChunk.chunkId);
-      if (!current || current.workerState === 'dispatched') {
-        runStore.setWorkerState(
-          dispatchedChunk.runId,
-          dispatchedChunk.chunkId,
-          !out.ok ? 'failed' : out.prompted ? 'running' : 'dispatched',
-        );
-      }
-    } catch {
-      /* RunStore 是旁路，登记失败不影响建会话结果 */
+      out = await createDshSession(ctx, store, opts, {
+        config,
+        lifecycle,
+        blockSession: id => blockedSessions.add(id),
+        defaultSessionPermissionMode: config.defaultSessionPermissionMode,
+        defaultSessionApprovalPolicy: config.defaultSessionApprovalPolicy,
+        sendPromptToDsh,
+        waitForTurn,
+        onSessionSelected: async ({ sessionId: selectedId, reused: selectedReused }) => {
+          selectedSessionId = selectedId;
+          if (guard) {
+            guard.runId = requestedRunId;
+            guard.chunkId = requestedChunkId;
+            sessionWorkspaceGuard.set(selectedId, guard);
+          }
+          dispatchedChunk = await beginRunChunk({
+            runId: opts.runId,
+            chunkId: opts.chunkId,
+            sessionId: selectedId,
+            reused: selectedReused === true,
+            expectedOutputs: opts.expectedOutputs,
+            traceId: opts.traceId,
+            ...(guard
+              ? {
+                  workspaceRoot: guard.workspaceRoot,
+                  leaseId: guard.leaseId,
+                  leaseMode: guard.mode,
+                  ...(Number.isFinite(guard.fencingToken) ? { fencingToken: guard.fencingToken } : {}),
+                  ownedFiles: guard.ownedFiles,
+                }
+              : {}),
+          });
+        },
+        colabWorkspacePath: colabTarget.path,
+        colabWorkspaceTitle: colabTarget.title,
+      });
+    } catch (err) {
+      releaseFailedLease();
+      throw err;
     }
-    return { ...out, _run: { ...dispatchedChunk } };
+    if (!out || out.ok !== true) releaseFailedLease();
+
+    let result = out;
+    if (dispatchedChunk) {
+      try {
+        // prompt + wait:true 时内部 waitForTurn 已把状态推到 reply_received，
+        // 这里只在仍是 dispatched 时补 running，绝不降级已收口状态。
+        const current = runStore.getChunk(dispatchedChunk.runId, dispatchedChunk.chunkId);
+        if (!current || current.workerState === 'dispatched') {
+          runStore.setWorkerState(
+            dispatchedChunk.runId,
+            dispatchedChunk.chunkId,
+            out && !out.ok ? 'failed' : out?.prompted ? 'running' : 'dispatched',
+          );
+        }
+      } catch {
+        /* RunStore 是旁路，登记失败不影响建会话结果 */
+      }
+      result = { ...out, _run: { ...dispatchedChunk } };
+    }
+    if (out && out.ok === true && leaseInfo && leaseInfo.leaseId) {
+      result = {
+        ...result,
+        _lease: {
+          leaseId: leaseInfo.leaseId,
+          fencingToken: leaseInfo.fencingToken,
+          mode: leaseInfo.mode,
+          workspaceRoot: leaseInfo.workspaceRoot,
+        },
+      };
+    }
+    return result;
   }
 
   async function listSessionsRaw({ includeSubagents = false } = {}) {
@@ -2530,11 +2781,74 @@ export async function startBridgeServer(ctx, store, config = {}) {
           /* RunStore 是旁路 */
         }
       }
+      // ── Wave B2：回合终态核账 + 宿主元数据清理 + 租约释放 ──────────────────
+      let workspaceAudit = null;
+      let guardCleanedHostMetadata = [];
+      const guardSid = trimStr(payload?.sessionId) || targetId;
+      const guardTerminalStatus = ['completed', 'failed', 'error', 'cancelled'].includes(
+        String(payload?.status || ''),
+      );
+      if (!payload?.sessionRunning && guardTerminalStatus && guardSid) {
+        const guard = sessionWorkspaceGuard.get(guardSid);
+        if (guard && !guard.audited) {
+          guard.audited = true;
+          sessionWorkspaceGuard.delete(guardSid);
+          let auditedResult = null;
+          if (!guard.lightweight && guard.baseline) {
+            try {
+              auditedResult = auditWorkspaceDiff({
+                workspaceRoot: guard.workspaceRoot,
+                baseline: guard.baseline,
+                ownedFiles: guard.ownedFiles,
+                mode: guard.mode,
+                cleanupHostMetadata: guard.cleanupHostMetadata !== false,
+              });
+            } catch {
+              auditedResult = null;
+            }
+            if (auditedResult) {
+              workspaceAudit = buildWorkspaceAuditSummary(auditedResult);
+              if (Array.isArray(auditedResult.cleanedHostMetadata)) {
+                guardCleanedHostMetadata = auditedResult.cleanedHostMetadata.slice();
+              }
+              if (guard.runId && guard.chunkId) {
+                try {
+                  runStore.recordWorkspaceAudit(guard.runId, guard.chunkId, auditedResult);
+                } catch {
+                  /* RunStore 是旁路 */
+                }
+              }
+            }
+          } else if (guard.lightweight) {
+            // 轻量守护：只清理基线原本不存在且非软链的宿主元数据目录，零全盘扫描。
+            for (const dir of HOST_METADATA_DIRS) {
+              if (guard.hostMetadataPresent && guard.hostMetadataPresent[dir] === true) continue;
+              const targetDir = join(guard.workspaceRoot, dir);
+              try {
+                const stat = lstatSync(targetDir);
+                if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
+                rmSync(targetDir, { recursive: true, force: true });
+                guardCleanedHostMetadata.push(dir);
+              } catch (error) {
+                if (error && error.code === 'ENOENT') continue;
+                /* 清理失败不阻断回合收口 */
+              }
+            }
+          }
+          const freezeLease =
+            auditedResult?.scopeViolation === true && guard.keepLeaseOnViolation === true;
+          if (guard.leaseId && !freezeLease) {
+            releaseLeaseSafe(guard.leaseId, guard.fencingToken);
+          }
+        }
+      }
       // 每条返回路径都必须带上**最新** progress 快照：未就绪（still_running/timeout 且无消息）
       // 时它就是唯一的进展证据。
       const merged = {
         ...payload,
         _timing: timing,
+        ...(workspaceAudit ? { workspaceAudit } : {}),
+        ...(guardCleanedHostMetadata.length > 0 ? { cleanedHostMetadata: guardCleanedHostMetadata } : {}),
         ...(effectiveWaitMode === 'turn_end' ? { waitMode: 'turn_end' } : {}),
         ...store.progressFor(payload.sessionId, payload.sessionRunning),
         running: payload.sessionRunning === true,
@@ -4991,6 +5305,88 @@ export async function startBridgeServer(ctx, store, config = {}) {
         return sendJson(res, httpStatus, receipt ? decorateWaitResponse(out, receipt) : out);
       }
 
+      // ── Wave B2：工作区租约 /bridge/leases*（与 /bridge/runs* 同级鉴权）────
+      if (url.pathname === '/bridge/leases' && req.method === 'GET') {
+        const workspaceRoot = trimStr(url.searchParams.get('workspaceRoot') || '');
+        try {
+          const leases = leaseManager.listActiveLeases(
+            undefined,
+            workspaceRoot ? { workspaceRoot } : {},
+          );
+          return sendJson(res, 200, { ok: true, leases });
+        } catch (err) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: err?.code || 'INVALID_ARGUMENT',
+            error: err?.message || String(err),
+          });
+        }
+      }
+
+      if (url.pathname === '/bridge/leases/acquire' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        try {
+          const result = leaseManager.acquireLease({
+            workspaceRoot: trimStr(body.workspaceRoot),
+            runId: trimStr(body.runId),
+            chunkId: trimStr(body.chunkId),
+            mode: body.mode === undefined || body.mode === null || body.mode === '' ? 'write' : trimStr(body.mode),
+            ownedFiles: Array.isArray(body.ownedFiles) ? body.ownedFiles : [],
+            ...(body.ttlMs !== undefined && body.ttlMs !== null && String(body.ttlMs).trim() !== ''
+              ? { ttlMs: Number(body.ttlMs) }
+              : {}),
+          });
+          return sendJson(res, result?.ok === true ? 200 : Number(result?.status) || 409, result);
+        } catch (err) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: err?.code || 'INVALID_ARGUMENT',
+            error: err?.message || String(err),
+          });
+        }
+      }
+
+      if (url.pathname === '/bridge/leases/heartbeat' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        try {
+          const result = leaseManager.heartbeatLease({
+            leaseId: trimStr(body.leaseId),
+            ...(body.ttlMs !== undefined && body.ttlMs !== null && String(body.ttlMs).trim() !== ''
+              ? { ttlMs: Number(body.ttlMs) }
+              : {}),
+            ...(body.fencingToken !== undefined && body.fencingToken !== null
+              ? { fencingToken: Number(body.fencingToken) }
+              : {}),
+          });
+          return sendJson(res, result?.ok === true ? 200 : Number(result?.status) || 404, result);
+        } catch (err) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: err?.code || 'INVALID_ARGUMENT',
+            error: err?.message || String(err),
+          });
+        }
+      }
+
+      if (url.pathname === '/bridge/leases/release' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        try {
+          const result = leaseManager.releaseLease({
+            leaseId: trimStr(body.leaseId),
+            ...(body.fencingToken !== undefined && body.fencingToken !== null
+              ? { fencingToken: Number(body.fencingToken) }
+              : {}),
+          });
+          return sendJson(res, result?.ok === true ? 200 : Number(result?.status) || 404, result);
+        } catch (err) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: err?.code || 'INVALID_ARGUMENT',
+            error: err?.message || String(err),
+          });
+        }
+      }
+
       // ── P0-A：分块运行凭证 /bridge/runs/* ────────────────────────────────
       // 纯旁路数据面：GET 读、POST 写，绝不参与 waiting/派发主路径的成败判定。
       if (url.pathname === '/bridge/runs' && req.method === 'GET') {
@@ -5117,6 +5513,15 @@ export async function startBridgeServer(ctx, store, config = {}) {
             store.noteSessionCancelled(cancelledId, trimStr(body.reason) || 'cancelled');
           } catch {
             /* 取消标记是旁路 */
+          }
+        }
+        // Wave B2：取消后释放该会话持有的工作区租约并清理 guard。
+        if (out?.ok === true && cancelledId) {
+          const guard = sessionWorkspaceGuard.get(cancelledId);
+          if (guard) {
+            guard.audited = true;
+            sessionWorkspaceGuard.delete(cancelledId);
+            if (guard.leaseId) releaseLeaseSafe(guard.leaseId, guard.fencingToken);
           }
         }
         return sendJson(res, typeof out?.status === 'number' ? out.status : out?.ok === false ? 404 : 200, out);
@@ -5331,6 +5736,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     mcpTools: MCP_TOOLS,
     jobRuntime,
     jobReconcile,
+    leaseManager,
     cancelDshTurn,
     dialogueLibrary,
     dialogueSyncScheduler,

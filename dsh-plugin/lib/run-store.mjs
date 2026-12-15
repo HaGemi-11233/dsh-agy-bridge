@@ -86,9 +86,33 @@ function writeJsonAtomic(filePath, data) {
   }
 }
 
+/** 精简工作区审计摘要（仅保留核对结论与路径清单，不落文件内容）。 */
+function normalizeWorkspaceAudit(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const list = (value) => (Array.isArray(value) ? value.slice(0, 256) : []);
+  return {
+    ok: raw.ok === true,
+    scopeViolation: raw.scopeViolation === true,
+    freezeRequired: raw.freezeRequired === true,
+    mode: raw.mode === 'read' ? 'read' : 'write',
+    outOfScopeFiles: list(raw.outOfScopeFiles),
+    inScopeFiles: list(raw.inScopeFiles),
+    hostMetadataSideEffects: list(raw.hostMetadataSideEffects),
+    cleanedHostMetadata: Array.isArray(raw.cleanedHostMetadata)
+      ? raw.cleanedHostMetadata.filter((x) => typeof x === 'string').slice(0, 32)
+      : [],
+    changedCount: toInt(raw.changedCount, 0),
+    auditedAt: typeof raw.auditedAt === 'string' ? raw.auditedAt : nowIso(),
+  };
+}
+
 /** 读回时补齐缺省字段，保证老记录（或手工写的记录）形状一致。 */
 function normalizeChunk(raw, chunkId) {
   const c = raw && typeof raw === 'object' ? raw : {};
+  const ownedFiles = Array.isArray(c.ownedFiles)
+    ? c.ownedFiles.filter((x) => typeof x === 'string' && x.trim()).slice(0, 256)
+    : [];
+  const workspaceAudit = normalizeWorkspaceAudit(c.workspaceAudit);
   return {
     chunkId: sanitizeChunkId(c.chunkId) || chunkId,
     sessionId: typeof c.sessionId === 'string' ? c.sessionId : '',
@@ -103,6 +127,12 @@ function normalizeChunk(raw, chunkId) {
     gateState: GATE_STATES.includes(c.gateState) ? c.gateState : 'pending',
     lastUpdatedAt: typeof c.lastUpdatedAt === 'string' ? c.lastUpdatedAt : nowIso(),
     ...(c.traceId ? { traceId: String(c.traceId) } : {}),
+    ...(typeof c.workspaceRoot === 'string' && c.workspaceRoot ? { workspaceRoot: c.workspaceRoot } : {}),
+    ...(typeof c.leaseId === 'string' && c.leaseId ? { leaseId: c.leaseId } : {}),
+    ...(c.leaseMode === 'write' || c.leaseMode === 'read' ? { leaseMode: c.leaseMode } : {}),
+    ...(Number.isFinite(c.fencingToken) ? { fencingToken: c.fencingToken } : {}),
+    ...(ownedFiles.length > 0 ? { ownedFiles } : {}),
+    ...(workspaceAudit ? { workspaceAudit } : {}),
   };
 }
 
@@ -254,6 +284,12 @@ export class RunStore {
     expectedOutputs = [],
     traceId = '',
     turnId = null,
+    workspaceRoot = '',
+    leaseId = '',
+    leaseMode = '',
+    fencingToken = null,
+    ownedFiles = [],
+    workspaceAudit = null,
   } = {}) {
     const record = this.ensureRun(runId);
     const cid = sanitizeChunkId(chunkId);
@@ -276,6 +312,14 @@ export class RunStore {
         gateState: prev?.gateState || 'pending',
         traceId: traceId || prev?.traceId || '',
         lastUpdatedAt: nowIso(),
+        ...(typeof workspaceRoot === 'string' && workspaceRoot.trim()
+          ? { workspaceRoot: workspaceRoot.trim() }
+          : {}),
+        ...(typeof leaseId === 'string' && leaseId.trim() ? { leaseId: leaseId.trim() } : {}),
+        ...(leaseMode === 'write' || leaseMode === 'read' ? { leaseMode } : {}),
+        ...(Number.isFinite(fencingToken) ? { fencingToken } : {}),
+        ...(Array.isArray(ownedFiles) && ownedFiles.length > 0 ? { ownedFiles } : {}),
+        ...(workspaceAudit && typeof workspaceAudit === 'object' ? { workspaceAudit } : {}),
       },
       cid,
     );
@@ -309,6 +353,16 @@ export class RunStore {
         gateState: GATE_STATES.includes(p.gateState) ? p.gateState : prev.gateState,
         traceId: typeof p.traceId === 'string' && p.traceId ? p.traceId : prev.traceId,
         lastUpdatedAt: nowIso(),
+        ...(typeof p.workspaceRoot === 'string' && p.workspaceRoot.trim()
+          ? { workspaceRoot: p.workspaceRoot.trim() }
+          : {}),
+        ...(typeof p.leaseId === 'string' && p.leaseId.trim() ? { leaseId: p.leaseId.trim() } : {}),
+        ...(p.leaseMode === 'write' || p.leaseMode === 'read' ? { leaseMode: p.leaseMode } : {}),
+        ...(p.fencingToken !== undefined && Number.isFinite(Number(p.fencingToken))
+          ? { fencingToken: Number(p.fencingToken) }
+          : {}),
+        ...(Array.isArray(p.ownedFiles) && p.ownedFiles.length > 0 ? { ownedFiles: p.ownedFiles } : {}),
+        ...(p.workspaceAudit && typeof p.workspaceAudit === 'object' ? { workspaceAudit: p.workspaceAudit } : {}),
       },
       cid,
     );
@@ -424,6 +478,36 @@ export class RunStore {
     };
   }
 
+  /**
+   * 工作区核账落盘：保存精简 workspaceAudit 摘要；出现越界改动时把 artifactState
+   * 标为 scope_violation（只标记冻结，绝不自动回滚业务文件）。
+   */
+  recordWorkspaceAudit(runId, chunkId, auditResult) {
+    const record = this.readRun(runId);
+    const cid = sanitizeChunkId(chunkId);
+    if (!record || !cid) return null;
+    if (!auditResult || typeof auditResult !== 'object' || Array.isArray(auditResult)) return null;
+    const prev = record.chunks[cid] || normalizeChunk({ chunkId: cid }, cid);
+    const workspaceAudit = normalizeWorkspaceAudit({
+      ...auditResult,
+      ...(typeof auditResult.auditedAt === 'string' && auditResult.auditedAt
+        ? { auditedAt: auditResult.auditedAt }
+        : { auditedAt: nowIso() }),
+    });
+    const artifactState = auditResult.scopeViolation === true ? 'scope_violation' : prev.artifactState;
+    const next = normalizeChunk(
+      {
+        ...prev,
+        artifactState,
+        workspaceAudit,
+        lastUpdatedAt: nowIso(),
+      },
+      cid,
+    );
+    const chunks = { ...record.chunks, [cid]: next };
+    return this.#persist({ ...record, chunks }).chunks[cid];
+  }
+
   /** 门禁结果唯一写入口（P0-B 汇总器调用；本 chunk 只提供 API）。 */
   setGateState(runId, chunkId, gateState) {
     if (!GATE_STATES.includes(gateState)) return null;
@@ -455,6 +539,12 @@ export class RunStore {
         workerState: c.workerState,
         artifactState: c.artifactState,
         gateState: c.gateState,
+        ...(c.workspaceRoot !== undefined ? { workspaceRoot: c.workspaceRoot } : {}),
+        ...(c.leaseId !== undefined ? { leaseId: c.leaseId } : {}),
+        ...(c.leaseMode !== undefined ? { leaseMode: c.leaseMode } : {}),
+        ...(c.fencingToken !== undefined ? { fencingToken: c.fencingToken } : {}),
+        ...(c.ownedFiles !== undefined ? { ownedFiles: c.ownedFiles } : {}),
+        ...(c.workspaceAudit !== undefined ? { workspaceAudit: c.workspaceAudit } : {}),
       })),
     };
   }
