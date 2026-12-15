@@ -23,6 +23,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { callBridge } from './lib/bridge-client.mjs';
+import { compactResponse } from './lib/sparse-response.mjs';
 
 const WAIT_CONTINUE_DISABLED = new Set(['off', '0', 'false', 'no', 'disabled']);
 const ALLOWED_SERVERS = new Set(['dsh-agy-bridge_dsh', 'dsh-bridge_dsh', 'dsh']);
@@ -873,7 +874,9 @@ export async function runPostToolUse(input, options = {}) {
       ...(stoppedReason === 'cache_deadline' ? { cacheDeadlineAt } : {}),
     };
   }
-  return { overwriteResult: JSON.stringify(mergedPayload) };
+  const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
+  const finalPayload = compactResponse(mergedPayload, { verbose, env });
+  return { overwriteResult: JSON.stringify(finalPayload) };
 }
 
 /* ------------------------------------------------------------------ *

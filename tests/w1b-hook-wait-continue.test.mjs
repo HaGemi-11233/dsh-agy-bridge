@@ -1491,6 +1491,150 @@ test('PostToolUse: 用户 steer 标志文件（未消费且时间戳>=startedAt�
 });
 
 /* ------------------------------------------------------------------ *
+ * 6b. Sparse response compaction on hookContinued overwriteResult
+ * ------------------------------------------------------------------ */
+
+test('PostToolUse: hookContinued=true 默认走稀疏裁剪，剥离零值/空字段与 _timing', async (t) => {
+  const bridge = await createMockBridge(t);
+  const waitId = 'wrc_sparse_default';
+  const sessionId = 'session-sparse';
+
+  bridge.record(waitId, 'wait', {
+    ok: true,
+    sessionId,
+    status: 'running',
+    running: true,
+    replyReceived: false,
+    timedOut: true,
+    stalled: false,
+    messages: [{ seq: 1, role: 'assistant', text: 'step 1', meta: { final: false, source: 'dsh' } }],
+    lastSeq: 1,
+    sinceSeqUsed: 0,
+  });
+  bridge.scriptWait(waitId, {
+    ok: true,
+    sessionId,
+    status: 'completed',
+    waitStatus: 'completed',
+    running: false,
+    replyReceived: true,
+    timedOut: false,
+    stalled: false,
+    clamped: false,
+    clampReason: '',
+    pendingApprovalsCount: 0,
+    pendingAsksCount: 0,
+    omittedIntermediateCount: 0,
+    ask: null,
+    approval: null,
+    activeToolName: null,
+    _timing: { totalMs: 1234 },
+    sinceSeqUsed: 1,
+    messagesMode: 'final_only',
+    notes: [],
+    messages: [{ seq: 2, role: 'assistant', text: 'done', meta: { final: true, role: 'assistant' } }],
+    lastSeq: 2,
+  });
+
+  const result = await runPostToolUse(
+    { toolCall: singleWaitToolCall(waitId, { sessionId }) },
+    { env: bridge.baseEnv },
+  );
+  assert.equal(typeof result.overwriteResult, 'string');
+  const payload = JSON.parse(result.overwriteResult);
+
+  // 核心语义字段保留
+  assert.equal(payload.ok, true);
+  assert.equal(payload.hookContinued, true);
+  assert.equal(payload.waitId, waitId);
+  assert.equal(payload.receiptStatus, 'completed');
+  assert.equal(payload.replyReceived, true);
+  assert.equal(payload.lastSeq, 2);
+  assert.deepEqual(payload.messages.map((m) => m.text), ['step 1', 'done']);
+
+  // 零值 / 空串 / null / 内部诊断噪声被剥离
+  for (const droppedKey of [
+    '_timing',
+    'pendingApprovalsCount',
+    'pendingAsksCount',
+    'omittedIntermediateCount',
+    'clampReason',
+    'ask',
+    'approval',
+    'activeToolName',
+    'running',
+    'timedOut',
+    'stalled',
+    'clamped',
+    'sinceSeqUsed',
+    'messagesMode',
+    'waitStatus',
+    'notes',
+  ]) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(payload, droppedKey),
+      false,
+      `sparse overwriteResult should omit noise key: ${droppedKey}`,
+    );
+  }
+  // 常规 routine meta 也被剥离
+  assert.equal(Object.prototype.hasOwnProperty.call(payload.messages[0], 'meta'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(payload.messages[1], 'meta'), false);
+});
+
+test('PostToolUse: verbose:true 或 DSH_BRIDGE_VERBOSE_RESPONSE=1 保留完整未裁剪回包', async (t) => {
+  const bridge = await createMockBridge(t);
+
+  for (const mode of ['arg', 'env']) {
+    const waitId = `wrc_sparse_verbose_${mode}`;
+    const sessionId = `session-verbose-${mode}`;
+    bridge.record(waitId, 'wait', {
+      ok: true,
+      sessionId,
+      status: 'running',
+      running: true,
+      replyReceived: false,
+      timedOut: true,
+      messages: [{ seq: 1, role: 'assistant', text: 'p1' }],
+      lastSeq: 1,
+    });
+    bridge.scriptWait(waitId, {
+      ok: true,
+      sessionId,
+      status: 'completed',
+      running: false,
+      replyReceived: true,
+      timedOut: false,
+      pendingApprovalsCount: 0,
+      clampReason: '',
+      ask: null,
+      _timing: { totalMs: 42 },
+      messages: [{ seq: 2, role: 'assistant', text: 'p2', meta: { final: true } }],
+      lastSeq: 2,
+    });
+
+    const toolCall = singleWaitToolCall(
+      waitId,
+      mode === 'arg' ? { sessionId, verbose: true } : { sessionId },
+    );
+    const env = mode === 'env'
+      ? { ...bridge.baseEnv, DSH_BRIDGE_VERBOSE_RESPONSE: '1' }
+      : bridge.baseEnv;
+
+    const result = await runPostToolUse({ toolCall }, { env });
+    assert.equal(typeof result.overwriteResult, 'string');
+    const payload = JSON.parse(result.overwriteResult);
+
+    assert.equal(payload.hookContinued, true);
+    assert.deepEqual(payload._timing, { totalMs: 42 });
+    assert.equal(payload.pendingApprovalsCount, 0);
+    assert.equal(payload.clampReason, '');
+    assert.equal(payload.ask, null);
+    assert.deepEqual(payload.messages[1].meta, { final: true });
+  }
+});
+
+/* ------------------------------------------------------------------ *
  * 7. hooks.json contract
  * ------------------------------------------------------------------ */
 
