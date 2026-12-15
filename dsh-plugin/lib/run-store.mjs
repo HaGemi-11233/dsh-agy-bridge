@@ -1,6 +1,7 @@
 import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { VERIFY_STATES } from './verify-fsm.mjs';
 
 // P0-A：按 `runId` 持久化的分块运行记录（RunStore）。
 //
@@ -86,9 +87,53 @@ function writeJsonAtomic(filePath, data) {
   }
 }
 
-/** 精简工作区审计摘要（仅保留核对结论与路径清单，不落文件内容）。 */
-function normalizeWorkspaceAudit(raw) {
+/** 精简 verifyContract（冻结验收契约）：只保留白名单字段，未知字段不落盘。 */
+function normalizeVerifyContract(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const str = (v) => (typeof v === 'string' ? v : '');
+  const args = Array.isArray(raw.verifyArgs)
+    ? raw.verifyArgs.map((a) => String(a)).slice(0, 256)
+    : [];
+  const frozenTestFiles = Array.isArray(raw.frozenTestFiles)
+    ? raw.frozenTestFiles.filter((x) => typeof x === 'string' && x.trim()).slice(0, 256)
+    : [];
+  let frozenTestHashes = {};
+  if (raw.frozenTestHashes && typeof raw.frozenTestHashes === 'object' && !Array.isArray(raw.frozenTestHashes)) {
+    const entries = Object.entries(raw.frozenTestHashes).slice(0, 512);
+    frozenTestHashes = Object.fromEntries(
+      entries.map(([k, v]) => [String(k), typeof v === 'string' && v ? v : null]),
+    );
+  }
+  const maxAttempts = (() => {
+    const n = Number(raw.maxAttempts);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 2;
+  })();
+  const wallSeconds = (() => {
+    const n = Number(raw.wallSeconds);
+    return Number.isFinite(n) && n > 0 ? n : 300;
+  })();
+  return {
+    ...(typeof raw.key === 'string' && raw.key ? { key: raw.key } : {}),
+    runId: str(raw.runId),
+    chunkId: str(raw.chunkId),
+    sessionId: str(raw.sessionId),
+    workspaceRoot: str(raw.workspaceRoot),
+    verifyCmd: str(raw.verifyCmd),
+    verifyFile: str(raw.verifyFile),
+    verifyArgs: args,
+    verifyCwd: str(raw.verifyCwd),
+    frozenTestFiles,
+    frozenTestHashes,
+    allowTestEdit: raw.allowTestEdit === true,
+    maxAttempts,
+    wallSeconds,
+    reviewAvailable: raw.reviewAvailable === true,
+    admittedAt: str(raw.admittedAt),
+  };
+}
+
+/** 精简工作区审计摘要（仅保留核对结论与路径清单，不落文件内容）。 */
+function normalizeWorkspaceAudit(raw) {  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const list = (value) => (Array.isArray(value) ? value.slice(0, 256) : []);
   return {
     ok: raw.ok === true,
@@ -113,6 +158,14 @@ function normalizeChunk(raw, chunkId) {
     ? c.ownedFiles.filter((x) => typeof x === 'string' && x.trim()).slice(0, 256)
     : [];
   const workspaceAudit = normalizeWorkspaceAudit(c.workspaceAudit);
+  const verifyContract = normalizeVerifyContract(c.verifyContract);
+  const verifyState = VERIFY_STATES.includes(c.verifyState) ? c.verifyState : '';
+  const verifyAttempts = Array.isArray(c.verifyAttempts)
+    ? c.verifyAttempts
+        .filter((a) => a && typeof a === 'object' && !Array.isArray(a))
+        .slice(-16)
+        .map((a) => structuredCloneSafe(a))
+    : [];
   return {
     chunkId: sanitizeChunkId(c.chunkId) || chunkId,
     sessionId: typeof c.sessionId === 'string' ? c.sessionId : '',
@@ -133,6 +186,9 @@ function normalizeChunk(raw, chunkId) {
     ...(Number.isFinite(c.fencingToken) ? { fencingToken: c.fencingToken } : {}),
     ...(ownedFiles.length > 0 ? { ownedFiles } : {}),
     ...(workspaceAudit ? { workspaceAudit } : {}),
+    ...(verifyContract ? { verifyContract } : {}),
+    ...(verifyState ? { verifyState } : {}),
+    ...(verifyAttempts.length > 0 ? { verifyAttempts } : {}),
   };
 }
 
@@ -363,6 +419,61 @@ export class RunStore {
           : {}),
         ...(Array.isArray(p.ownedFiles) && p.ownedFiles.length > 0 ? { ownedFiles: p.ownedFiles } : {}),
         ...(p.workspaceAudit && typeof p.workspaceAudit === 'object' ? { workspaceAudit: p.workspaceAudit } : {}),
+        ...(p.verifyContract && typeof p.verifyContract === 'object' && !Array.isArray(p.verifyContract)
+          ? { verifyContract: p.verifyContract }
+          : {}),
+        ...(VERIFY_STATES.includes(p.verifyState) ? { verifyState: p.verifyState } : {}),
+      },
+      cid,
+    );
+    const chunks = { ...record.chunks, [cid]: next };
+    return this.#persist({ ...record, chunks }).chunks[cid];
+  }
+
+  /**
+   * 验收尝试落盘：去重追加 verifyAttempts（上限 16 条），更新 verifyState；
+   * verifyState === 'passed' 时同步 gateState='passed'，'escalated' 时 gateState='failed'。
+   */
+  recordVerifyAttempt(
+    runId,
+    chunkId,
+    { verifyState, verifyContract, attempt, escalationReason } = {},
+  ) {
+    const record = this.readRun(runId);
+    const cid = sanitizeChunkId(chunkId);
+    if (!record || !cid) return null;
+    const prev = record.chunks[cid] || normalizeChunk({ chunkId: cid }, cid);
+    const prevAttempts = Array.isArray(prev.verifyAttempts) ? prev.verifyAttempts.slice() : [];
+    let verifyAttempts = prevAttempts;
+    if (attempt && typeof attempt === 'object' && !Array.isArray(attempt)) {
+      const clean = structuredCloneSafe(attempt);
+      if (typeof escalationReason === 'string' && escalationReason && clean.escalationReason === undefined) {
+        clean.escalationReason = escalationReason;
+      }
+      const serialized = JSON.stringify(clean);
+      const exists = prevAttempts.some((item) => {
+        try {
+          return JSON.stringify(item) === serialized;
+        } catch {
+          return false;
+        }
+      });
+      if (!exists) verifyAttempts = [...prevAttempts, clean].slice(-16);
+    }
+    const nextState = VERIFY_STATES.includes(verifyState) ? verifyState : prev.verifyState || '';
+    let gateState = prev.gateState;
+    if (nextState === 'passed') gateState = 'passed';
+    else if (nextState === 'escalated') gateState = 'failed';
+    const next = normalizeChunk(
+      {
+        ...prev,
+        ...(verifyContract && typeof verifyContract === 'object' && !Array.isArray(verifyContract)
+          ? { verifyContract }
+          : {}),
+        ...(nextState ? { verifyState: nextState } : {}),
+        ...(verifyAttempts.length > 0 ? { verifyAttempts } : {}),
+        gateState,
+        lastUpdatedAt: nowIso(),
       },
       cid,
     );
@@ -545,6 +656,9 @@ export class RunStore {
         ...(c.fencingToken !== undefined ? { fencingToken: c.fencingToken } : {}),
         ...(c.ownedFiles !== undefined ? { ownedFiles: c.ownedFiles } : {}),
         ...(c.workspaceAudit !== undefined ? { workspaceAudit: c.workspaceAudit } : {}),
+        ...(c.verifyContract !== undefined ? { verifyContract: c.verifyContract } : {}),
+        ...(c.verifyState !== undefined ? { verifyState: c.verifyState } : {}),
+        ...(c.verifyAttempts !== undefined ? { verifyAttempts: c.verifyAttempts } : {}),
       })),
     };
   }

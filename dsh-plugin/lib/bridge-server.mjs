@@ -29,6 +29,7 @@ import { WaitReceiptStore, resolveWaitId } from './wait-receipt.mjs';
 const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url));
 import * as bridgeStoreModule from './bridge-store.mjs';
 import { RunStore, sanitizeChunkId, sanitizeRunId } from './run-store.mjs';
+import { VerifyStateMachine } from './verify-fsm.mjs';
 import {
   HOST_METADATA_DIRS,
   WorkspaceLeaseManager,
@@ -1529,6 +1530,7 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
           sinceSeq: 0,
           timeoutSec: waitSec,
           messagesMode: effectiveMessagesMode,
+          ...(opts.verifyWaitBudgetMs !== undefined ? { verifyWaitBudgetMs: opts.verifyWaitBudgetMs } : {}),
         }),
       ).catch((err) => ({
         ok: false,
@@ -1787,6 +1789,21 @@ export async function startBridgeServer(ctx, store, config = {}) {
       : new WorkspaceLeaseManager({ stateFile: leaseStoreFile, storePath: leaseStoreFile });
   // key = sessionId；记录该会话的租约、模式、ownedFiles 与基线快照（回合末核账用）。
   const sessionWorkspaceGuard = new Map();
+  // ── Wave B2 Chunk 1：Zero-Wakeup 冻结 verifyCmd 验收状态机 ────────────────
+  const verifyFsm =
+    config.verifyFsm && typeof config.verifyFsm === 'object'
+      ? config.verifyFsm
+      : config.deps?.verifyFsm && typeof config.deps.verifyFsm === 'object'
+        ? config.deps.verifyFsm
+        : new VerifyStateMachine({ runStore });
+  const verifyRunner =
+    typeof config.verifyRunner === 'function'
+      ? config.verifyRunner
+      : typeof config.deps?.verifyRunner === 'function'
+        ? config.deps.verifyRunner
+        : null;
+  // key = sessionId；记录该会话登记的冻结验收契约（key + snapshot）。
+  const sessionVerifyContract = new Map();
   // ── W3-C：SQLite Delta 账本（可注入；缺省/不可用一律静默降级）──────────────
   // 只接双端（agy / dsh）用量账本，不引用任何第三端驱动；构造失败只让 3 条账本
   // 路由返回 available:false，绝不拖垮桥的其余能力。
@@ -2065,6 +2082,22 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
   async function createSession(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
+    // ── Wave B2 Chunk 1：可选冻结验收契约（verifyContract 或扁平字段）──────────
+    const verifyContractRaw =
+      opts.verifyContract && typeof opts.verifyContract === 'object' && !Array.isArray(opts.verifyContract)
+        ? opts.verifyContract
+        : null;
+    const hasVerifyRequest = Boolean(
+      verifyContractRaw ||
+        opts.verifyCmd !== undefined ||
+        opts.verifyFile !== undefined ||
+        opts.verifyArgs !== undefined ||
+        opts.frozenTestFiles !== undefined ||
+        opts.allowTestEdit !== undefined ||
+        opts.maxAttempts !== undefined ||
+        opts.wallSeconds !== undefined ||
+        opts.reviewAvailable !== undefined,
+    );
     // ── Wave B2：派发前先拿工作区租约（单写互斥）+ 采样基线快照 ──────────────
     const leaseRoot = resolveLeaseWorkspaceRoot(opts);
     const explicitLeaseMode =
@@ -2245,6 +2278,48 @@ export async function startBridgeServer(ctx, store, config = {}) {
                 }
               : {}),
           });
+          if (hasVerifyRequest) {
+            try {
+              const vc = verifyContractRaw || {};
+              const pick = (key) => (vc[key] !== undefined ? vc[key] : opts[key]);
+              const vRunId = trimStr(vc.runId) || trimStr(opts.runId);
+              const vChunkId = trimStr(vc.chunkId) || trimStr(opts.chunkId);
+              const vWorkspaceRoot = trimStr(vc.workspaceRoot) || leaseRoot || '';
+              const admitted = verifyFsm.admit({
+                runId: vRunId,
+                chunkId: vChunkId,
+                sessionId: selectedId,
+                workspaceRoot: vWorkspaceRoot,
+                verifyCmd: trimStr(pick('verifyCmd')),
+                verifyFile: trimStr(pick('verifyFile')),
+                verifyArgs: Array.isArray(pick('verifyArgs')) ? pick('verifyArgs') : [],
+                verifyCwd: trimStr(pick('verifyCwd')) || vWorkspaceRoot,
+                frozenTestFiles: Array.isArray(pick('frozenTestFiles')) ? pick('frozenTestFiles') : [],
+                ...(pick('frozenTestHashes') && typeof pick('frozenTestHashes') === 'object'
+                  ? { frozenTestHashes: pick('frozenTestHashes') }
+                  : {}),
+                allowTestEdit: pick('allowTestEdit') === true,
+                maxAttempts: pick('maxAttempts'),
+                wallSeconds: pick('wallSeconds'),
+                reviewAvailable: pick('reviewAvailable') === true,
+              });
+              if (admitted && admitted.key) {
+                sessionVerifyContract.set(selectedId, { key: admitted.key, contract: admitted });
+                if (vRunId && vChunkId) {
+                  try {
+                    runStore.patchChunk(vRunId, vChunkId, {
+                      verifyContract: admitted,
+                      verifyState: admitted.state || 'admitted',
+                    });
+                  } catch {
+                    /* RunStore 是旁路 */
+                  }
+                }
+              }
+            } catch {
+              /* 验收登记是旁路，失败不影响建会话主路径 */
+            }
+          }
         },
         colabWorkspacePath: colabTarget.path,
         colabWorkspaceTitle: colabTarget.title,
@@ -2535,6 +2610,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
     // 会显式下调该下限，HTTP `/bridge/wait-turn` 的 1s legacy 下限保持原样
     // （单测可用 `config.minWaitTurnMs` 做毫秒级对照，生产默认不设）。
     minWaitMs,
+    // Wave B2 Chunk 1：终态触发冻结验收时的同步等待预算（默认 1500ms，绝不憋死保活）。
+    verifyWaitBudgetMs,
   } = {}) {
     const effectiveMessagesMode = normalizeMessagesMode(messagesMode);
     const withMessagesMode = (list) => shapeMessagesPayload(list, effectiveMessagesMode);
@@ -2737,7 +2814,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
       };
     };
 
-    const finishWithTiming = (payload) => {
+    const finishWithTiming = async (payload) => {
       waitFinishedAt = monoNow();
       const timing = buildTiming();
       // W1a：把本次观测到的 lastSeq 回写到 store，后续回执游标即可从会话级基线续算。
@@ -2842,6 +2919,30 @@ export async function startBridgeServer(ctx, store, config = {}) {
           }
         }
       }
+      // ── Wave B2 Chunk 1：终态触发冻结 verifyCmd 异步验收（不阻塞保活）────────
+      let verifyResult = null;
+      const verifyEntry = sessionVerifyContract.get(guardSid) || null;
+      if (verifyEntry && !payload?.sessionRunning && guardTerminalStatus) {
+        try {
+          const rawBudget =
+            verifyWaitBudgetMs === undefined || verifyWaitBudgetMs === null || verifyWaitBudgetMs === ''
+              ? 1500
+              : Number(verifyWaitBudgetMs);
+          const requestedBudget = Number.isFinite(rawBudget) && rawBudget > 0 ? rawBudget : 1500;
+          const remainingMs = Number.isFinite(Number(deadlineAt))
+            ? Number(deadlineAt) - Date.now()
+            : Number.POSITIVE_INFINITY;
+          const budgetMs = Math.max(1, Math.min(requestedBudget, remainingMs > 0 ? remainingMs : 1));
+          verifyResult = await verifyFsm.triggerAsyncVerify(verifyEntry.key, {
+            workspaceAudit,
+            ...(verifyRunner ? { runner: verifyRunner } : {}),
+            waitBudgetMs: budgetMs,
+            runStore,
+          });
+        } catch {
+          verifyResult = null;
+        }
+      }
       // 每条返回路径都必须带上**最新** progress 快照：未就绪（still_running/timeout 且无消息）
       // 时它就是唯一的进展证据。
       const merged = {
@@ -2849,6 +2950,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
         _timing: timing,
         ...(workspaceAudit ? { workspaceAudit } : {}),
         ...(guardCleanedHostMetadata.length > 0 ? { cleanedHostMetadata: guardCleanedHostMetadata } : {}),
+        ...(verifyResult ? { verifyState: verifyResult.state, verifyResult } : {}),
         ...(effectiveWaitMode === 'turn_end' ? { waitMode: 'turn_end' } : {}),
         ...store.progressFor(payload.sessionId, payload.sessionRunning),
         running: payload.sessionRunning === true,
@@ -2988,7 +3090,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
       fenceSince = Date.now();
     }
     if (!initialRunning && initialDelta.messages.length > 0) {
-      return finishWithTiming({
+      return await finishWithTiming({
         ok: true,
         status: 'completed',
         sessionId: targetId,
@@ -3011,7 +3113,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
         ? matchUserQuestionTool(snapshotProgress?.activeToolName, userQuestionToolSet)
         : '';
       if (snapshotTool) {
-        return finishWithTiming({
+        return await finishWithTiming({
           ...waitingForUserFields(snapshotTool),
           snapshotOnly: true,
           sessionId: targetId,
@@ -3021,7 +3123,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
           ...withMessagesMode(initialDelta.messages),
         });
       }
-      return finishWithTiming({
+      return await finishWithTiming({
         ok: true,
         status:
           waitStatus(initialRunning, initialDelta.messages.length > 0),
@@ -4077,6 +4179,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
       minWaitMs: 20,
       messagesMode: normalizeMessagesMode(body.messagesMode),
       ...(body.stallTimeoutSec !== undefined ? { stallTimeoutSec: body.stallTimeoutSec } : {}),
+      ...(body.verifyWaitBudgetMs !== undefined ? { verifyWaitBudgetMs: body.verifyWaitBudgetMs } : {}),
     });
     const waitId = resolveWaitId(body.waitId);
     const toolCallId = trimStr(body.toolCallId);
@@ -5385,6 +5488,47 @@ export async function startBridgeServer(ctx, store, config = {}) {
             error: err?.message || String(err),
           });
         }
+      }
+
+      // ── Wave B2 Chunk 1：冻结 verifyCmd 验收状态只读查询（同级 secret 鉴权）──
+      if (url.pathname === '/bridge/verify' && req.method === 'GET') {
+        const sessionId = trimStr(url.searchParams.get('sessionId'));
+        if (!sessionId) {
+          return sendJson(res, 400, { ok: false, error: 'sessionId is required' });
+        }
+        const status = verifyFsm.getStatus(sessionId);
+        if (!status) {
+          return sendJson(res, 404, { ok: false, error: `verify status not found: ${sessionId}` });
+        }
+        return sendJson(res, 200, { ok: true, ...status });
+      }
+
+      const verifyPathMatch = /^\/bridge\/verify\/([^/]+)\/([^/]+)$/.exec(url.pathname);
+      if (verifyPathMatch && req.method === 'GET') {
+        const runId = sanitizeRunId(decodeUriPart(verifyPathMatch[1]));
+        const chunkId = sanitizeChunkId(decodeUriPart(verifyPathMatch[2]));
+        if (!runId || !chunkId) {
+          return sendJson(res, 400, { ok: false, error: 'valid runId and chunkId are required' });
+        }
+        const status = verifyFsm.getStatus(`${runId}::${chunkId}`);
+        if (status) {
+          return sendJson(res, 200, { ok: true, ...status });
+        }
+        const chunk = runStore.getChunk(runId, chunkId);
+        if (!chunk) {
+          return sendJson(res, 404, { ok: false, error: `verify status not found: ${runId}/${chunkId}` });
+        }
+        const state = chunk.verifyState || 'idle';
+        return sendJson(res, 200, {
+          ok: true,
+          state,
+          verifyState: state,
+          runId,
+          chunkId,
+          ...(chunk.verifyContract ? { verifyContract: chunk.verifyContract } : {}),
+          ...(chunk.verifyAttempts ? { verifyAttempts: chunk.verifyAttempts } : {}),
+          source: 'runStore',
+        });
       }
 
       // ── P0-A：分块运行凭证 /bridge/runs/* ────────────────────────────────

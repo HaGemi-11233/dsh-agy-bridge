@@ -18,6 +18,10 @@
  *   D. W2 Read Guard：原生 read_file 无范围整读 >16KB 非多媒体文件时拒绝（deny），
  *      放行必须 `{"decision":"allow"}`，绝不返回 ask 或 {}；
  *      `DSH_BRIDGE_HOOK_READ_GUARD=off` 可一键退回。
+ *   E. W3 双向经济性熔断器：在 observeBudget 后观测正向（连续无委派重 I/O）
+ *      与反向（dsh_create_session 极小改动）越界信号，仅把提示合入 reason；
+ *      enforce 模式达到阈值时才 deny。所有异常内部吞掉，绝不影响安全判定；
+ *      `DSH_BRIDGE_CIRCUIT_BREAKER_MODE=off` 可一键关闭。
  *
  * 本 hook 不访问网络、不需要任何密钥（纯本地判定），因此也不读发现文件。
  */
@@ -27,6 +31,7 @@ import { homedir, tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { evaluateReadFileGuard, hashFilePath, recordReadGuardMetric } from './read-guard.mjs';
+import { observeCircuitBreaker } from './lib/circuit-breaker.mjs';
 
 const ALLOWED_DSH_TOOLS = new Set([
   'dsh_context',
@@ -567,6 +572,18 @@ function extractReadFilePath(toolCall) {
   return String(raw).trim();
 }
 
+function safeObserveCircuitBreaker(context, env, deps) {
+  try {
+    return observeCircuitBreaker(context, env, deps);
+  } catch {
+    return null;
+  }
+}
+
+function joinReasonParts(parts) {
+  return parts.filter((part) => typeof part === 'string' && part.trim() !== '').join('\n');
+}
+
 export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   const safeInput = input && typeof input === 'object' ? input : {};
   // 计数在放行判定之前：非 DSH 工具同样占用 AGY 的工具轮次。
@@ -574,6 +591,20 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
 
   // W2：原生 read_file 拦截（严格 protojson：read_file 绝不输出 ask）。
   const guard = evaluateReadFileGuard(safeInput.toolCall, env, deps);
+  // W3：双向经济性熔断观测（任何异常不影响安全判定）。
+  const circuit = safeObserveCircuitBreaker(
+    {
+      conversationId: safeInput.conversationId,
+      toolCall: safeInput.toolCall,
+      readGuardAction: guard ? guard.action : undefined,
+      readGuardBytes: guard ? guard.bytes : undefined,
+    },
+    env,
+    deps,
+  );
+  const circuitTriggered = Boolean(circuit && circuit.triggered && circuit.reason);
+  const circuitForwardDeny = Boolean(circuit && circuit.action === 'deny' && circuit.direction === 'forward');
+
   if (guard) {
     const filePath = extractReadFilePath(safeInput.toolCall);
     recordReadGuardMetric(
@@ -587,13 +618,19 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
       },
       env,
     );
-    if (guard.decision === 'deny') {
-      return {
-        decision: 'deny',
-        reason: handoff ? `${guard.reason}\n${handoff.prompt}` : guard.reason,
-      };
+    if (guard.decision === 'deny' || circuitForwardDeny) {
+      const reason = joinReasonParts([
+        guard.decision === 'deny' ? guard.reason : '',
+        circuitForwardDeny ? circuit.reason : '',
+        handoff ? handoff.prompt : '',
+      ]);
+      return { decision: 'deny', reason };
     }
-    return handoff ? { decision: 'allow', reason: handoff.prompt } : { decision: 'allow' };
+    const reason = joinReasonParts([
+      handoff ? handoff.prompt : '',
+      circuitTriggered ? circuit.reason : '',
+    ]);
+    return reason !== '' ? { decision: 'allow', reason } : { decision: 'allow' };
   }
 
   const matched = matchDshTool(safeInput.toolCall);
@@ -605,6 +642,17 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
     // dsh_create_session 仍属敏感工具，安全判定保持 ask；只在 waitTimeoutSec>0 且开关开启时
     // 注入 waitId 并记录共享绝对 cacheDeadlineAt（严格 protojson 只允许新增 overwrite）。
     const createMatched = matchCreateSessionWaitTool(safeInput.toolCall);
+    const reverseTriggered = Boolean(circuit && circuit.direction === 'reverse' && circuit.triggered && circuit.reason);
+    if (createMatched && circuit && circuit.direction === 'reverse' && circuit.action === 'deny') {
+      const parts = [circuit.reason];
+      if (handoff) parts.push(handoff.prompt);
+      return { decision: 'deny', reason: joinReasonParts(parts) };
+    }
+    if (circuitForwardDeny) {
+      const parts = [circuit.reason];
+      if (handoff) parts.push(handoff.prompt);
+      return { decision: 'deny', reason: joinReasonParts(parts) };
+    }
     if (
       createMatched &&
       isWaitContinueHookEnabled(env) &&
@@ -627,9 +675,15 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
           deps,
         );
       }
-      return createOverwrite ? { decision: 'ask', overwrite: createOverwrite } : { decision: 'ask' };
+      const payload = { decision: 'ask' };
+      if (createOverwrite) payload.overwrite = createOverwrite;
+      if (reverseTriggered) payload.reason = circuit.reason;
+      return payload;
     }
-    return { decision: 'ask' };
+    const askPayload = { decision: 'ask' };
+    if (reverseTriggered) askPayload.reason = circuit.reason;
+    else if (circuitTriggered && circuit.direction === 'forward') askPayload.reason = circuit.reason;
+    return askPayload;
   }
 
   const payload = {
@@ -643,6 +697,9 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
     // Antigravity PreToolUse 使用严格 protojson 反序列化，只接受 decision/reason/permissionOverrides/overwrite；
     // 禁止附加 handoff/additionalContext 等非标准顶层字段，交接提示统一合入 reason。
     payload.reason += `\n${handoff.prompt}`;
+  }
+  if (circuitTriggered && !circuitForwardDeny) {
+    payload.reason += `\n${circuit.reason}`;
   }
 
   // W1b：为本桥 dsh_wait（以及 waitTimeoutSec>0 的 dsh_create_session）注入唯一 waitId；
