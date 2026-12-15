@@ -22,6 +22,60 @@ export function generateSecret() {
   return randomBytes(32).toString('hex');
 }
 
+/** 生成 master + read/exec 三个独立域密钥（旧 `secret` 继续作为 master 兼容）。 */
+export function generateScopedSecrets() {
+  return {
+    secret: generateSecret(),
+    readSecret: generateSecret(),
+    execSecret: generateSecret(),
+  };
+}
+
+/**
+ * 按安全域校验密钥：
+ * - master `secret`：完全兼容旧客户端，grantedDomain='master'；
+ * - `execSecret`：覆盖 exec 与 read，grantedDomain='exec'；
+ * - `readSecret`：仅 read 域放行，访问更高域返回 403 FORBIDDEN_CAPABILITY_DOMAIN；
+ * - 其余：401 UNAUTHORIZED。
+ */
+export function verifyDomainSecret(secrets, requiredDomain, provided) {
+  const source =
+    typeof secrets === 'string'
+      ? { secret: secrets }
+      : secrets && typeof secrets === 'object'
+        ? secrets
+        : {};
+  const required =
+    typeof requiredDomain === 'string' && requiredDomain.trim()
+      ? requiredDomain.trim()
+      : 'exec';
+  if (verifySecret(source.secret, provided)) {
+    return { ok: true, grantedDomain: 'master' };
+  }
+  if (verifySecret(source.execSecret, provided)) {
+    return { ok: true, grantedDomain: 'exec' };
+  }
+  if (verifySecret(source.readSecret, provided)) {
+    if (required === 'read') {
+      return { ok: true, grantedDomain: 'read' };
+    }
+    return {
+      ok: false,
+      status: 403,
+      code: 'FORBIDDEN_CAPABILITY_DOMAIN',
+      grantedDomain: 'read',
+      requiredDomain: required,
+    };
+  }
+  return {
+    ok: false,
+    status: 401,
+    code: 'UNAUTHORIZED',
+    grantedDomain: null,
+    requiredDomain: required,
+  };
+}
+
 export function extractSecretFromHeaders(headers = {}) {
   const direct = headers['x-bridge-secret'];
   if (typeof direct === 'string' && direct.trim() !== '') {

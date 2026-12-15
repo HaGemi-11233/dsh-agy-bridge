@@ -14,6 +14,7 @@ import {
   listCliSessions,
 } from './lib/cli-sessions.mjs';
 import { startMcpStdioServer } from './lib/mcp-stdio.mjs';
+import { getResidentTools } from './lib/capability-manifest.mjs';
 import { performance } from 'node:perf_hooks';
 import { randomUUID } from 'node:crypto';
 
@@ -570,6 +571,10 @@ for (const tool of TOOLS) {
   }
 }
 
+// Wave C1：常驻工具面切换（默认 legacy 保持 100% 兼容；compact 暴露 5 个常驻工具）。
+const TOOL_SURFACE = String(process.env.DSH_BRIDGE_TOOL_SURFACE || '').trim().toLowerCase();
+const ACTIVE_MCP_TOOLS = TOOL_SURFACE === 'compact' ? getResidentTools('dual') : TOOLS;
+
 function withConvId(args) {
   const cid = args.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '';
   return cid ? { ...args, conversationId: cid } : { ...args };
@@ -851,7 +856,7 @@ function quoteStructuredContent(res, verbose) {
 startMcpStdioServer({
   name: 'dsh-agy-bridge-mcp',
   version: '0.2.0',
-  tools: TOOLS,
+  tools: ACTIVE_MCP_TOOLS,
   resourceTemplates: [
     {
       uriTemplate: 'cli-session://{conversationId}',
@@ -922,9 +927,81 @@ startMcpStdioServer({
     const verbose = requested.verbose === true;
     const sanitized = { ...requested };
     delete sanitized.verbose;
-    const payload = withConvId(sanitized);
+    let payload = withConvId(sanitized);
     /** 模型侧回包出口：默认稀疏，`verbose` 原样放行。 */
     const shape = (res) => compactResponse(res, { verbose });
+
+    // ── Wave C1：5 个常驻工具路由（compact / legacy 两种工具面均可调用）──────
+    if (name === 'bridge_wait') {
+      name = 'dsh_wait';
+    } else if (name === 'bridge_exec') {
+      name = 'dsh_exec';
+    } else if (name === 'bridge_inspect') {
+      const inspectAction = ['context', 'quote', 'library', 'cli_sessions', 'status', 'verify'].includes(payload.action)
+        ? payload.action
+        : 'context';
+      delete payload.action;
+      if (inspectAction === 'status') {
+        return shape(await callBridge('/bridge/status', { method: 'GET', timeoutMs: 8_000 }));
+      }
+      if (inspectAction === 'verify') {
+        const runId = typeof payload.runId === 'string' ? payload.runId.trim() : '';
+        const chunkId = typeof payload.chunkId === 'string' ? payload.chunkId.trim() : '';
+        const verifySessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
+        let verifyPath = '/bridge/verify';
+        if (runId && chunkId) {
+          verifyPath = `/bridge/verify/${encodeURIComponent(runId)}/${encodeURIComponent(chunkId)}`;
+        } else if (verifySessionId) {
+          verifyPath = `/bridge/verify?sessionId=${encodeURIComponent(verifySessionId)}`;
+        }
+        delete payload.runId;
+        delete payload.chunkId;
+        return shape(await callBridge(verifyPath, { method: 'GET', timeoutMs: 8_000 }));
+      }
+      if (inspectAction === 'library') {
+        const libAction = ['list', 'search', 'status'].includes(payload.libraryAction)
+          ? payload.libraryAction
+          : 'list';
+        delete payload.libraryAction;
+        payload.action = libAction;
+        name = 'dsh_dialogue_library';
+      } else if (inspectAction === 'quote') {
+        name = 'dsh_quote_session';
+      } else if (inspectAction === 'cli_sessions') {
+        name = 'dsh_cli_sessions';
+      } else {
+        name = 'dsh_context';
+      }
+    } else if (name === 'bridge_submit') {
+      const submitAction = ['create_session', 'send_message', 'dialogue_sync'].includes(payload.action)
+        ? payload.action
+        : 'create_session';
+      delete payload.action;
+      if (submitAction === 'send_message') name = 'dsh_send_message';
+      else if (submitAction === 'dialogue_sync') name = 'dsh_dialogue_sync';
+      else name = 'dsh_create_session';
+    } else if (name === 'bridge_control') {
+      const controlAction = ['cancel_turn', 'notify', 'ask', 'approve'].includes(payload.action)
+        ? payload.action
+        : 'notify';
+      delete payload.action;
+      if (controlAction === 'approve') {
+        const approvalAction =
+          typeof payload.approvalAction === 'string' && payload.approvalAction.trim()
+            ? payload.approvalAction.trim()
+            : '';
+        delete payload.approvalAction;
+        if (approvalAction) payload.action = approvalAction;
+        name = 'dsh_approve';
+      } else if (controlAction === 'cancel_turn') {
+        name = 'dsh_cancel_turn';
+      } else if (controlAction === 'ask') {
+        name = 'dsh_ask';
+      } else {
+        name = 'dsh_notify';
+      }
+    }
+
     switch (name) {
       case 'dsh_context': {
         const qs = new URLSearchParams();

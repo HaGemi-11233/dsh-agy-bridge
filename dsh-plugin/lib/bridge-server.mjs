@@ -46,14 +46,16 @@ import {
   DEFAULT_PORT,
   cleanupDiscoveryIfOwned,
   extractSecretFromHeaders,
+  generateScopedSecrets,
   generateSecret,
   isAllowedOrigin,
   isLoopbackAddress,
   isLoopbackHostHeader,
   resolveDiscoveryFile,
-  verifySecret,
+  verifyDomainSecret,
   writeDiscoveryAtomic,
 } from './protocol.mjs';
+import { resolveRequiredDomain } from './capability-manifest.mjs';
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MCP_PROTOCOL_VERSION = '2025-03-26';
@@ -1768,7 +1770,20 @@ export async function startBridgeServer(ctx, store, config = {}) {
     : DEFAULT_PORT;
   const portFallback = config.portFallback !== false;
   const discoveryFile = resolveDiscoveryFile(config);
-  const secret = typeof config.secret === 'string' && config.secret.trim() ? config.secret.trim() : generateSecret();
+  // Wave C1：master secret 保留旧兼容；read/exec 为独立最小权限域密钥。
+  const generatedScopedSecrets = generateScopedSecrets();
+  const secret =
+    typeof config.secret === 'string' && config.secret.trim()
+      ? config.secret.trim()
+      : generatedScopedSecrets.secret || generateSecret();
+  const readSecret =
+    typeof config.readSecret === 'string' && config.readSecret.trim()
+      ? config.readSecret.trim()
+      : generatedScopedSecrets.readSecret || generateSecret();
+  const execSecret =
+    typeof config.execSecret === 'string' && config.execSecret.trim()
+      ? config.execSecret.trim()
+      : generatedScopedSecrets.execSecret || generateSecret();
   const instanceId = `dshb_${randomUUID().slice(0, 12)}`;
   const startedAtMs = Date.now();
   const mcpSessions = new Set();
@@ -5190,7 +5205,17 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
       const url = new URL(req.url || '/', `http://${host}`);
       const providedSecret = extractSecretFromHeaders(req.headers);
-      const authed = verifySecret(secret, providedSecret);
+      // 安全域最小权限：health 只需任一有效密钥；其余按方法+路径查表，未匹配默认 exec。
+      const requiredDomain =
+        url.pathname === '/bridge/health'
+          ? 'read'
+          : resolveRequiredDomain(req.method, url.pathname);
+      const domainAuth = verifyDomainSecret(
+        { secret, readSecret, execSecret },
+        requiredDomain,
+        providedSecret,
+      );
+      const authed = domainAuth.ok === true;
 
       if (url.pathname === '/bridge/health' && req.method === 'GET') {
         if (!authed) {
@@ -5207,6 +5232,14 @@ export async function startBridgeServer(ctx, store, config = {}) {
       }
 
       if (!authed) {
+        if (domainAuth.status === 403) {
+          return sendJson(res, 403, {
+            error: 'Forbidden: bridge secret lacks required capability domain',
+            code: 'FORBIDDEN_CAPABILITY_DOMAIN',
+            requiredDomain: domainAuth.requiredDomain || requiredDomain,
+            grantedDomain: domainAuth.grantedDomain,
+          });
+        }
         return sendJson(res, 401, { error: 'Unauthorized: missing or invalid bridge secret' });
       }
 
@@ -5861,6 +5894,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     host,
     port: actualPort,
     secret,
+    secrets: { read: readSecret, exec: execSecret },
     startedAt: new Date().toISOString(),
     endpoints: {
       rest: `http://${host}:${actualPort}/bridge`,
@@ -5875,6 +5909,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
     host,
     port: actualPort,
     secret,
+    readSecret,
+    execSecret,
     instanceId,
     discoveryFile,
     mcpTools: MCP_TOOLS,

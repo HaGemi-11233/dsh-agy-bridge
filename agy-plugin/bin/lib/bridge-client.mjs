@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { resolveClientDomainForPath } from './capability-manifest.mjs';
 
 export function resolveDiscoveryFile() {
   const fromEnv = process.env.DSH_AGY_BRIDGE_FILE;
@@ -23,7 +24,15 @@ export function readBridgeDiscovery() {
     if (!['127.0.0.1','localhost','::1','[::1]'].includes(host)) {
       return {ok:false, code:'NON_LOOPBACK_DISCOVERY', error:'Bridge must be local'};
     }
-    return { ok: true, file, host:host === '::1' ? '[::1]' : host, port: data.port, secret: data.secret, data };
+    return {
+      ok: true,
+      file,
+      host: host === '::1' ? '[::1]' : host,
+      port: data.port,
+      secret: data.secret,
+      secrets: data.secrets && typeof data.secrets === 'object' ? data.secrets : null,
+      data,
+    };
   } catch (e) {
     return {
       ok: false,
@@ -124,8 +133,15 @@ export async function callBridge(path, { method = 'GET', body, timeoutMs = 15_00
   }
 
   const url = `http://${disc.host}:${disc.port}${path}`;
+  // 安全域只由「方法 + 路径」决定（同源查表），绝不从 body/用户参数读取密钥等级。
+  const pathnameOnly = String(path).split('?')[0];
+  const clientDomain = resolveClientDomainForPath(method, pathnameOnly);
+  const scopedSecret =
+    disc.secrets && typeof disc.secrets === 'object' && typeof disc.secrets[clientDomain] === 'string'
+      ? disc.secrets[clientDomain]
+      : '';
   const headers = {
-    'x-bridge-secret': disc.secret,
+    'x-bridge-secret': scopedSecret || disc.secret,
   };
   let bodyText;
   if (body !== undefined) {
