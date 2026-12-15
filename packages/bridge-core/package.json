@@ -1,0 +1,17 @@
+{
+  "name": "@dsh-bridge/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared zero-dependency core skeleton for the DSH-AGY bridge (DSH host + AGY thin client).",
+  "exports": {
+    ".": "./index.mjs",
+    "./capability-manifest": "./index.mjs",
+    "./protocol": "./index.mjs",
+    "./sparse-response": "./index.mjs",
+    "./workspace-lease": "./index.mjs",
+    "./verify-fsm": "./index.mjs",
+    "./worktree-gate": "./index.mjs",
+    "./verifiable-handoff": "./index.mjs"
+  }
+}

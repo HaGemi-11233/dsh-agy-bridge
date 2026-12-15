@@ -18,7 +18,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import http from 'node:http';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -44,13 +44,16 @@ import {
   isDirLink,
   toPosix,
 } from './lib/bridge-install.mjs';
+import { probeCapabilities } from '../dsh-plugin/lib/capability-handshake.mjs';
 
-const HELP = `用法: node scripts/doctor.mjs [--json]
+const HELP = `用法: node scripts/doctor.mjs [--json] [--fix [--dry-run]]
 
-  --json     以 JSON 输出（默认人读）
-  --help, -h 显示本帮助
+  --json      以 JSON 输出（默认人读）
+  --fix       在只读体检后执行安全自愈（清理死 PID 的陈旧 discovery、同步 AGY 插件副本）
+  --dry-run   与 --fix 联用：只列出拟定修复项，不写入
+  --help, -h  显示本帮助
 
-只读体检，不修改任何文件。退出码 0 = 无失败项，1 = 有失败项。
+默认只读体检，不修改任何文件。退出码 0 = 无失败项，1 = 有失败项。
 `;
 
 function detectAgy() {
@@ -566,6 +569,186 @@ function checkFreshness(checks, ctx) {
   });
 }
 
+function checkCapabilityHandshake(checks, ctx) {
+  const caps = probeCapabilities({ dshHome: dshHome(), agyHome: agyHome() });
+  if (ctx && typeof ctx === 'object') ctx.handshake = caps;
+  const endpoints = caps.endpoints;
+  const endpointDetail = `dsh=${endpoints.dsh ? 'on' : 'off'} agy=${endpoints.agy ? 'on' : 'off'} codex=${endpoints.codex ? 'on' : 'off'}`;
+  checks.push({
+    id: 'handshake',
+    label: 'handshake',
+    status: caps.tier === 'none' ? 'warn' : 'ok',
+    detail: `tier ${caps.tier} · isolation ${caps.isolationLevel} · recommended ${caps.recommendedProfile} · ${endpointDetail}`,
+    ...(caps.tier === 'none' ? { hint: caps.nextUpgradeHint } : {}),
+  });
+}
+
+function findInstalledAgyCopy(agyHomeDir) {
+  const pluginsRoot = join(agyHomeDir, 'config', 'plugins');
+  for (const name of [AGY_PLUGIN_PRIMARY, AGY_PLUGIN_LEGACY]) {
+    const dir = join(pluginsRoot, name);
+    const st = lstatOrNull(dir);
+    if (st && st.isDirectory() && !st.isSymbolicLink()) return { dir, pluginsRoot, name };
+  }
+  return null;
+}
+
+function agyCopyDrift(repoRoot, installedDir) {
+  const sourceRoot = join(repoRoot, 'agy-plugin');
+  if (!existsSync(sourceRoot)) return null;
+  const files = collectFiles(sourceRoot);
+  let missing = 0;
+  let changed = 0;
+  for (const rel of files) {
+    const src = join(sourceRoot, rel);
+    const dest = join(installedDir, rel);
+    if (!existsSync(dest)) {
+      missing += 1;
+      continue;
+    }
+    try {
+      if (!readFileSync(src).equals(readFileSync(dest))) changed += 1;
+    } catch {
+      missing += 1;
+    }
+  }
+  return { total: files.length, missing, changed, drifted: missing > 0 || changed > 0 };
+}
+
+function runAgyPluginSync(repoRoot, agyHomeDir) {
+  const script = join(repoRoot, 'scripts', 'sync-installed-agy-plugin.mjs');
+  if (!existsSync(script)) {
+    return { ok: false, detail: `未找到 scripts/sync-installed-agy-plugin.mjs：${toPosix(script)}` };
+  }
+  const res = spawnSync(process.execPath, [script, '--install'], {
+    cwd: repoRoot,
+    env: { ...process.env, DSH_BRIDGE_AGY_HOME: agyHomeDir },
+    encoding: 'utf8',
+    timeout: 60000,
+    windowsHide: true,
+  });
+  if (res.error) return { ok: false, detail: res.error.message };
+  if (res.status !== 0) {
+    const tail = `${res.stderr || ''}${res.stdout || ''}`
+      .trim()
+      .split(/\r?\n/)
+      .slice(-3)
+      .join(' | ');
+    return { ok: false, detail: `同步脚本退出码 ${res.status}${tail ? `：${tail}` : ''}` };
+  }
+  return { ok: true, detail: '已调用 sync-installed-agy-plugin.mjs --install' };
+}
+
+/**
+ * 安全自愈（仅在 doctor --fix 时调用）：
+ *   1. 清理记录的 pid 已不存活的陈旧 discovery 文件；
+ *   2. AGY 插件副本缺失必需文件或与仓库漂移时，调用 sync-installed-agy-plugin.mjs 覆盖同步；
+ *   3. dryRun 时只记录 planned 项，不写入任何文件。
+ */
+export function applySafeFixes({
+  checks,
+  dryRun = false,
+  dshHomeDir = dshHome(),
+  agyHomeDir = agyHome(),
+  repoRoot = REPO_ROOT,
+} = {}) {
+  const fixes = [];
+  const discoveryFile = process.env.DSH_AGY_BRIDGE_FILE
+    ? resolve(process.env.DSH_AGY_BRIDGE_FILE)
+    : join(dshHomeDir, 'dsh-agy-bridge.json');
+
+  if (existsSync(discoveryFile)) {
+    const read = readJsonSafe(discoveryFile);
+    if (read.ok) {
+      const info = read.value || {};
+      const pid = Number(info.pid);
+      if (Number.isInteger(pid) && pid > 0 && !pidAlive(pid)) {
+        const fix = {
+          id: 'stale-discovery',
+          type: 'stale-discovery',
+          action: 'delete',
+          target: toPosix(discoveryFile),
+          status: dryRun ? 'planned' : 'applied',
+          detail: `discovery 记录的 pid ${pid} 已不存活，${dryRun ? '拟删除' : '已删除'}陈旧状态文件`,
+        };
+        if (!dryRun) {
+          try {
+            rmSync(discoveryFile, { force: true });
+          } catch (err) {
+            fix.status = 'failed';
+            fix.detail = `删除陈旧 discovery 失败：${err.message}`;
+          }
+        }
+        fixes.push(fix);
+      }
+    }
+  }
+
+  const installed = findInstalledAgyCopy(agyHomeDir);
+  const pluginsRoot = join(agyHomeDir, 'config', 'plugins');
+  const anyCopyPath = [AGY_PLUGIN_PRIMARY, AGY_PLUGIN_LEGACY]
+    .map((name) => join(pluginsRoot, name))
+    .some((path) => existsSync(path));
+
+  if (installed) {
+    const drift = agyCopyDrift(repoRoot, installed.dir);
+    if (drift && drift.drifted) {
+      const fix = {
+        id: 'agy-plugin-sync',
+        type: 'agy-plugin-sync',
+        action: 'sync',
+        target: toPosix(installed.dir),
+        status: dryRun ? 'planned' : 'applied',
+        detail: `AGY 插件副本与仓库不一致（缺失 ${drift.missing} / 漂移 ${drift.changed}），${
+          dryRun ? '拟调用 sync-installed-agy-plugin.mjs --install 覆盖同步' : '覆盖同步 AGY 插件副本'
+        }`,
+        command: 'node scripts/sync-installed-agy-plugin.mjs --install',
+      };
+      if (!dryRun) {
+        const synced = runAgyPluginSync(repoRoot, agyHomeDir);
+        if (!synced.ok) {
+          fix.status = 'failed';
+          fix.detail = synced.detail;
+        } else {
+          fix.detail = `${fix.detail}；${synced.detail}`;
+        }
+      }
+      fixes.push(fix);
+    }
+  } else if (
+    existsSync(agyHomeDir) &&
+    !anyCopyPath &&
+    !readMountEntry(join(agyHomeDir, 'config', 'plugins.json'))
+  ) {
+    const target = join(pluginsRoot, AGY_PLUGIN_PRIMARY);
+    const fix = {
+      id: 'agy-plugin-install',
+      type: 'agy-plugin-install',
+      action: 'install',
+      target: toPosix(target),
+      status: dryRun ? 'planned' : 'applied',
+      detail: `未检测到 AGY 插件副本，${
+        dryRun ? '拟调用 sync-installed-agy-plugin.mjs --install 安装' : '安装 AGY 插件副本'
+      }`,
+      command: 'node scripts/sync-installed-agy-plugin.mjs --install',
+    };
+    if (!dryRun) {
+      const synced = runAgyPluginSync(repoRoot, agyHomeDir);
+      if (!synced.ok) {
+        fix.status = 'failed';
+        fix.detail = synced.detail;
+      } else {
+        fix.detail = `${fix.detail}；${synced.detail}`;
+      }
+    }
+    fixes.push(fix);
+  }
+
+  // checks 保留在签名里，便于未来按检查结果决定是否自愈；当前修复只依据文件系统事实。
+  void checks;
+  return fixes;
+}
+
 function summarize(checks) {
   const summary = { ok: 0, warn: 0, fail: 0 };
   for (const check of checks) summary[check.status] = (summary[check.status] || 0) + 1;
@@ -578,7 +761,8 @@ async function main() {
     process.stdout.write(HELP);
     return 0;
   }
-  const unknown = argv.filter((arg) => arg !== '--json');
+  const knownFlags = new Set(['--json', '--fix', '--dry-run']);
+  const unknown = argv.filter((arg) => !knownFlags.has(arg));
   if (unknown.length) {
     for (const arg of unknown) console.error(`✗ 未知参数：${arg}`);
     process.stderr.write('\n');
@@ -586,6 +770,8 @@ async function main() {
     return 2;
   }
   const jsonOut = argv.includes('--json');
+  const fixMode = argv.includes('--fix');
+  const dryRun = argv.includes('--dry-run');
 
   const checks = [];
   const ctx = {};
@@ -595,6 +781,7 @@ async function main() {
   checkAgyPlugin(checks, ctx);
   checkIdeCompanion(checks);
   checkFreshness(checks, ctx);
+  checkCapabilityHandshake(checks, ctx);
 
   const summary = summarize(checks);
   const report = {
@@ -605,6 +792,15 @@ async function main() {
     checks,
     summary,
   };
+  if (fixMode) {
+    report.fixes = applySafeFixes({
+      checks,
+      dryRun,
+      dshHomeDir: dshHome(),
+      agyHomeDir: agyHome(),
+      repoRoot: REPO_ROOT,
+    });
+  }
 
   if (jsonOut) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
@@ -621,6 +817,18 @@ async function main() {
     }
     console.log(`\n汇总: ${summary.ok} 通过 / ${summary.warn} 警告 / ${summary.fail} 失败`);
     if (summary.fail > 0) console.log('  → 请先修失败项；警告项不阻断使用。');
+    if (fixMode) {
+      if (!report.fixes.length) {
+        console.log('\n[fix] 未发现可安全自愈项。');
+      } else {
+        console.log(`\n[fix] ${dryRun ? '拟定修复项（未写入）' : '安全自愈结果'}：`);
+        for (const fix of report.fixes) {
+          const action =
+            fix.status === 'planned' ? '计划' : fix.status === 'applied' ? '已修复' : fix.status === 'failed' ? '失败' : fix.status;
+          console.log(`  ${action} [${fix.id}] ${fix.detail}`);
+        }
+      }
+    }
   }
   return summary.fail > 0 ? 1 : 0;
 }

@@ -3,7 +3,11 @@
   "private": true,
   "type": "module",
   "version": "0.3.1",
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
+    "setup": "node scripts/setup.mjs",
     "build:ui": "node scripts/build-mcp-app.mjs",
     "sync:agy": "node scripts/sync-installed-agy-plugin.mjs",
     "apply:agy-perms": "node scripts/apply-global-permissions.mjs",
@@ -12,7 +16,10 @@
     "install:bridge": "node scripts/install.mjs",
     "uninstall:bridge": "node scripts/install.mjs --uninstall",
     "doctor": "node scripts/doctor.mjs",
+    "doctor:fix": "node scripts/doctor.mjs --fix",
     "release:pack": "node scripts/pack-release.mjs",
+    "core:check": "node scripts/sync-core-to-agy.mjs --check",
+    "core:sync": "node scripts/sync-core-to-agy.mjs",
     "test": "node --test tests"
   },
   "devDependencies": {
