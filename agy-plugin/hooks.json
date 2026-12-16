@@ -49,5 +49,14 @@
         ]
       }
     ]
+  },
+  "dsh-agy-bridge-token-usage": {
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node ./bin/hook-post-invocation.mjs",
+        "timeout": 3
+      }
+    ]
   }
 }
