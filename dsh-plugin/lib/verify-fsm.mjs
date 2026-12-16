@@ -554,7 +554,6 @@ export class VerifyStateMachine {
     let timer = null;
     const timeoutPromise = new Promise((resolve) => {
       timer = setTimeout(() => resolve(PENDING_SENTINEL), waitBudgetMs);
-      timer.unref?.();
     });
     try {
       const result = await Promise.race([jobPromise, timeoutPromise]);
