@@ -277,3 +277,59 @@ test('wave-c2-6 doctor --fix：解析参数、报告 handshake 与 fixes，并�
   assert.equal(applied.status, 'applied');
   assert.equal(existsSync(discoveryFile), false, '实际 --fix 应清理死 PID 的陈旧 discovery 文件');
 });
+
+test('wave-c2-7 import setup.mjs 零副作用：不执行 main()、不触碰 AGY 插件目录', () => {
+  const root = makeTemp();
+  const dshDir = join(root, 'dsh');
+  const agyDir = join(root, 'agy');
+  mkdirSync(dshDir, { recursive: true });
+  mkdirSync(join(agyDir, 'config', 'plugins'), { recursive: true });
+
+  const res = spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', `import { planProgressiveSetup } from './scripts/setup.mjs'; console.log(typeof planProgressiveSetup);`],
+    {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      timeout: 30000,
+      env: {
+        ...process.env,
+        DSH_BRIDGE_DSH_HOME: dshDir,
+        DSH_BRIDGE_AGY_HOME: agyDir,
+        CODEX_HOME: missing(root, 'codex'),
+      },
+    },
+  );
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.equal(res.stdout.trim(), 'function', 'import 时不得输出 setup 计划或执行同步');
+  assert.equal(existsSync(join(agyDir, 'config', 'plugins', 'dsh-agy-bridge')), false, 'import 不得写入 dsh-agy-bridge');
+  assert.equal(existsSync(join(agyDir, 'config', 'plugins', 'dsh-bridge')), false, 'import 不得写入 dsh-bridge');
+});
+
+test('wave-c2-8 sync-installed-agy-plugin 检测到三端桥指纹时拒绝覆盖', () => {
+  const root = makeTemp();
+  const agyDir = join(root, 'agy');
+  const triTarget = join(agyDir, 'config', 'plugins', 'dsh-bridge');
+  mkdirSync(join(triTarget, 'bin'), { recursive: true });
+  writeFileSync(join(triTarget, 'bin', 'tri-agy-mcp.mjs'), '// tri marker\n', 'utf8');
+  writeFileSync(join(triTarget, 'plugin.json'), '{"name":"dsh-bridge","version":"0.5.3"}\n', 'utf8');
+
+  const res = spawnSync(
+    process.execPath,
+    [join(REPO_ROOT, 'scripts', 'sync-installed-agy-plugin.mjs'), '--install'],
+    {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      timeout: 30000,
+      env: {
+        ...process.env,
+        DSH_BRIDGE_AGY_HOME: agyDir,
+      },
+    },
+  );
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.match(res.stdout, /三端统一桥|拒绝覆盖/);
+  assert.equal(existsSync(join(triTarget, 'bin', 'dsh-bridge-mcp.mjs')), false, '不得写入双端桥入口');
+  const pkgAfter = JSON.parse(spawnSync(process.execPath, ['-e', `console.log(require('fs').readFileSync(${JSON.stringify(join(triTarget, 'plugin.json'))},'utf8'))`], { encoding: 'utf8' }).stdout);
+  assert.equal(pkgAfter.version, '0.5.3', '不得覆盖三端桥 plugin.json');
+});

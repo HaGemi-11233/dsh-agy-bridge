@@ -48,12 +48,14 @@ const ITEMS = ['hooks.json', 'mcp_config.json', 'plugin.json', 'bin', 'rules', '
 const REQUIRED_CLIENT_FILES = ['bin/dsh-bridge-mcp.mjs', 'bin/lib/sparse-response.mjs'];
 const dryRun = process.argv.includes('--dry-run');
 const install = process.argv.includes('--install');
+const force = process.argv.includes('--force');
 const help = process.argv.includes('--help') || process.argv.includes('-h');
 
-const USAGE = `用法: node scripts/sync-installed-agy-plugin.mjs [--dry-run] [--install]
+const USAGE = `用法: node scripts/sync-installed-agy-plugin.mjs [--dry-run] [--install] [--force]
 
   --dry-run   只列出将要同步的文件，不写入
   --install   目标插件目录不存在时先创建（首次安装用），否则按原行为跳过
+  --force     强制覆盖（即使目标目录检测到三端统一桥指纹）
   --help, -h  显示本帮助
 
 环境变量: DSH_BRIDGE_AGY_HOME 覆盖 AGY 根目录（默认 ~/.gemini）
@@ -144,6 +146,11 @@ function main() {
   } else if (!targetStat.isDirectory()) {
     console.error(`\n✗ 目标存在但不是目录：${TARGET}`);
     return 1;
+  } else if (!force && existsSync(join(TARGET, 'bin', 'tri-agy-mcp.mjs'))) {
+    console.log(`\n- 检测到目标目录已安装三端统一桥（存在 bin/tri-agy-mcp.mjs），拒绝覆盖并跳过。`);
+    console.log(`  目标: ${TARGET}`);
+    console.log(`  如需强制回退为双端桥，请显式传入 --force。`);
+    return 0;
   }
 
   let listed = 0;

@@ -11,10 +11,10 @@
  * 环境变量：DSH_BRIDGE_DSH_HOME / DSH_BRIDGE_AGY_HOME / CODEX_HOME 可覆盖根目录。
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { probeCapabilities } from '../dsh-plugin/lib/capability-handshake.mjs';
 
@@ -257,4 +257,22 @@ function main() {
   return 0;
 }
 
-process.exitCode = main();
+/** 仅当本文件作为脚本直接执行时才跑 main()；被单测 import 时保持零副作用。 */
+function isDirectRun() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  const candidates = [];
+  try {
+    candidates.push(pathToFileURL(entry).href);
+  } catch {
+    /* ignore */
+  }
+  try {
+    candidates.push(pathToFileURL(realpathSync(entry)).href);
+  } catch {
+    /* ignore */
+  }
+  return candidates.includes(import.meta.url);
+}
+
+if (isDirectRun()) process.exitCode = main();
