@@ -214,6 +214,38 @@ const TOOLS = [
     },
   },
   {
+    name: 'dsh_dispatch_chunks',
+    description:
+      'Validate a chunk contract and dispatch Wave 0 concurrently: creates one fresh DSH session per chunk '
+      + '(Wave 0 chunks must carry a non-empty prompt). Returns targets:[{chunkId,sessionId}] ready for dsh_wait.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        contract: {
+          type: 'object',
+          description:
+            'Chunk contract { chunks:[{ chunkId, ownedFiles[], readOnlyRefs[], verifyCmd, dependsOn[], prompt, cwd?, title?, permissionMode?, approvalPolicy?, autoRegisterWorkspace? }] }.',
+        },
+        chunks: {
+          type: 'array',
+          items: { type: 'object' },
+          description: 'Chunk list alternative to contract.chunks (takes precedence when both are present).',
+        },
+        maxConcurrency: { type: 'number', description: 'Max chunks per wave (def 3).' },
+        cwd: { type: 'string', description: 'Default workspace cwd for dispatched sessions.' },
+        title: { type: 'string', description: 'Default session title (chunkId when omitted).' },
+        permissionMode: { type: 'string', description: "'inherit' keeps; def workspace-write." },
+        approvalPolicy: {
+          type: 'string',
+          enum: ['ask', 'never', 'inherit'],
+          description: "Default ask. 'never' explicitly disables prompts.",
+        },
+        autoRegisterWorkspace: { type: 'boolean', description: 'Auto-register cwd (def true).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'dsh_exec',
     description: 'Run shell/script on DSH host (no AGY call, no Stage 2/3 tax); prefer file + args; judge by exitCode.',
     inputSchema: {
@@ -1055,6 +1087,22 @@ startMcpStdioServer({
         });
         // 回执字段（waitId / receiptStatus / observability / nextSeq / waitResult）整包透传。
         return shape(mergeMcpTiming(res, { startedMonoMs, returnedMonoMs: monoNow() }));
+      }
+      case 'dsh_dispatch_chunks': {
+        let res;
+        try {
+          res = await callBridge('/bridge/chunks/dispatch', {
+            method: 'POST',
+            body: payload,
+            timeoutMs: 60_000,
+          });
+        } catch (e) {
+          // 400 校验拒绝（含 CHUNK_PROMPT_REQUIRED）带着结构化 body，转成正常回包给模型看。
+          const body = e && typeof e === 'object' ? e.body : null;
+          if (!body || typeof body !== 'object') throw e;
+          res = body;
+        }
+        return shape(res);
       }
       case 'dsh_exec': {
         const timeoutSec = Math.max(1, Math.min(600, Number(payload.timeoutSec) || 120));

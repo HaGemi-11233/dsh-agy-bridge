@@ -207,6 +207,23 @@ function compactMessages(list) {
 }
 
 /**
+ * `liveTextPreview` 是否已完整出现在某条 `messages[].text` 里（同一份正文不重复回传）。
+ *
+ * @param {Record<string, unknown>} record
+ * @returns {boolean}
+ */
+function isLiveTextPreviewDuplicated(record) {
+  const preview = typeof record.liveTextPreview === 'string' ? record.liveTextPreview.trim() : '';
+  if (preview === '') return false;
+  if (!Array.isArray(record.messages) || record.messages.length === 0) return false;
+  return record.messages.some((message) => {
+    if (!message || typeof message !== 'object' || Array.isArray(message)) return false;
+    const text = typeof message.text === 'string' ? message.text.trim() : '';
+    return text !== '' && (text === preview || text.includes(preview));
+  });
+}
+
+/**
  * 裁剪一个纯记录对象。错误对象走保守姿态，其余走稀疏姿态；入参永不修改。
  *
  * @param {Record<string, unknown>} record
@@ -215,7 +232,12 @@ function compactMessages(list) {
 function compactRecord(record) {
   const failing = record.ok === false;
   const status = typeof record.status === 'string' ? record.status : '';
-  const keepBudget = record.clamped === true || record.timedOut === true;
+  // 正常等满（timedOut + isNormalTimeout）不算预算收敛，只有真 clamp 或异常超时才保留预算字段。
+  const keepBudget =
+    record.clamped === true || (record.timedOut === true && record.isNormalTimeout !== true);
+  // 批量 wait-batch 的每目标游标/状态已在 results[] 里，顶层不再重复。
+  const isBatchResults = Array.isArray(record.results);
+  const keepHookObservability = record.hookContinued === true || record._hookContinue === true;
   /** @type {Record<string, unknown>} */
   const out = {};
 
@@ -231,6 +253,8 @@ function compactRecord(record) {
     }
 
     // ---- 正常姿态：稀疏 ----
+    if (isBatchResults && (key === 'targetCursors' || (key === 'observability' && !keepHookObservability))) continue;
+    if (key === 'liveTextPreview' && isLiveTextPreviewDuplicated(record)) continue;
     if (ALWAYS_DROP_KEYS.has(key)) continue;
     if (value === false && FALSY_NOISE_KEYS.has(key)) continue;
     if (value === 0 && ZERO_NOISE_KEYS.has(key)) continue;

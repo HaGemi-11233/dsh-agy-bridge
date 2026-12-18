@@ -288,6 +288,104 @@ describe('稀疏回传：compactResponse', () => {
     const list = compactResponse([{ ok: true, stalled: false }]);
     assert.deepEqual(list, [{ ok: true }]);
   });
+
+  test('正常等满（timedOut + isNormalTimeout）不保留预算字段；clamped/异常超时才保留', () => {
+    const normal = compactResponse({
+      ok: true,
+      timedOut: true,
+      isNormalTimeout: true,
+      requestedWaitMs: 1000,
+      effectiveWaitMs: 1000,
+      timeoutMs: 1000,
+      elapsedMs: 1000,
+    });
+    assert.equal(normal.requestedWaitMs, undefined);
+    assert.equal(normal.effectiveWaitMs, undefined);
+    assert.equal(normal.timeoutMs, undefined);
+    assert.equal(normal.elapsedMs, undefined);
+    assert.equal(normal.timedOut, true);
+
+    const clamped = compactResponse({
+      ok: true,
+      clamped: true,
+      timeoutMs: 500,
+      requestedWaitMs: 900,
+    });
+    assert.equal(clamped.timeoutMs, 500);
+    assert.equal(clamped.requestedWaitMs, 900);
+
+    const abnormal = compactResponse({
+      ok: true,
+      timedOut: true,
+      isNormalTimeout: false,
+      timeoutMs: 500,
+    });
+    assert.equal(abnormal.timeoutMs, 500);
+  });
+
+  test('批量 wait-batch 折叠 targetCursors/observability，非批量与 verbose 保留', () => {
+    const batch = compactResponse({
+      ok: true,
+      results: [{ sessionId: 's1', running: false }],
+      targetCursors: [{ sessionId: 's1' }],
+      observability: { waitId: 'w-1' },
+    });
+    assert.equal('targetCursors' in batch, false);
+    assert.equal('observability' in batch, false);
+    assert.equal(batch.results.length, 1);
+
+    const single = compactResponse({
+      ok: true,
+      targetCursors: [{ sessionId: 's1' }],
+      observability: { waitId: 'w-1' },
+    });
+    assert.ok(Array.isArray(single.targetCursors));
+    assert.equal(single.observability.waitId, 'w-1');
+
+    const verbose = compactResponse(
+      {
+        ok: true,
+        results: [{ sessionId: 's1' }],
+        targetCursors: [{ sessionId: 's1' }],
+        observability: { waitId: 'w-1' },
+      },
+      { verbose: true },
+    );
+    assert.ok('targetCursors' in verbose);
+    assert.ok('observability' in verbose);
+  });
+
+  test('liveTextPreview 与 messages[].text 重复时省略，不同/无消息/verbose 保留', () => {
+    const duplicated = compactResponse({
+      ok: true,
+      liveTextPreview: 'hello world',
+      messages: [{ text: 'prefix hello world suffix' }],
+    });
+    assert.equal('liveTextPreview' in duplicated, false);
+
+    const exact = compactResponse({
+      ok: true,
+      liveTextPreview: '  hello  ',
+      messages: [{ text: 'hello' }],
+    });
+    assert.equal('liveTextPreview' in exact, false);
+
+    const distinct = compactResponse({
+      ok: true,
+      liveTextPreview: 'other',
+      messages: [{ text: 'hello' }],
+    });
+    assert.equal(distinct.liveTextPreview, 'other');
+
+    const noMessages = compactResponse({ ok: true, liveTextPreview: 'hello', messages: [] });
+    assert.equal(noMessages.liveTextPreview, 'hello');
+
+    const verbose = compactResponse(
+      { ok: true, liveTextPreview: 'hello', messages: [{ text: 'hello' }] },
+      { verbose: true },
+    );
+    assert.equal(verbose.liveTextPreview, 'hello');
+  });
 });
 
 // ---------------------------------------------------------------------------

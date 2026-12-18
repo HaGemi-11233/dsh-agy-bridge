@@ -182,6 +182,7 @@ test('domain mapping: resolveClientDomainForPath 读写路由映射正确且不�
   assert.equal(resolveClientDomainForPath('POST', '/bridge/approve'), 'exec');
   assert.equal(resolveClientDomainForPath('POST', '/bridge/create-session'), 'exec');
   assert.equal(resolveClientDomainForPath('POST', '/bridge/session/create'), 'exec');
+  assert.equal(resolveClientDomainForPath('POST', '/bridge/chunks/dispatch'), 'exec');
   assert.equal(resolveClientDomainForPath('POST', '/bridge/runs'), 'exec');
   assert.equal(resolveClientDomainForPath('POST', '/bridge/leases/acquire'), 'exec');
   assert.equal(resolveClientDomainForPath('POST', '/bridge/dialogue-library/sync'), 'exec');
@@ -278,6 +279,7 @@ test('resident tools: dual=5 / tri=7 固定顺序无 domain 字段，工具域�
     'dsh_ask',
     'dsh_approve',
     'dsh_create_session',
+    'dsh_dispatch_chunks',
     'dsh_exec',
     'dsh_send_message',
     'dsh_dialogue_sync',

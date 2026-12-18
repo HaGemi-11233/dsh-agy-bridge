@@ -35,6 +35,7 @@ import { BridgeStore } from '../dsh-plugin/lib/bridge-store.mjs';
 import { startBridgeServer } from '../dsh-plugin/lib/bridge-server.mjs';
 import { compactResponseLocal, registerDshBridgeTools } from '../dsh-plugin/lib/dsh-tools.mjs';
 import { compactResponse, isVerboseResponse } from '../agy-plugin/bin/lib/sparse-response.mjs';
+import { compactResponse as compactResponseDsh } from '../dsh-plugin/lib/sparse-response.mjs';
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -1059,4 +1060,27 @@ test('零 Codex 残留：D2 独占的实现文件不含任何 codex 概念；两
   assert.equal(isVerboseResponse({ env: { DSH_BRIDGE_VERBOSE_RESPONSE: '1' } }), true);
   assert.equal(isVerboseResponse({ env: { DSH_BRIDGE_VERBOSE_RESPONSE: ' TRUE ' } }), true);
   assert.equal(isVerboseResponse({ env: { DSH_BRIDGE_VERBOSE_RESPONSE: '0' } }), false);
+
+  // 新增瘦身规则（正常等满预算省略 / 批量折叠 / liveTextPreview 去重）双端一致。
+  const slimmingPayload = {
+    ok: true,
+    timedOut: true,
+    isNormalTimeout: true,
+    requestedWaitMs: 1000,
+    timeoutMs: 1000,
+    results: [{ sessionId: 's1' }],
+    targetCursors: [{ sessionId: 's1' }],
+    observability: { waitId: 'w-1' },
+    liveTextPreview: 'preview text',
+    messages: [{ role: 'assistant', text: 'preview text' }],
+  };
+  const agySlim = compactResponse(slimmingPayload);
+  const dshSlim = compactResponseDsh(slimmingPayload);
+  assert.deepEqual(dshSlim, agySlim, '两端新增瘦身规则必须逐字段一致');
+  assert.equal('targetCursors' in agySlim, false);
+  assert.equal('observability' in agySlim, false);
+  assert.equal('liveTextPreview' in agySlim, false);
+  assert.equal(agySlim.requestedWaitMs, undefined);
+  assert.equal(agySlim.timeoutMs, undefined);
+  assert.equal(compactResponse(slimmingPayload, { verbose: true }), slimmingPayload);
 });

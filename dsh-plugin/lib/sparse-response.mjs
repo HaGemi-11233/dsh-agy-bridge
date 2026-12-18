@@ -228,6 +228,24 @@ function compactMessages(list) {
 }
 
 /**
+ * Is `liveTextPreview` already present in one of `messages[].text`? The same
+ * preview body must not be sent twice in one payload.
+ *
+ * @param {Record<string, unknown>} record
+ * @returns {boolean}
+ */
+function isLiveTextPreviewDuplicated(record) {
+  const preview = typeof record.liveTextPreview === 'string' ? record.liveTextPreview.trim() : '';
+  if (preview === '') return false;
+  if (!Array.isArray(record.messages) || record.messages.length === 0) return false;
+  return record.messages.some((message) => {
+    if (!message || typeof message !== 'object' || Array.isArray(message)) return false;
+    const text = typeof message.text === 'string' ? message.text.trim() : '';
+    return text !== '' && (text === preview || text.includes(preview));
+  });
+}
+
+/**
  * Compact one plain object. Error objects take the conservative posture; every
  * other object takes the sparse one. The input object is never modified.
  *
@@ -237,7 +255,13 @@ function compactMessages(list) {
 function compactRecord(record) {
   const failing = record.ok === false;
   const status = typeof record.status === 'string' ? record.status : '';
-  const keepBudget = record.clamped === true || record.timedOut === true;
+  // A normal wait that ran out the full budget (timedOut + isNormalTimeout) is
+  // not a clamp: only real clamping or abnormal timeouts keep budget fields.
+  const keepBudget =
+    record.clamped === true || (record.timedOut === true && record.isNormalTimeout !== true);
+  // Batch wait-batch payloads already carry per-target cursors/state in results[].
+  const isBatchResults = Array.isArray(record.results);
+  const keepHookObservability = record.hookContinued === true || record._hookContinue === true;
   /** @type {Record<string, unknown>} */
   const out = {};
 
@@ -253,6 +277,8 @@ function compactRecord(record) {
     }
 
     // ---- normal posture: sparse ------------------------------------------
+    if (isBatchResults && (key === 'targetCursors' || (key === 'observability' && !keepHookObservability))) continue;
+    if (key === 'liveTextPreview' && isLiveTextPreviewDuplicated(record)) continue;
     if (ALWAYS_DROP_KEYS.has(key)) continue;
     if (value === false && FALSY_NOISE_KEYS.has(key)) continue;
     if (value === 0 && ZERO_NOISE_KEYS.has(key)) continue;

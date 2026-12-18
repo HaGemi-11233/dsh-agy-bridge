@@ -24,6 +24,7 @@ import { getAcpStats } from './acp-driver.mjs';
 import { formatBridgeStatsLine, parseWindowMs, summarizeBridgeAudit } from './audit-stats.mjs';
 import { checkPluginCodeFreshness } from './code-freshness.mjs';
 import { WaitReceiptStore, resolveWaitId } from './wait-receipt.mjs';
+import { planChunks } from './chunk-planner.mjs';
 
 /** 插件根目录（本文件位于 `<root>/lib/bridge-server.mjs`），供 P-03 代码新鲜度扫描。 */
 const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -4091,6 +4092,151 @@ export async function startBridgeServer(ctx, store, config = {}) {
   }
 
   /**
+   * `POST /bridge/chunks/dispatch`（exec 域）：一轮完成分块契约校验 + Wave 0 并发派发。
+   *
+   * 入参同时接受 `{ contract: { chunks } }` 与顶层 `{ chunks }`（`chunks` 优先），
+   * `maxConcurrency` 透传给 `planChunks`。校验失败或 Wave 0 任一块缺非空 `prompt`
+   * 时直接 400 且零副作用（绝不创建会话）；通过后为 Wave 0 每块并发调用
+   * `createSession({ forceNew: true, ... })`，只把成功项放进 `targets`（可直接喂给 dsh_wait）。
+   *
+   * @param {Record<string, unknown>} rawBody
+   * @returns {Promise<Record<string, unknown>>}
+   */
+  async function handleDispatchChunks(rawBody) {
+    const body = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? rawBody : {};
+    const contractInput =
+      body.contract && typeof body.contract === 'object' && !Array.isArray(body.contract)
+        ? body.contract
+        : null;
+    const rawChunks = Array.isArray(body.chunks)
+      ? body.chunks
+      : Array.isArray(contractInput?.chunks)
+        ? contractInput.chunks
+        : [];
+    const contract = contractInput ? { ...contractInput, chunks: rawChunks } : { chunks: rawChunks };
+    // 本仓 planner 的真实签名是 planChunks(contract, { maxConcurrency })；这里把
+    // contract/chunks/maxConcurrency 归一化后调用，兼容两种调用形态。
+    const plan = planChunks(contract, { maxConcurrency: body.maxConcurrency });
+    if (!plan.ok) {
+      return { ...plan, httpStatus: 400, dispatched: [], targets: [] };
+    }
+
+    const rawById = new Map();
+    for (const item of rawChunks) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const chunkId = trimStr(item.chunkId);
+      if (chunkId && !rawById.has(chunkId)) rawById.set(chunkId, item);
+    }
+    const wave0 = Array.isArray(plan.waves[0]) ? plan.waves[0] : [];
+    if (wave0.length === 0) {
+      return {
+        ...plan,
+        ok: false,
+        httpStatus: 400,
+        code: 'CHUNK_PROMPT_REQUIRED',
+        error: 'Wave 0 为空：没有可派发的分块',
+        missingChunkIds: [],
+        dispatchedWave: 0,
+        remainingWaves: plan.waves.slice(1),
+        dispatched: [],
+        targets: [],
+      };
+    }
+
+    const missingPrompt = wave0.filter((chunkId) => {
+      const raw = rawById.get(chunkId);
+      return !raw || trimStr(raw.prompt) === '';
+    });
+    if (missingPrompt.length > 0) {
+      return {
+        ...plan,
+        ok: false,
+        httpStatus: 400,
+        code: 'CHUNK_PROMPT_REQUIRED',
+        error: `Wave 0 分块缺少非空 prompt：${missingPrompt.join(', ')}`,
+        missingChunkIds: missingPrompt,
+        dispatchedWave: 0,
+        remainingWaves: plan.waves.slice(1),
+        dispatched: [],
+        targets: [],
+      };
+    }
+
+    const pickText = (chunk, key, fallback = '') => {
+      const own = trimStr(chunk?.[key]);
+      return own !== '' ? own : fallback;
+    };
+    const base = {
+      cwd: trimStr(body.cwd),
+      title: trimStr(body.title),
+      permissionMode: trimStr(body.permissionMode),
+      approvalPolicy: trimStr(body.approvalPolicy),
+      autoRegisterWorkspace:
+        typeof body.autoRegisterWorkspace === 'boolean' ? body.autoRegisterWorkspace : undefined,
+    };
+
+    const dispatched = await Promise.all(
+      wave0.map(async (chunkId) => {
+        const chunk = rawById.get(chunkId) || {};
+        const prompt = trimStr(chunk.prompt);
+        const title = pickText(chunk, 'title', base.title || chunkId);
+        const options = { title, prompt, forceNew: true };
+        const cwd = pickText(chunk, 'cwd', base.cwd);
+        if (cwd !== '') options.cwd = cwd;
+        const permissionMode = pickText(chunk, 'permissionMode', base.permissionMode);
+        if (permissionMode !== '') options.permissionMode = permissionMode;
+        const approvalPolicy = pickText(chunk, 'approvalPolicy', base.approvalPolicy);
+        if (approvalPolicy !== '') options.approvalPolicy = approvalPolicy;
+        const autoRegister =
+          typeof chunk.autoRegisterWorkspace === 'boolean'
+            ? chunk.autoRegisterWorkspace
+            : base.autoRegisterWorkspace;
+        if (typeof autoRegister === 'boolean') options.autoRegisterWorkspace = autoRegister;
+
+        let created;
+        try {
+          created = await createSession(options);
+        } catch (err) {
+          created = { ok: false, status: 500, error: err?.message || String(err) };
+        }
+        const ok = created?.ok === true && trimStr(created?.sessionId) !== '';
+        if (ok) {
+          return {
+            chunkId,
+            ok: true,
+            sessionId: trimStr(created.sessionId),
+            title,
+            prompted: created.prompted !== false,
+            permissionConfirmed: created.permissionConfirmed === true,
+          };
+        }
+        return {
+          chunkId,
+          ok: false,
+          sessionId: trimStr(created?.sessionId),
+          status: Number(created?.status) || 400,
+          ...(trimStr(created?.code) ? { code: trimStr(created.code) } : {}),
+          error: trimStr(created?.error) || 'dispatch failed',
+        };
+      }),
+    );
+    const targets = dispatched
+      .filter((item) => item.ok === true && item.sessionId !== '')
+      .map((item) => ({ chunkId: item.chunkId, sessionId: item.sessionId }));
+    return {
+      ok: dispatched.every((item) => item.ok === true),
+      httpStatus: 200,
+      waves: plan.waves,
+      layers: plan.layers,
+      dispatchedWave: 0,
+      remainingWaves: plan.waves.slice(1),
+      dispatched,
+      targets,
+      warnings: plan.warnings,
+    };
+  }
+
+  /**
    * `POST /bridge/session/create`：requestId 幂等 + 可选 `waitTimeoutSec`（0-150s 直等）。
    *
    * 顺序红线：幂等检查必须发生在「创建 / 派发 prompt」之前；幂等记录必须在等待之前
@@ -5720,6 +5866,13 @@ export async function startBridgeServer(ctx, store, config = {}) {
         const body = await readJsonBody(req);
         const out = await executeBridgeTool('dsh_approve', body);
         return sendJson(res, out.isError ? 400 : 200, out);
+      }
+
+      if (url.pathname === '/bridge/chunks/dispatch' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = await handleDispatchChunks(body);
+        const httpStatus = Number.isInteger(out?.httpStatus) ? out.httpStatus : out?.ok === false ? 400 : 200;
+        return sendJson(res, httpStatus, out);
       }
 
       if (url.pathname === '/bridge/session/create' && req.method === 'POST') {
