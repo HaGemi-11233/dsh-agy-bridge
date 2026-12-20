@@ -392,7 +392,7 @@ async function createMockBridge(t) {
         return;
       }
 
-      if (pathname === '/bridge/wait' || pathname === '/bridge/wait-batch') {
+      if (pathname === '/bridge/wait-turn' || pathname === '/bridge/wait-batch') {
         const isBatch = pathname === '/bridge/wait-batch';
         const waitId = String(body?.waitId || '').trim();
         const script = scripts.get(waitId);
@@ -484,7 +484,7 @@ async function createMockBridge(t) {
       receiptHandler = handler;
     },
     waitRequests() {
-      return requests.filter((item) => item.path === '/bridge/wait' || item.path === '/bridge/wait-batch');
+      return requests.filter((item) => item.path === '/bridge/wait-turn' || item.path === '/bridge/wait-batch');
     },
     receiptRequests() {
       return requests.filter((item) => item.path === '/bridge/wait/receipt');
@@ -847,7 +847,7 @@ test('PostToolUse: single still_running_budget continues with same waitId and me
 
   const waits = bridge.waitRequests();
   assert.equal(waits.length, 1);
-  assert.equal(waits[0].path, '/bridge/wait');
+  assert.equal(waits[0].path, '/bridge/wait-turn');
   assert.equal(waits[0].body.waitId, waitId, 'continuation must reuse the same waitId');
   assert.equal(waits[0].body.sinceSeq, 1);
   assert.equal(waits[0].body.timeoutSec, 7);
@@ -1283,7 +1283,7 @@ test('cacheDeadlineAt 硬截断：即使 deadlineSec=150 也在共享绝对截�
   assert.equal(waits[1].body.timeoutSec, 20);
 });
 
-test('PostToolUse: dsh_create_session(waitTimeoutSec) 的 still_running_budget 走 /bridge/wait 续等且不重创会话', async (t) => {
+test('PostToolUse: dsh_create_session(waitTimeoutSec) 的 still_running_budget 走 /bridge/wait-turn 续等且不重创会话', async (t) => {
   const bridge = await createMockBridge(t);
   const waitId = 'wrc_create_session_continue';
   const sessionId = 'session-created-1';
@@ -1343,7 +1343,7 @@ test('PostToolUse: dsh_create_session(waitTimeoutSec) 的 still_running_budget �
 
   const waits = bridge.waitRequests();
   assert.equal(waits.length, 1);
-  assert.equal(waits[0].path, '/bridge/wait');
+  assert.equal(waits[0].path, '/bridge/wait-turn');
   assert.equal(waits[0].body.waitId, waitId);
   assert.equal(waits[0].body.sessionId, sessionId);
   assert.equal(waits[0].body.sinceSeq, 1);

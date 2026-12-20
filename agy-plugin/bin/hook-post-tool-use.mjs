@@ -486,7 +486,7 @@ function buildSingleContinuationBody(effectiveArgs, receipt, waitId, sliceSec, t
   const cursor = receiptCursors(receipt)[0] || {};
   const sinceSeq = nextSeqFor(cursor, effectiveArgs.sinceSeq);
   if (toolName === 'dsh_create_session') {
-    // 只走 /bridge/wait 续等：绝不携带 create-session 的建会话参数，避免二次建会话。
+    // 只走 /bridge/wait-turn 续等：绝不携带 create-session 的建会话参数，避免二次建会话。
     const sessionId =
       asText(cursor.sessionId) ||
       asText(receipt && receipt.sessionId) ||
@@ -830,7 +830,7 @@ export async function runPostToolUse(input, options = {}) {
       route = '/bridge/wait-batch';
       body = built.body;
     } else {
-      route = '/bridge/wait';
+      route = '/bridge/wait-turn';
       body = buildSingleContinuationBody(effectiveArgs, currentReceipt, waitId, sliceSec, matched.tool);
     }
 
