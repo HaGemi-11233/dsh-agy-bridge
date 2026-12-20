@@ -12,20 +12,20 @@ const DEFAULT_LABEL = '模型调用';
 
 /**
  * Normalize the token usage display mode.
- * Accepted: `turn` (default) | `both` | `step` | `off`.
+ * Accepted: `both` (default) | `turn` | `step` | `off`.
  * Off aliases: `0` | `false` | `no` | `disabled`.
- * Unknown values fall back to `turn`.
+ * Unknown values fall back to `both`.
  *
  * @param {unknown} raw
  * @returns {'both' | 'step' | 'turn' | 'off'}
  */
 export function normalizeTokenMode(raw) {
-  if (raw === undefined || raw === null) return 'turn';
+  if (raw === undefined || raw === null) return 'both';
   const text = String(raw).trim().toLowerCase();
-  if (text === '') return 'turn';
+  if (text === '') return 'both';
   if (TOKEN_MODES.has(text)) return text;
   if (OFF_ALIASES.has(text)) return 'off';
-  return 'turn';
+  return 'both';
 }
 
 /**
@@ -220,6 +220,31 @@ function readStepIndex(ev) {
   return null;
 }
 
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+/**
+ * Whether a PLANNER_RESPONSE carries visible model text output (as opposed to a
+ * pure thinking / tool-call-only step). Inspects `content ?? text ?? message`:
+ * a non-empty string counts; an array counts when any item is a non-empty
+ * string or an object with a non-empty `text`/`content`; anything else is false.
+ *
+ * @param {unknown} ev
+ * @returns {boolean}
+ */
+function hasVisibleModelOutput(ev) {
+  if (!ev || typeof ev !== 'object') return false;
+  const raw = ev.content ?? ev.text ?? ev.message;
+  if (isNonEmptyString(raw)) return true;
+  if (!Array.isArray(raw)) return false;
+  return raw.some((item) => {
+    if (isNonEmptyString(item)) return true;
+    if (!item || typeof item !== 'object') return false;
+    return isNonEmptyString(item.text) || isNonEmptyString(item.content);
+  });
+}
+
 /**
  * Extract this invocation's step usage and the current turn's accumulated usage
  * from raw transcript.jsonl text.
@@ -235,6 +260,10 @@ function readStepIndex(ev) {
  * isFinalStep: the selected step's `tool_calls` is an empty array, or is not an
  * array at all (treated as a final response without tool calls).
  *
+ * hasTextOutput: whether the selected step carries visible model text output
+ * (via content/text/message; true only for non-empty strings or arrays with
+ * non-empty string/text/content items).
+ *
  * @param {unknown} transcriptText
  * @param {unknown} initialNumSteps
  * @returns {{
@@ -243,6 +272,7 @@ function readStepIndex(ev) {
  *   turnMetrics: ReturnType<typeof computeTokenMetrics>,
  *   turnStepCount: number,
  *   isFinalStep: boolean,
+ *   hasTextOutput: boolean,
  *   hasNewStep: boolean,
  * }}
  */
@@ -297,6 +327,7 @@ export function extractInvocationUsage(transcriptText, initialNumSteps) {
     turnMetrics,
     turnStepCount: turnEntries.length,
     isFinalStep,
+    hasTextOutput: hasVisibleModelOutput(stepPlanner),
     hasNewStep: stepPlanner !== null,
   };
 }
@@ -311,17 +342,24 @@ function formatTurnLine(usage) {
 }
 
 /**
- * Build the markdown injected after one AGY invocation according to `mode`,
- * prefixed with a top horizontal rule (`---`) to visually separate it from
- * assistant body text while staying distinct from thinking blocks.
+ * Build the markdown injected after one AGY invocation according to `mode`.
+ * A leading top horizontal rule (`---`) is prepended only when the model
+ * produced visible text output (`usage.hasTextOutput`), to visually separate
+ * the telemetry from assistant body text while staying distinct from thinking
+ * blocks; steps without visible output never get a separator.
  *
  *   off  -> ''
- *   turn -> (default) final step only: `---\n` + turn summary
+ *   turn -> final step only: turn summary
  *           (`本轮汇总` when >1 step, else `本轮模型调用`)
- *   step -> `---\n` + single-step line (label `模型调用`)
- *   both -> non-final: `---\n` + single-step line;
- *           final single-step turn: `---\n` + one merged line (`本轮模型调用`);
- *           final multi-step turn: `---\n` + single-step line + '\n' + turn summary
+ *   step -> single-step line (label `模型调用`) on every new step
+ *   both -> (default, 护心流) non-final: single-step line only when the step
+ *           has visible model output (pure thinking or tool-only steps -> '');
+ *           final single-step turn: one merged line (`本轮模型调用`);
+ *           final multi-step turn: single-step line + '\n' + turn summary
+ *
+ * Separator rule (all modes): `---\n` + body only when `usage.hasTextOutput`
+ * is true; otherwise return body without a preceding separator, and an empty
+ * body yields ''.
  *
  * @param {{ transcriptText?: unknown, initialNumSteps?: unknown, mode?: unknown }} [input]
  * @returns {string}
@@ -345,14 +383,16 @@ export function buildPostInvocationMarkdown(input = {}) {
     body = stepLine;
   } else if (mode === 'turn') {
     body = usage.isFinalStep ? turnLine : '';
-  } else if (!usage.isFinalStep) {
-    // mode === 'both'
-    body = stepLine;
-  } else if (usage.turnStepCount <= 1) {
-    body = turnLine;
-  } else {
-    body = `${stepLine}\n${turnLine}`;
+  } else if (mode === 'both') {
+    if (!usage.isFinalStep) {
+      // 护心流: only surface mid-turn steps that carry visible model output.
+      body = usage.hasTextOutput === true ? stepLine : '';
+    } else if (usage.turnStepCount <= 1) {
+      body = turnLine;
+    } else {
+      body = `${stepLine}\n${turnLine}`;
+    }
   }
 
-  return body ? `---\n${body}` : '';
+  return body ? (usage.hasTextOutput ? `---\n${body}` : body) : '';
 }

@@ -60,9 +60,25 @@ const P1 = planner({
   cache_read_tokens: 1000,
   input_tokens: 100,
   output_tokens: 20,
+  content: 'Reading the file.',
   tool_calls: [{ name: 'read_file' }],
 });
 const P2 = planner({
+  step_index: 2,
+  cache_read_tokens: 3000,
+  input_tokens: 200,
+  output_tokens: 80,
+  content: 'All done.',
+  tool_calls: [],
+});
+const P1_NO_TEXT = planner({
+  step_index: 1,
+  cache_read_tokens: 1000,
+  input_tokens: 100,
+  output_tokens: 20,
+  tool_calls: [{ name: 'read_file' }],
+});
+const P2_NO_TEXT = planner({
   step_index: 2,
   cache_read_tokens: 3000,
   input_tokens: 200,
@@ -79,16 +95,23 @@ const MULTI_STEP_FINAL_TEXT = transcriptText([
 ]);
 const NON_FINAL_TEXT = transcriptText([userInput(), P1]);
 const SINGLE_FINAL_TEXT = transcriptText([userInput(), P2]);
+const NO_TEXT_NON_FINAL_TEXT = transcriptText([userInput(), P1_NO_TEXT]);
+const NO_TEXT_SINGLE_FINAL_TEXT = transcriptText([userInput(), P2_NO_TEXT]);
+const NO_TEXT_MULTI_FINAL_TEXT = transcriptText([
+  userInput(),
+  P1_NO_TEXT,
+  P2_NO_TEXT,
+]);
 
 const P1_STEP_LINE = '🟢 模型调用 · 缓存 `1.0k` · 新输入 `100` · 输出 `20` · 命中 `90.9%`';
 const P2_STEP_LINE = '🟢 模型调用 · 缓存 `3.0k` · 新输入 `200` · 输出 `80` · 命中 `93.8%`';
 const SINGLE_TURN_LINE = '🟢 本轮模型调用 · 缓存 `3.0k` · 新输入 `200` · 输出 `80` · 命中 `93.8%`';
 const MULTI_TURN_LINE = '🟢 本轮汇总（2步） · 缓存 `4.0k` · 新输入 `300` · 输出 `100` · 命中 `93.0%`';
 
-test('normalizeTokenMode accepts modes, off aliases, and falls back to turn', () => {
-  assert.equal(normalizeTokenMode(undefined), 'turn');
-  assert.equal(normalizeTokenMode(null), 'turn');
-  assert.equal(normalizeTokenMode(''), 'turn');
+test('normalizeTokenMode accepts modes, off aliases, and falls back to both', () => {
+  assert.equal(normalizeTokenMode(undefined), 'both');
+  assert.equal(normalizeTokenMode(null), 'both');
+  assert.equal(normalizeTokenMode(''), 'both');
   assert.equal(normalizeTokenMode('both'), 'both');
   assert.equal(normalizeTokenMode(' BOTH '), 'both');
   assert.equal(normalizeTokenMode('step'), 'step');
@@ -97,7 +120,7 @@ test('normalizeTokenMode accepts modes, off aliases, and falls back to turn', ()
   for (const alias of ['0', 'false', 'no', 'disabled', 'FALSE']) {
     assert.equal(normalizeTokenMode(alias), 'off');
   }
-  assert.equal(normalizeTokenMode('unknown-mode'), 'turn');
+  assert.equal(normalizeTokenMode('unknown-mode'), 'both');
 });
 
 test('formatCompactTokens formats integers, k range and M range', () => {
@@ -398,20 +421,20 @@ test('buildPostInvocationMarkdown mode both: mid-turn step only, single-step fin
   });
   assert.equal(multi, `---\n${P2_STEP_LINE}\n${MULTI_TURN_LINE}`);
 
-  // Omitted mode defaults to 'turn' (final turn summary only).
+  // Omitted mode defaults to 'both' (same as explicit both above).
   assert.equal(
     buildPostInvocationMarkdown({
       transcriptText: MULTI_STEP_FINAL_TEXT,
       initialNumSteps: 2,
     }),
-    `---\n${MULTI_TURN_LINE}`,
+    `---\n${P2_STEP_LINE}\n${MULTI_TURN_LINE}`,
   );
   assert.equal(
     buildPostInvocationMarkdown({
       transcriptText: NON_FINAL_TEXT,
       initialNumSteps: 1,
     }),
-    '',
+    `---\n${P1_STEP_LINE}`,
   );
 
   assert.equal(
@@ -499,6 +522,206 @@ test('buildPostInvocationMarkdown mode off and aliases always return empty', () 
   }
 });
 
+test('buildPostInvocationMarkdown mode both: 护心流 mid-turn needs content; separator follows hasTextOutput', () => {
+  // Non-final step without visible model output -> ''.
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: NO_TEXT_NON_FINAL_TEXT,
+      initialNumSteps: 1,
+      mode: 'both',
+    }),
+    '',
+  );
+
+  // Non-final step with visible content -> '---\n' + step line.
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: NON_FINAL_TEXT,
+      initialNumSteps: 1,
+      mode: 'both',
+    }),
+    `---\n${P1_STEP_LINE}`,
+  );
+
+  // Final step with visible content -> separator + line(s).
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: SINGLE_FINAL_TEXT,
+      initialNumSteps: 2,
+      mode: 'both',
+    }),
+    `---\n${SINGLE_TURN_LINE}`,
+  );
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: MULTI_STEP_FINAL_TEXT,
+      initialNumSteps: 2,
+      mode: 'both',
+    }),
+    `---\n${P2_STEP_LINE}\n${MULTI_TURN_LINE}`,
+  );
+
+  // Final step without visible content -> no separator, body still emitted.
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: NO_TEXT_SINGLE_FINAL_TEXT,
+      initialNumSteps: 2,
+      mode: 'both',
+    }),
+    SINGLE_TURN_LINE,
+  );
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: NO_TEXT_MULTI_FINAL_TEXT,
+      initialNumSteps: 2,
+      mode: 'both',
+    }),
+    `${P2_STEP_LINE}\n${MULTI_TURN_LINE}`,
+  );
+});
+
+test('buildPostInvocationMarkdown mode step: separator only when the step has visible content', () => {
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: NO_TEXT_NON_FINAL_TEXT,
+      initialNumSteps: 1,
+      mode: 'step',
+    }),
+    P1_STEP_LINE,
+  );
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: NON_FINAL_TEXT,
+      initialNumSteps: 1,
+      mode: 'step',
+    }),
+    `---\n${P1_STEP_LINE}`,
+  );
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: NO_TEXT_SINGLE_FINAL_TEXT,
+      initialNumSteps: 2,
+      mode: 'step',
+    }),
+    P2_STEP_LINE,
+  );
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: SINGLE_FINAL_TEXT,
+      initialNumSteps: 2,
+      mode: 'step',
+    }),
+    `---\n${P2_STEP_LINE}`,
+  );
+});
+
+test('buildPostInvocationMarkdown mode turn: separator only when the final step has visible content', () => {
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: NO_TEXT_SINGLE_FINAL_TEXT,
+      initialNumSteps: 2,
+      mode: 'turn',
+    }),
+    SINGLE_TURN_LINE,
+  );
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: NO_TEXT_MULTI_FINAL_TEXT,
+      initialNumSteps: 2,
+      mode: 'turn',
+    }),
+    MULTI_TURN_LINE,
+  );
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: SINGLE_FINAL_TEXT,
+      initialNumSteps: 2,
+      mode: 'turn',
+    }),
+    `---\n${SINGLE_TURN_LINE}`,
+  );
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: MULTI_STEP_FINAL_TEXT,
+      initialNumSteps: 2,
+      mode: 'turn',
+    }),
+    `---\n${MULTI_TURN_LINE}`,
+  );
+});
+
+test('extractInvocationUsage exposes hasTextOutput from visible model output', () => {
+  assert.equal(extractInvocationUsage(NON_FINAL_TEXT, 1).hasTextOutput, true);
+  assert.equal(extractInvocationUsage(NO_TEXT_NON_FINAL_TEXT, 1).hasTextOutput, false);
+  assert.equal(extractInvocationUsage(SINGLE_FINAL_TEXT, 2).hasTextOutput, true);
+  assert.equal(extractInvocationUsage(NO_TEXT_SINGLE_FINAL_TEXT, 2).hasTextOutput, false);
+
+  const blankContent = extractInvocationUsage(
+    transcriptText([
+      userInput(),
+      planner({
+        step_index: 1,
+        content: '   ',
+        tool_calls: [{ name: 'run_command' }],
+      }),
+    ]),
+    1,
+  );
+  assert.equal(blankContent.hasTextOutput, false);
+
+  const textField = extractInvocationUsage(
+    transcriptText([
+      userInput(),
+      planner({
+        step_index: 1,
+        text: 'visible answer',
+        tool_calls: [{ name: 'run_command' }],
+      }),
+    ]),
+    1,
+  );
+  assert.equal(textField.hasTextOutput, true);
+
+  const messageField = extractInvocationUsage(
+    transcriptText([
+      userInput(),
+      planner({
+        step_index: 1,
+        message: 'visible message',
+        tool_calls: [{ name: 'run_command' }],
+      }),
+    ]),
+    1,
+  );
+  assert.equal(messageField.hasTextOutput, true);
+
+  const arrayWithText = extractInvocationUsage(
+    transcriptText([
+      userInput(),
+      planner({
+        step_index: 1,
+        content: [{ type: 'thinking', text: '' }, { type: 'text', text: 'hi' }],
+        tool_calls: [{ name: 'run_command' }],
+      }),
+    ]),
+    1,
+  );
+  assert.equal(arrayWithText.hasTextOutput, true);
+
+  const arrayWithoutText = extractInvocationUsage(
+    transcriptText([
+      userInput(),
+      planner({
+        step_index: 1,
+        content: [{ type: 'thinking', text: '   ' }, { type: 'tool', content: '' }],
+        tool_calls: [{ name: 'run_command' }],
+      }),
+    ]),
+    1,
+  );
+  assert.equal(arrayWithoutText.hasTextOutput, false);
+});
+
 test('processPostInvocation builds the strict AGY PostInvocation payload from a transcript file', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-token-usage-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -531,30 +754,17 @@ test('processPostInvocation builds the strict AGY PostInvocation payload from a 
     'string',
   );
 
-  // Default / unknown env modes behave like 'turn'.
-  const turnResult = {
-    injectSteps: [
-      {
-        systemMessage: {
-          systemMessage: '',
-          metadata: {
-            user_markdown: `---\n${MULTI_TURN_LINE}`,
-          },
-        },
-      },
-    ],
-    terminationBehavior: '',
-  };
+  // Default / unknown env modes behave like 'both'.
   assert.deepEqual(
     processPostInvocation({ transcriptPath, initialNumSteps: 2 }, {}),
-    turnResult,
+    bothResult,
   );
   assert.deepEqual(
     processPostInvocation(
       { transcriptPath, initialNumSteps: 2 },
       { DSH_BRIDGE_TOKEN_USAGE_MODE: 'weird' },
     ),
-    turnResult,
+    bothResult,
   );
 
   // env 'step' mode is honoured.
@@ -567,16 +777,27 @@ test('processPostInvocation builds the strict AGY PostInvocation payload from a 
     `---\n${P2_STEP_LINE}`,
   );
 
-  // Default ('turn') mode on a non-final step yields no injection.
+  // Default ('both') mode emits single-step telemetry on a non-final step;
+  // explicit 'turn' mode yields no injection there.
   const midPath = path.join(dir, 'mid.jsonl');
   fs.writeFileSync(midPath, NON_FINAL_TEXT, 'utf8');
-  assert.deepEqual(
-    processPostInvocation(
-      { transcriptPath: midPath, initialNumSteps: 1 },
-      {},
-    ),
+  const midStepResult = processPostInvocation(
+    { transcriptPath: midPath, initialNumSteps: 1 },
     {},
   );
+  assert.deepEqual(midStepResult, {
+    injectSteps: [
+      {
+        systemMessage: {
+          systemMessage: '',
+          metadata: {
+            user_markdown: `---\n${P1_STEP_LINE}`,
+          },
+        },
+      },
+    ],
+    terminationBehavior: '',
+  });
   assert.deepEqual(
     processPostInvocation(
       { transcriptPath: midPath, initialNumSteps: 1 },
