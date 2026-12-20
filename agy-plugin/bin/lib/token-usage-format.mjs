@@ -220,29 +220,152 @@ function readStepIndex(ev) {
   return null;
 }
 
-function isNonEmptyString(value) {
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
 /**
- * Whether a PLANNER_RESPONSE carries visible model text output (as opposed to a
- * pure thinking / tool-call-only step). Inspects `content ?? text ?? message`:
- * a non-empty string counts; an array counts when any item is a non-empty
- * string or an object with a non-empty `text`/`content`; anything else is false.
+ * Whether a PLANNER_RESPONSE carries visible model text output.
+ * Inspects `ev.content ?? ev.text ?? ev.message`: a non-empty string returns
+ * true; an array returns true when any item is a non-empty string or carries
+ * a non-empty `text` / `content` string. Pure thinking / tool-call steps
+ * without visible text yield false.
  *
- * @param {unknown} ev
+ * @param {Record<string, unknown> | null | undefined} ev
  * @returns {boolean}
  */
 function hasVisibleModelOutput(ev) {
   if (!ev || typeof ev !== 'object') return false;
   const raw = ev.content ?? ev.text ?? ev.message;
-  if (isNonEmptyString(raw)) return true;
+  if (typeof raw === 'string') return raw.trim().length > 0;
   if (!Array.isArray(raw)) return false;
   return raw.some((item) => {
-    if (isNonEmptyString(item)) return true;
+    if (typeof item === 'string') return item.trim().length > 0;
     if (!item || typeof item !== 'object') return false;
-    return isNonEmptyString(item.text) || isNonEmptyString(item.content);
+    if (typeof item.text === 'string' && item.text.trim().length > 0) return true;
+    if (typeof item.content === 'string' && item.content.trim().length > 0) return true;
+    return false;
   });
+}
+
+/**
+ * Build a compact per-line summary for one parsed transcript event.
+ * Stores only what invocation usage reconstruction needs (never raw content).
+ *
+ * @param {Record<string, unknown>} event
+ * @param {number} index Event index among valid JSON object lines.
+ * @returns {{ index: number, kind: 'planner' | 'user' | 'other', [key: string]: unknown }}
+ */
+function summarizeTranscriptEvent(event, index) {
+  if (event.type === 'PLANNER_RESPONSE') {
+    const metrics = computeTokenMetrics(readPlannerUsage(event));
+    const toolCalls = event.tool_calls ?? event.toolCalls;
+    return {
+      index,
+      kind: 'planner',
+      stepIndex: readStepIndex(event),
+      isFinal: Array.isArray(toolCalls) ? toolCalls.length === 0 : true,
+      hasUsage: metrics.cacheReadTokens > 0
+        || metrics.newInputTokens > 0
+        || metrics.outputTokens > 0,
+      hasVisibleText: hasVisibleModelOutput(event),
+      usage: {
+        cacheReadTokens: metrics.cacheReadTokens,
+        newInputTokens: metrics.newInputTokens,
+        outputTokens: metrics.outputTokens,
+      },
+    };
+  }
+  if (event.type === 'USER_INPUT') return { index, kind: 'user' };
+  return { index, kind: 'other' };
+}
+
+/**
+ * Parse one transcript.jsonl line into a compact summary entry.
+ * Mirrors `parseTranscriptEvents` tolerance: blank / corrupt / non-object lines
+ * yield `null` and must not consume an event index.
+ *
+ * @param {unknown} rawLine
+ * @param {number} index Event index to assign when the line is a valid event.
+ * @returns {{ index: number, kind: 'planner' | 'user' | 'other', [key: string]: unknown } | null}
+ */
+export function summarizeTranscriptLine(rawLine, index = 0) {
+  if (typeof rawLine !== 'string') return null;
+  const line = rawLine.trim();
+  if (line === '') return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return summarizeTranscriptEvent(parsed, index);
+}
+
+function metricsFromSummaryEntry(entry) {
+  const usage = entry && entry.usage && typeof entry.usage === 'object' ? entry.usage : {};
+  return computeTokenMetrics({
+    cacheReadTokens: usage.cacheReadTokens,
+    inputTokens: usage.newInputTokens,
+    outputTokens: usage.outputTokens,
+  });
+}
+
+/**
+ * Extract invocation usage from compact entries produced by
+ * `summarizeTranscriptLine`. Byte-for-byte equivalent to
+ * `extractInvocationUsage` for the same transcript content.
+ *
+ * @param {unknown} entries
+ * @param {unknown} initialNumSteps
+ * @returns {ReturnType<typeof extractInvocationUsage>}
+ */
+export function extractInvocationUsageFromEntries(entries, initialNumSteps) {
+  const list = Array.isArray(entries) ? entries : [];
+  const plannerEntries = [];
+  let lastUserInputIndex = -1;
+
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.kind === 'planner') plannerEntries.push(entry);
+    if (entry.kind === 'user') lastUserInputIndex = entry.index;
+  }
+
+  let stepPlanner = null;
+  if (plannerEntries.length > 0) {
+    if (Number.isFinite(initialNumSteps)) {
+      const matched = plannerEntries.filter((entry) => {
+        const stepIndex = entry.stepIndex;
+        return stepIndex !== null && stepIndex !== undefined && stepIndex >= initialNumSteps;
+      });
+      stepPlanner = matched.length > 0 ? matched[matched.length - 1] : null;
+    } else {
+      stepPlanner = plannerEntries[plannerEntries.length - 1];
+    }
+  }
+
+  const stepMetrics = stepPlanner ? metricsFromSummaryEntry(stepPlanner) : null;
+
+  const turnEntries = plannerEntries.filter((entry) => (
+    lastUserInputIndex < 0 ? true : entry.index > lastUserInputIndex
+  ));
+  const turnTotals = { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 };
+  for (const entry of turnEntries) {
+    const metrics = metricsFromSummaryEntry(entry);
+    turnTotals.inputTokens += metrics.newInputTokens;
+    turnTotals.cacheReadTokens += metrics.cacheReadTokens;
+    turnTotals.outputTokens += metrics.outputTokens;
+  }
+  const turnMetrics = computeTokenMetrics(turnTotals);
+
+  const isFinalStep = stepPlanner ? stepPlanner.isFinal === true : false;
+
+  return {
+    stepPlanner,
+    stepMetrics,
+    turnMetrics,
+    turnStepCount: turnEntries.length,
+    isFinalStep,
+    hasTextOutput: stepPlanner ? stepPlanner.hasVisibleText === true : false,
+    hasNewStep: stepPlanner !== null,
+  };
 }
 
 /**
@@ -261,8 +384,9 @@ function hasVisibleModelOutput(ev) {
  * array at all (treated as a final response without tool calls).
  *
  * hasTextOutput: whether the selected step carries visible model text output
- * (via content/text/message; true only for non-empty strings or arrays with
- * non-empty string/text/content items).
+ * (`content` / `text` / `message` non-empty string, or an array containing a
+ * non-empty string / `{ text | content }` entry). Pure thinking / tool-call
+ * steps without visible text yield false.
  *
  * @param {unknown} transcriptText
  * @param {unknown} initialNumSteps
@@ -342,34 +466,27 @@ function formatTurnLine(usage) {
 }
 
 /**
- * Build the markdown injected after one AGY invocation according to `mode`.
- * A leading top horizontal rule (`---`) is prepended only when the model
- * produced visible text output (`usage.hasTextOutput`), to visually separate
- * the telemetry from assistant body text while staying distinct from thinking
- * blocks; steps without visible output never get a separator.
+ * Build the markdown injected after one AGY invocation according to `mode`:
  *
  *   off  -> ''
- *   turn -> final step only: turn summary
- *           (`本轮汇总` when >1 step, else `本轮模型调用`)
- *   step -> single-step line (label `模型调用`) on every new step
- *   both -> (default, 护心流) non-final: single-step line only when the step
- *           has visible model output (pure thinking or tool-only steps -> '');
- *           final single-step turn: one merged line (`本轮模型调用`);
- *           final multi-step turn: single-step line + '\n' + turn summary
+ *   both -> (default, heart-guard / 护心流 mode)
+ *           non-final: only when the selected step has visible model text
+ *           output (`hasTextOutput`), pure thinking / tool-call steps return
+ *           '' so AGY folding groups stay intact;
+ *           final single-step turn: turn summary (`本轮模型调用`);
+ *           final multi-step turn: step line + '\n' + turn summary
+ *   turn -> final step only: turn summary (`本轮汇总` when >1 step, else
+ *           `本轮模型调用`); non-final returns ''
+ *   step -> every step: single-step line (`模型调用`)
  *
- * Separator rule (all modes): `---\n` + body only when `usage.hasTextOutput`
- * is true; otherwise return body without a preceding separator, and an empty
- * body yields ''.
+ * Separator (all modes): prepend `---\n` only when the selected step has
+ * visible model text output; pure thinking / tool-call steps emit the body
+ * (if any) without a separator.
  *
  * @param {{ transcriptText?: unknown, initialNumSteps?: unknown, mode?: unknown }} [input]
  * @returns {string}
  */
-export function buildPostInvocationMarkdown(input = {}) {
-  const src = input && typeof input === 'object' ? input : {};
-  const mode = normalizeTokenMode(src.mode);
-  if (mode === 'off') return '';
-
-  const usage = extractInvocationUsage(src.transcriptText, src.initialNumSteps);
+function renderPostInvocationMarkdown(usage, mode) {
   if (!usage.hasNewStep) return '';
 
   const stepLine = formatUsageMarkdown({
@@ -383,16 +500,40 @@ export function buildPostInvocationMarkdown(input = {}) {
     body = stepLine;
   } else if (mode === 'turn') {
     body = usage.isFinalStep ? turnLine : '';
-  } else if (mode === 'both') {
-    if (!usage.isFinalStep) {
-      // 护心流: only surface mid-turn steps that carry visible model output.
-      body = usage.hasTextOutput === true ? stepLine : '';
-    } else if (usage.turnStepCount <= 1) {
-      body = turnLine;
-    } else {
-      body = `${stepLine}\n${turnLine}`;
-    }
+  } else if (!usage.isFinalStep) {
+    // mode === 'both': heart-guard flow — skip pure thinking/tool-call steps
+    // without visible model text so AGY folding groups stay intact.
+    body = usage.hasTextOutput === true ? stepLine : '';
+  } else if (usage.turnStepCount <= 1) {
+    body = turnLine;
+  } else {
+    body = `${stepLine}\n${turnLine}`;
   }
 
   return body ? (usage.hasTextOutput ? `---\n${body}` : body) : '';
+}
+
+export function buildPostInvocationMarkdown(input = {}) {
+  const src = input && typeof input === 'object' ? input : {};
+  const mode = normalizeTokenMode(src.mode);
+  if (mode === 'off') return '';
+
+  const usage = extractInvocationUsage(src.transcriptText, src.initialNumSteps);
+  return renderPostInvocationMarkdown(usage, mode);
+}
+
+/**
+ * Same as `buildPostInvocationMarkdown`, but consumes compact entries produced
+ * by `summarizeTranscriptLine` instead of raw transcript text.
+ *
+ * @param {{ entries?: unknown, initialNumSteps?: unknown, mode?: unknown }} [input]
+ * @returns {string}
+ */
+export function buildPostInvocationMarkdownFromEntries(input = {}) {
+  const src = input && typeof input === 'object' ? input : {};
+  const mode = normalizeTokenMode(src.mode);
+  if (mode === 'off') return '';
+
+  const usage = extractInvocationUsageFromEntries(src.entries, src.initialNumSteps);
+  return renderPostInvocationMarkdown(usage, mode);
 }

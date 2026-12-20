@@ -25,13 +25,22 @@
  *
  * 本 hook 不访问网络、不需要任何密钥（纯本地判定），因此也不读发现文件。
  */
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { evaluateReadFileGuard, hashFilePath, recordReadGuardMetric } from './read-guard.mjs';
 import { observeCircuitBreaker } from './lib/circuit-breaker.mjs';
+import {
+  CONTEXT_WATERMARKS,
+  PROVIDER_CACHE_TTL_SEC,
+  SLIM_HANDOFF_MAX_BYTES,
+  readContextWatermarkConfig,
+  resolveProviderCacheTtlSec,
+} from './lib/economy-core.mjs';
+
+export { readContextWatermarkConfig };
 
 const ALLOWED_DSH_TOOLS = new Set([
   'dsh_context',
@@ -155,8 +164,21 @@ export function buildWaitIdOverwrite(toolCall, matched, env = process.env, makeW
  * A3. 统一绝对 cacheDeadlineAt（W1b+）
  * ------------------------------------------------------------------ */
 
+export const CONTEXT_WATERMARK_DEFAULTS = Object.freeze({
+  softWarnTokens: CONTEXT_WATERMARKS.softWarnMin,
+  softWarnMaxTokens: CONTEXT_WATERMARKS.softWarnMax,
+  hardStopTokens: CONTEXT_WATERMARKS.hardStopMin,
+  hardStopMaxTokens: CONTEXT_WATERMARKS.hardStopMax,
+  slimHandoffMaxBytes: SLIM_HANDOFF_MAX_BYTES,
+});
+
 export const WAIT_DEADLINE_DEFAULTS = Object.freeze({
-  defaultCacheTtlSec: 270,
+  // Stay 30s below the provider cache TTL so the shared deadline expires
+  // before AGY's prompt cache does (economy-core owns the provider TTL).
+  defaultCacheTtlSec: Math.max(
+    30,
+    Math.min(resolveProviderCacheTtlSec('agy'), PROVIDER_CACHE_TTL_SEC.agy) - 30,
+  ),
   minCacheTtlSec: 30,
   maxCacheTtlSec: 600,
   stateFileName: 'wait-deadline-state.json',
@@ -381,9 +403,16 @@ function readConfig(env) {
   };
 }
 
-function resolveStatePath(cfg) {
+function shortHash(value) {
+  return createHash('sha256').update(String(value ?? '')).digest('hex').slice(0, 16);
+}
+
+function resolveStatePath(cfg, conversation = null) {
   if (cfg.statePath) return cfg.statePath;
-  return join(tmpdir(), 'dsh-agy-bridge', 'hook-budget.json');
+  // Default: one state file per conversation, so independent sessions never
+  // race on a whole-file rewrite.
+  const key = conversation || 'default';
+  return join(tmpdir(), 'dsh-bridge', 'hook-budget', `${shortHash(key)}.json`);
 }
 
 function loadState(statePath) {
@@ -395,15 +424,27 @@ function loadState(statePath) {
   }
 }
 
-/** 原子写：tmp + rename；失败静默（只读沙箱里预算守卫退化成「无状态」）。 */
+function uniqueTemporaryPath(target) {
+  return `${target}.${process.pid}.${Date.now().toString(36)}.${randomUUID().replace(/-/g, '').slice(0, 12)}.tmp`;
+}
+
+/** 原子写（唯一 tmp + rename）；失败静默（只读沙箱里预算守卫退化成「无状态」）。 */
 function saveState(statePath, state) {
+  let temporary = null;
   try {
     mkdirSync(dirname(statePath), { recursive: true });
-    const tmp = `${statePath}.${process.pid}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-    renameSync(tmp, statePath);
+    temporary = uniqueTemporaryPath(statePath);
+    writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+    renameSync(temporary, statePath);
     return true;
   } catch {
+    if (temporary) {
+      try {
+        unlinkSync(temporary);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
     return false;
   }
 }
@@ -513,6 +554,84 @@ function buildHandoff(cfg, state, rounds) {
   return record;
 }
 
+const LEGACY_CONVERSATION_FIELDS = [
+  'toolRounds',
+  'lastHandoffTrigger',
+  'lastHandoffRounds',
+  'handoffCount',
+  'lastHandoffAt',
+  'lastHandoff',
+  'runId',
+  'schemaVersion',
+  'updatedAt',
+];
+
+/** 将紧凑的单会话旧文件或显式共享文件规范化为 conversations 分桶，保留各自计数。 */
+function normalizeConversationState(state, conversationId) {
+  const safeState = state && typeof state === 'object' && !Array.isArray(state) ? state : {};
+  if (
+    !safeState.conversations ||
+    typeof safeState.conversations !== 'object' ||
+    Array.isArray(safeState.conversations)
+  ) {
+    safeState.conversations = {};
+  }
+
+  const legacyId =
+    typeof safeState.conversationId === 'string' && safeState.conversationId.trim() !== ''
+      ? safeState.conversationId.trim()
+      : null;
+  if (legacyId && !safeState.conversations[legacyId]) {
+    const hasLegacyFields = LEGACY_CONVERSATION_FIELDS.some((field) =>
+      Object.prototype.hasOwnProperty.call(safeState, field),
+    );
+    if (hasLegacyFields) {
+      const migrated = { conversationId: legacyId };
+      for (const field of LEGACY_CONVERSATION_FIELDS) {
+        if (Object.prototype.hasOwnProperty.call(safeState, field)) migrated[field] = safeState[field];
+      }
+      safeState.conversations[legacyId] = migrated;
+    }
+  }
+
+  const key = conversationId || legacyId || 'default';
+  let bucket = safeState.conversations[key];
+  if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) {
+    bucket = { conversationId: key, toolRounds: 0, lastHandoffTrigger: '', handoffCount: 0 };
+    safeState.conversations[key] = bucket;
+  }
+  if (typeof bucket.conversationId !== 'string' || bucket.conversationId.trim() === '') {
+    bucket.conversationId = key;
+  }
+  return { state: safeState, bucket };
+}
+
+/** 同步顶层字段以兼容旧读者；conversations 才是各会话的权威计数。 */
+function mirrorConversationToTopLevel(state, bucket, conversation) {
+  state.schemaVersion = BUDGET_SCHEMA_VERSION;
+  state.updatedAt = bucket.updatedAt;
+  if (conversation) state.conversationId = conversation;
+  state.toolRounds = toInt(bucket.toolRounds, 0);
+  state.lastHandoffTrigger = typeof bucket.lastHandoffTrigger === 'string' ? bucket.lastHandoffTrigger : '';
+  state.handoffCount = toInt(bucket.handoffCount, 0);
+  if (Number.isFinite(Number(bucket.lastHandoffRounds))) {
+    state.lastHandoffRounds = toInt(bucket.lastHandoffRounds, 0);
+  } else {
+    delete state.lastHandoffRounds;
+  }
+  if (Object.prototype.hasOwnProperty.call(bucket, 'lastHandoffAt')) {
+    state.lastHandoffAt = bucket.lastHandoffAt;
+  } else {
+    delete state.lastHandoffAt;
+  }
+  if (Object.prototype.hasOwnProperty.call(bucket, 'lastHandoff')) {
+    state.lastHandoff = bucket.lastHandoff;
+  } else {
+    delete state.lastHandoff;
+  }
+  if (Object.prototype.hasOwnProperty.call(bucket, 'runId')) state.runId = bucket.runId;
+}
+
 /**
  * 观察一次工具调用：计数 → 判阈值 → 必要时生成结构化交接。
  * 任何异常都吞掉：预算守卫绝不允许影响安全判定或让 hook 崩掉。
@@ -521,36 +640,32 @@ function observeBudget(conversationId, env = process.env) {
   try {
     const cfg = readConfig(env);
     if (!cfg.enabled) return null;
-    const statePath = resolveStatePath(cfg);
-    const state = loadState(statePath);
 
-    const convId = String(conversationId || env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
-    if (convId && state.conversationId && state.conversationId !== convId && cfg.roundsExternal === null) {
-      state.toolRounds = 0;
-      state.lastHandoffTrigger = '';
-      delete state.lastHandoffRounds;
-      state.handoffCount = 0;
-    }
+    const convId =
+      String(conversationId || (env && env.ANTIGRAVITY_CONVERSATION_ID) || '').trim() || null;
+    const statePath = resolveStatePath(cfg, convId);
+    const { state, bucket } = normalizeConversationState(loadState(statePath), convId);
 
     const rounds =
       cfg.roundsExternal !== null
         ? cfg.roundsExternal
-        : toInt(state.toolRounds, 0) + 1;
+        : toInt(bucket.toolRounds, 0) + 1;
 
-    const handoff = buildHandoff(cfg, state, rounds);
+    const handoff = buildHandoff(cfg, bucket, rounds);
 
-    if (convId) state.conversationId = convId;
-    if (rounds > 0) state.toolRounds = rounds;
-    state.schemaVersion = BUDGET_SCHEMA_VERSION;
-    state.updatedAt = new Date().toISOString();
-    if (cfg.runId) state.runId = cfg.runId;
+    if (convId) bucket.conversationId = convId;
+    if (rounds > 0) bucket.toolRounds = rounds;
+    bucket.schemaVersion = BUDGET_SCHEMA_VERSION;
+    bucket.updatedAt = new Date().toISOString();
+    if (cfg.runId) bucket.runId = cfg.runId;
     if (handoff) {
-      state.lastHandoffAt = handoff.generatedAt;
-      state.lastHandoffTrigger = handoff.trigger;
-      state.lastHandoffRounds = rounds;
-      state.handoffCount = toInt(state.handoffCount, 0) + 1;
-      state.lastHandoff = handoff;
+      bucket.lastHandoffAt = handoff.generatedAt;
+      bucket.lastHandoffTrigger = handoff.trigger;
+      bucket.lastHandoffRounds = rounds;
+      bucket.handoffCount = toInt(bucket.handoffCount, 0) + 1;
+      bucket.lastHandoff = handoff;
     }
+    mirrorConversationToTopLevel(state, bucket, convId);
     saveState(statePath, state);
 
     return handoff;
