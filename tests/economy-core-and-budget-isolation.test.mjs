@@ -42,7 +42,6 @@ function makeTempDir(t) {
 
 function quietEnv(extra = {}) {
   return {
-    DSH_BRIDGE_READ_GUARD_METRICS: 'off',
     DSH_BRIDGE_CIRCUIT_BREAKER_MODE: 'off',
     DSH_BRIDGE_HOOK_WAIT_CONTINUE: 'off',
     ...extra,

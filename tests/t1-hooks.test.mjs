@@ -291,3 +291,18 @@ test('PreToolUse: dsh_create_session(waitTimeoutSec>0) 保持 ask，仅附加 ov
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('read_file 不再被全局 read-guard 拦截（hooks.json 无该组，PreToolUse 回 ask）', () => {
+  const hooks = JSON.parse(readFileSync(join(REPO_ROOT, 'agy-plugin', 'hooks.json'), 'utf8'));
+  assert.equal(hooks['dsh-agy-bridge-read-guard'], undefined);
+
+  const r = runHook(
+    {
+      conversationId: 'agy-conv-t1',
+      toolCall: { name: 'read_file', args: { Path: 'analysis.js' } },
+    },
+    { DSH_BRIDGE_HOOK_BUDGET: 'off' },
+  );
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.json?.decision, 'ask', r.stdout);
+});

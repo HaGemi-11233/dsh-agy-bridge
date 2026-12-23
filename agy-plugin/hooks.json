@@ -36,20 +36,6 @@
       }
     ]
   },
-  "dsh-agy-bridge-read-guard": {
-    "PreToolUse": [
-      {
-        "matcher": "^read_file$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node ./bin/read-guard.mjs",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
-  },
   "dsh-agy-bridge-token-usage": {
     "PostInvocation": [
       {

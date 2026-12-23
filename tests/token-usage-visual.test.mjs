@@ -861,7 +861,6 @@ test('agy-plugin/hooks.json is valid JSON and registers the token usage PostInvo
     'dsh-agy-bridge-permissions',
     'dsh-agy-bridge-steer',
     'dsh-agy-bridge-wait-continue',
-    'dsh-agy-bridge-read-guard',
   ]) {
     assert.ok(
       hooks[key] && typeof hooks[key] === 'object',

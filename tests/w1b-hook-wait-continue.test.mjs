@@ -1642,7 +1642,6 @@ test('hooks.json registers dsh-agy-bridge-wait-continue PostToolUse with timeout
   const hooks = JSON.parse(fs.readFileSync(path.join(CLIENT_ROOT, 'hooks.json'), 'utf8'));
   assert.ok(hooks['dsh-agy-bridge-permissions']?.PreToolUse?.length, 'PreToolUse permissions hook must stay');
   assert.ok(hooks['dsh-agy-bridge-steer']?.PreInvocation?.length, 'PreInvocation steer hook must stay');
-  assert.ok(hooks['dsh-agy-bridge-read-guard']?.PreToolUse?.length, 'Read Guard PreToolUse hook must stay');
 
   const group = hooks['dsh-agy-bridge-wait-continue'];
   assert.ok(group && group.PostToolUse && Array.isArray(group.PostToolUse));

@@ -86,7 +86,6 @@ MCP 侧**不暴露 `force`**——全量重建只允许离线执行，不要试�
 - **写后零整文件重读**：DSH 改完代码后一律由宿主 `dsh_exec` 末尾附 `git diff --stat` / 关键 diff 验收，严禁 AGY 用 `read_file` 整文件重读刚写完的代码。
 - **单会话对话优先切片**：用户给出 Session ID、要看某会话的「可见输入输出 / 纯对话 / 历史讨论」时，一律 `dsh_quote_session({ sessionId, provider: "auto", view: "dialogue", fromTurn?, toTurn? })`，**禁止直接读原生** `transcript_full.jsonl` / `rollout-*.jsonl` 等日志；`provider:"auto"` 撞多宿主会返回 `AMBIGUOUS_SESSION_ID`，按回包 `candidates` 显式指定 `provider: "dsh"` 或 `provider: "agy"` 重试，不要猜宿主。
 - **工具原始日志才用 evidence**：仅在用户追问某轮的工具调用/命令/输出时切 `view: "evidence"` 并给 `turn`（可加 `maxChars` 限长）；要整段对话仍回 `view: "dialogue"`。
-- **大文件整读拦截（W2 Read Guard）**：原生 `read_file` 无 `StartLine`/`EndLine` 且文件 >16KB（非多媒体）会被 `PreToolUse` 拦截（`deny`），先 `quick_outline` / `batch_search` 定位再分段读（单次 ≤200 行）；一键退回开关 `DSH_BRIDGE_HOOK_READ_GUARD=off`（阈值 `DSH_BRIDGE_READ_GUARD_MAX_BYTES`，默认 `16384`）。
 
 ## 授权与公开进度
 

@@ -489,7 +489,6 @@ test('test 5: hook-pre-tool-use 端到端集成，严格 protojson 顶层键', (
   const statePath = path.join(dir, 'circuit-state.json');
   const baseEnv = {
     DSH_BRIDGE_HOOK_BUDGET: 'off',
-    DSH_BRIDGE_READ_GUARD_METRICS: 'off',
     DSH_BRIDGE_CIRCUIT_BREAKER_STATE_PATH: statePath,
   };
 

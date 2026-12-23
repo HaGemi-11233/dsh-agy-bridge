@@ -2,7 +2,7 @@
 /**
  * AGY PreToolUse hook（dsh-agy-bridge）
  *
- * 三件事，互不干扰：
+ * 四件事，互不干扰：
  *   A. 安全放行：只自动放行本桥的只读 DSH MCP 工具；其余工具一律 `decision:"ask"`，
  *      交给宿主自己的 Allow / "Always Allow" 缓存判定（空 `{}` 会被宿主当成拒绝）。
  *   B. 预算前置交接（P1-B）：发起下一轮工具调用前，用「环境变量或状态计数器」读当前
@@ -15,10 +15,7 @@
  *   C. W1b waitId 注入：仅为本桥 dsh_wait 注入唯一 waitId（严格 protojson 只新增
  *      `overwrite`），供 PostToolUse 按精确 waitId 读取回执并自动续等；
  *      `DSH_BRIDGE_HOOK_WAIT_CONTINUE=off` 可一键退回。
- *   D. W2 Read Guard：原生 read_file 无范围整读 >16KB 非多媒体文件时拒绝（deny），
- *      放行必须 `{"decision":"allow"}`，绝不返回 ask 或 {}；
- *      `DSH_BRIDGE_HOOK_READ_GUARD=off` 可一键退回。
- *   E. W3 双向经济性熔断器：在 observeBudget 后观测正向（连续无委派重 I/O）
+ *   D. W3 双向经济性熔断器：在 observeBudget 后观测正向（连续无委派重 I/O）
  *      与反向（dsh_create_session 极小改动）越界信号，仅把提示合入 reason；
  *      enforce 模式达到阈值时才 deny。所有异常内部吞掉，绝不影响安全判定；
  *      `DSH_BRIDGE_CIRCUIT_BREAKER_MODE=off` 可一键关闭。
@@ -30,7 +27,6 @@ import { dirname, join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { evaluateReadFileGuard, hashFilePath, recordReadGuardMetric } from './read-guard.mjs';
 import { observeCircuitBreaker } from './lib/circuit-breaker.mjs';
 import {
   CONTEXT_WATERMARKS,
@@ -678,15 +674,6 @@ function observeBudget(conversationId, env = process.env) {
  * C/D. 入口
  * ------------------------------------------------------------------ */
 
-function extractReadFilePath(toolCall) {
-  const args = toolCall && typeof toolCall === 'object' && toolCall.args && typeof toolCall.args === 'object'
-    ? toolCall.args
-    : {};
-  const raw = args.Path ?? args.path;
-  if (raw == null) return '';
-  return String(raw).trim();
-}
-
 function safeObserveCircuitBreaker(context, env, deps) {
   try {
     return observeCircuitBreaker(context, env, deps);
@@ -704,49 +691,17 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   // 计数在放行判定之前：非 DSH 工具同样占用 AGY 的工具轮次。
   const handoff = observeBudget(safeInput.conversationId, env);
 
-  // W2：原生 read_file 拦截（严格 protojson：read_file 绝不输出 ask）。
-  const guard = evaluateReadFileGuard(safeInput.toolCall, env, deps);
   // W3：双向经济性熔断观测（任何异常不影响安全判定）。
   const circuit = safeObserveCircuitBreaker(
     {
       conversationId: safeInput.conversationId,
       toolCall: safeInput.toolCall,
-      readGuardAction: guard ? guard.action : undefined,
-      readGuardBytes: guard ? guard.bytes : undefined,
     },
     env,
     deps,
   );
   const circuitTriggered = Boolean(circuit && circuit.triggered && circuit.reason);
   const circuitForwardDeny = Boolean(circuit && circuit.action === 'deny' && circuit.direction === 'forward');
-
-  if (guard) {
-    const filePath = extractReadFilePath(safeInput.toolCall);
-    recordReadGuardMetric(
-      {
-        cid: safeInput.conversationId,
-        action: guard.action,
-        ext: guard.ext,
-        bytes: guard.bytes,
-        pathHash: hashFilePath(filePath),
-        rangedSpan: guard.rangedSpan,
-      },
-      env,
-    );
-    if (guard.decision === 'deny' || circuitForwardDeny) {
-      const reason = joinReasonParts([
-        guard.decision === 'deny' ? guard.reason : '',
-        circuitForwardDeny ? circuit.reason : '',
-        handoff ? handoff.prompt : '',
-      ]);
-      return { decision: 'deny', reason };
-    }
-    const reason = joinReasonParts([
-      handoff ? handoff.prompt : '',
-      circuitTriggered ? circuit.reason : '',
-    ]);
-    return reason !== '' ? { decision: 'allow', reason } : { decision: 'allow' };
-  }
 
   const matched = matchDshTool(safeInput.toolCall);
   const makeWaitId = typeof deps.makeWaitId === 'function' ? deps.makeWaitId : generateWaitId;

@@ -76,10 +76,6 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim() !== '';
 }
 
-function maxLevel(left, right) {
-  return LEVEL_ORDER.indexOf(right) > LEVEL_ORDER.indexOf(left) ? right : left;
-}
-
 /**
  * 读取熔断器配置（环境变量可覆盖阈值）。
  * @param {Record<string, string | undefined>} [env]
@@ -99,19 +95,6 @@ export function readCircuitBreakerConfig(env = process.env) {
     throttleHeavyIoStreak: readIntEnv(source, 'DSH_BRIDGE_CIRCUIT_THROTTLE_STREAK', 6, 1),
     recommendDelegateStreak: readIntEnv(source, 'DSH_BRIDGE_CIRCUIT_RECOMMEND_STREAK', 8, 1),
     tripHeavyIoStreak: readIntEnv(source, 'DSH_BRIDGE_CIRCUIT_TRIP_STREAK', 12, 1),
-    readDenyRecommendThreshold: readIntEnv(source, 'DSH_BRIDGE_CIRCUIT_READ_DENY_THRESHOLD', 2, 1),
-    heavyBytesRecommendThreshold: readIntEnv(
-      source,
-      'DSH_BRIDGE_CIRCUIT_HEAVY_BYTES_RECOMMEND',
-      96 * 1024,
-      1,
-    ),
-    heavyBytesTripThreshold: readIntEnv(
-      source,
-      'DSH_BRIDGE_CIRCUIT_HEAVY_BYTES_TRIP',
-      256 * 1024,
-      1,
-    ),
     tinyEditMaxPromptChars: readIntEnv(source, 'DSH_BRIDGE_CIRCUIT_TINY_EDIT_MAX_CHARS', 220, 1),
   };
 }
@@ -260,30 +243,6 @@ export function evaluateForwardCircuitBreaker(state, toolCall, cfg) {
     signals.push('heavy_io_streak_advisory');
   }
 
-  const denyCount = Number(s.readGuardDenyCount);
-  if (
-    Number.isFinite(denyCount) &&
-    config.readDenyRecommendThreshold > 0 &&
-    denyCount >= config.readDenyRecommendThreshold
-  ) {
-    signals.push('read_guard_deny_threshold');
-    level = maxLevel(level, 'recommend_delegate');
-  }
-
-  const heavyBytes = Number(s.heavyBytes);
-  if (Number.isFinite(heavyBytes) && heavyBytes > 0) {
-    if (config.heavyBytesTripThreshold > 0 && heavyBytes >= config.heavyBytesTripThreshold) {
-      signals.push('heavy_bytes_trip');
-      level = maxLevel(level, 'trip_budget');
-    } else if (
-      config.heavyBytesRecommendThreshold > 0 &&
-      heavyBytes >= config.heavyBytesRecommendThreshold
-    ) {
-      signals.push('heavy_bytes_recommend');
-      level = maxLevel(level, 'recommend_delegate');
-    }
-  }
-
   const triggered = level !== 'normal';
   const canDeny = config.mode === 'enforce' && level === 'trip_budget';
   const action = !triggered ? 'allow' : canDeny ? 'deny' : 'warn';
@@ -372,8 +331,6 @@ function normalizeConversationState(entry) {
   };
   return {
     heavyIoStreak: toNonNegInt(source.heavyIoStreak),
-    readGuardDenyCount: toNonNegInt(source.readGuardDenyCount),
-    heavyBytes: toNonNegNumber(source.heavyBytes),
     updatedAt: toNonNegNumber(source.updatedAt),
   };
 }
@@ -422,7 +379,7 @@ function saveStateFile(statePath, state) {
  * 观察一次工具调用：更新轻量会话状态并返回统一评估结果。
  * 所有 I/O/解析异常内部吞掉，绝不抛错，也绝不阻断安全判定。
  *
- * @param {{ conversationId?: string, toolCall?: any, readGuardAction?: string, readGuardBytes?: number }} [context]
+ * @param {{ conversationId?: string, toolCall?: any }} [context]
  * @param {Record<string, string | undefined>} [env]
  * @param {Record<string, any>} [deps]
  */
@@ -452,17 +409,6 @@ export function observeCircuitBreaker(context = {}, env = process.env, deps = {}
     const previous = normalizeConversationState(store.conversations[conversationId]);
     if (previous.updatedAt > 0 && nowMs - previous.updatedAt > cfg.staleMs) {
       previous.heavyIoStreak = 0;
-      previous.readGuardDenyCount = 0;
-      previous.heavyBytes = 0;
-    }
-
-    const readGuardAction = typeof safeContext.readGuardAction === 'string'
-      ? safeContext.readGuardAction.trim().toLowerCase()
-      : '';
-    if (readGuardAction.startsWith('deny')) previous.readGuardDenyCount += 1;
-    const readGuardBytes = Number(safeContext.readGuardBytes);
-    if (Number.isFinite(readGuardBytes) && readGuardBytes > 0) {
-      previous.heavyBytes = Math.max(previous.heavyBytes, Math.floor(readGuardBytes));
     }
 
     const identity = resolveToolIdentity(safeContext.toolCall);

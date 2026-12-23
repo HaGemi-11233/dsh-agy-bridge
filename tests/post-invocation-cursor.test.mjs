@@ -1,7 +1,5 @@
 /**
- * Acceptance tests:
- *   1. AGY PostInvocation incremental byte-offset cursor
- *   2. read-guard measureLineRangeBytes single-pass early termination
+ * Acceptance tests: AGY PostInvocation incremental byte-offset cursor
  *
  * Pure in-process tests (temp files only), no child_process / spawn.
  */
@@ -15,11 +13,6 @@ import { processPostInvocation } from '../agy-plugin/bin/hook-post-invocation.mj
 import {
   buildPostInvocationMarkdown,
 } from '../agy-plugin/bin/lib/token-usage-format.mjs';
-import {
-  evaluateReadFileGuard,
-  measureLineRangeBytes,
-} from '../agy-plugin/bin/read-guard.mjs';
-
 function makeTempDir(t, prefix = 'dsh-p2-b-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -425,113 +418,4 @@ test('护心流 both 模式：纯思考/工具中间步不注入，无正文不�
   assert.equal(typeof noTextMarkdown, 'string');
   assert.ok(noTextMarkdown.length > 0);
   assert.ok(!noTextMarkdown.startsWith('---'), 'no visible text must not add separator');
-});
-
-/* ------------------------------------------------------------------ *
- * 2. read-guard measureLineRangeBytes
- * ------------------------------------------------------------------ */
-
-test('measureLineRangeBytes 边界行为完整且与全量扫描一致', () => {
-  const buffer = Buffer.from('alpha\nbeta\ngamma', 'utf8'); // 6 + 5 + 5 = 16 bytes
-  assert.equal(buffer.length, 16);
-
-  assert.equal(measureLineRangeBytes(buffer, 1, 1), 6);
-  assert.equal(measureLineRangeBytes(buffer, 2, 2), 5);
-  assert.equal(measureLineRangeBytes(buffer, 3, 3), 5); // no trailing newline
-  assert.equal(measureLineRangeBytes(buffer, 1, 3), 16);
-  assert.equal(measureLineRangeBytes(buffer, 2, 3), 10);
-  assert.equal(measureLineRangeBytes(buffer, 1, Infinity), 16);
-  assert.equal(measureLineRangeBytes(buffer, 2, Infinity), 10);
-  assert.equal(measureLineRangeBytes(buffer, 3, Infinity), 5);
-  assert.equal(measureLineRangeBytes(buffer, 4, Infinity), 0); // startLine > totalLines
-  assert.equal(measureLineRangeBytes(buffer, 4, 4), 0);
-  assert.equal(measureLineRangeBytes(buffer, 3, 2), 0); // endLine < startLine
-  assert.equal(measureLineRangeBytes(buffer, 1, 4), 16); // endLine clamped to totalLines
-  assert.equal(measureLineRangeBytes(buffer, 2, 99), 10);
-
-  const trailingNewline = Buffer.from('a\nb\n', 'utf8'); // lines: "a\n", "b\n", ""
-  assert.equal(measureLineRangeBytes(trailingNewline, 1, 1), 2);
-  assert.equal(measureLineRangeBytes(trailingNewline, 2, 2), 2);
-  assert.equal(measureLineRangeBytes(trailingNewline, 2, 3), 2);
-  assert.equal(measureLineRangeBytes(trailingNewline, 3, 3), 0);
-  assert.equal(measureLineRangeBytes(trailingNewline, 3, Infinity), 0);
-  assert.equal(measureLineRangeBytes(trailingNewline, 4, Infinity), 0);
-
-  const empty = Buffer.alloc(0);
-  assert.equal(measureLineRangeBytes(empty, 1, 1), 0);
-  assert.equal(measureLineRangeBytes(empty, 1, Infinity), 0);
-  assert.equal(measureLineRangeBytes(empty, 2, Infinity), 0);
-  assert.equal(measureLineRangeBytes(empty, 2, 1), 0);
-});
-
-test('1MB+ 大文件仅读取前几行时字节计算精确且不越界', (t) => {
-  const line = `${'x'.repeat(1023)}\n`;
-  const lineBytes = Buffer.byteLength(line, 'utf8');
-  assert.equal(lineBytes, 1024);
-  const totalLines = 1200;
-  const bigContent = line.repeat(totalLines);
-  const bigBuffer = Buffer.from(bigContent, 'utf8');
-  assert.ok(bigBuffer.length > 1024 * 1024, 'fixture must exceed 1MB');
-
-  assert.equal(measureLineRangeBytes(bigBuffer, 1, 1), 1024);
-  assert.equal(measureLineRangeBytes(bigBuffer, 1, 5), 5120);
-  assert.equal(measureLineRangeBytes(bigBuffer, 2, 4), 3072);
-  assert.equal(measureLineRangeBytes(bigBuffer, 500, 502), 3072);
-  assert.equal(
-    measureLineRangeBytes(bigBuffer, totalLines, totalLines),
-    1024,
-  );
-  assert.equal(
-    measureLineRangeBytes(bigBuffer, totalLines - 1, Infinity),
-    2048,
-  );
-  assert.equal(
-    measureLineRangeBytes(bigBuffer, totalLines + 1, totalLines + 1),
-    0,
-  );
-  assert.equal(
-    measureLineRangeBytes(bigBuffer, totalLines + 2, Infinity),
-    0,
-  );
-
-  // Public guard path over a real 1.2MB file.
-  const dir = makeTempDir(t, 'dsh-p2-big-');
-  const filePath = path.join(dir, 'big.txt');
-  fs.writeFileSync(filePath, bigContent, 'utf8');
-  const baseEnv = {
-    DSH_BRIDGE_HOOK_READ_GUARD_METRICS: 'off',
-    DSH_BRIDGE_HOOK_BUDGET: 'off',
-    DSH_BRIDGE_READ_GUARD_DEDUP: 'off',
-  };
-
-  const allow = evaluateReadFileGuard(
-    { name: 'read_file', args: { Path: filePath, StartLine: 1, EndLine: 5 } },
-    { ...baseEnv, DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES: '5120' },
-  );
-  assert.equal(allow.decision, 'allow');
-  assert.equal(allow.action, 'allow_ranged');
-
-  const denyExact = evaluateReadFileGuard(
-    { name: 'read_file', args: { Path: filePath, StartLine: 1, EndLine: 5 } },
-    { ...baseEnv, DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES: '5119' },
-  );
-  assert.equal(denyExact.decision, 'deny');
-  assert.equal(denyExact.action, 'deny_ranged_oversize');
-  assert.equal(denyExact.bytes, 5120);
-  assert.match(denyExact.reason, /5120 字节/);
-
-  const denyTail = evaluateReadFileGuard(
-    { name: 'read_file', args: { Path: filePath, StartLine: 1199, EndLine: 1200 } },
-    { ...baseEnv, DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES: '2000' },
-  );
-  assert.equal(denyTail.decision, 'deny');
-  assert.equal(denyTail.action, 'deny_ranged_oversize');
-  assert.equal(denyTail.bytes, 2048);
-
-  const outOfRange = evaluateReadFileGuard(
-    { name: 'read_file', args: { Path: filePath, StartLine: 5000, EndLine: 5002 } },
-    { ...baseEnv, DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES: '1' },
-  );
-  assert.equal(outOfRange.decision, 'allow');
-  assert.equal(outOfRange.action, 'allow_ranged');
 });
