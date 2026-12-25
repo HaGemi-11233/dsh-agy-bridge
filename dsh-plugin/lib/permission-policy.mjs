@@ -61,7 +61,12 @@ export function sanitizeAgySpawnEnv(env = process.env) {
  * `dsh-agy-bridge_dsh` 是本版正式前缀，`dsh-bridge_dsh` 是旧版插件名
  * （`agy-plugin/plugin.json` 曾为 `dsh-bridge`）的存量前缀，保留以做平滑升级。
  */
-const BRIDGE_MCP_ALLOW = ['mcp(dsh-agy-bridge_dsh/*)', 'mcp(dsh-bridge_dsh/*)'];
+const BRIDGE_MCP_ALLOW = [
+  'mcp(dsh-agy-bridge_dsh/*)',
+  'mcp(dsh-bridge_dsh/*)',
+  'mcp(dsh-agy-bridge_fast/*)',
+  'mcp(dsh-bridge_fast/*)',
+];
 
 const BASE_PERMISSION_ALLOW = [
   'read_file(*)',

@@ -41,6 +41,8 @@ test('collab: 跨区只读 + 受控写入，且不含 write_file(*) / unsandboxe
   assert.ok(allow.includes('read_url(*)'));
   assert.ok(allow.includes('mcp(dsh-agy-bridge_dsh/*)'), 'new bridge prefix must be allowed');
   assert.ok(allow.includes('mcp(dsh-bridge_dsh/*)'), 'legacy bridge prefix must stay allowed during migration');
+  assert.ok(allow.includes('mcp(dsh-agy-bridge_fast/*)'), 'fast bridge prefix must be allowed');
+  assert.ok(allow.includes('mcp(dsh-bridge_fast/*)'), 'legacy fast bridge prefix must stay allowed during migration');
   assert.ok(allow.includes('mcp(agy-fast_fast/*)'));
   assert.ok(allow.includes('write_file(/workspace/demo/x)'), 'cwd must be a scoped write target');
   assert.ok(allow.includes('write_file(/other)'), 'addDirs must be scoped write targets');

@@ -584,3 +584,95 @@ test('test 5: hook-pre-tool-use 端到端集成，严格 protojson 顶层键', (
   assertProtojsonPayload(normalAsk);
   assert.deepEqual(normalAsk, { decision: 'ask' });
 });
+
+test('test 6: readGuardDenyCount 仅保留兼容统计，不再升级档位或阻断派发/委派', (t) => {
+  const dir = makeTempDir(t);
+  const statePath = path.join(dir, 'read-guard-decouple.json');
+  const enforceEnv = {
+    DSH_BRIDGE_CIRCUIT_BREAKER_MODE: 'enforce',
+    DSH_BRIDGE_CIRCUIT_BREAKER_STATE_PATH: statePath,
+  };
+  const cfgEnforce = readCircuitBreakerConfig(enforceEnv);
+  // 配置字段保留兼容。
+  assert.equal(cfgEnforce.readDenyRecommendThreshold, 2);
+
+  // 高 readGuardDenyCount 单独存在时：正向仍为 normal/allow，不触发 trip/recommend。
+  const highDenyOnly = evaluateForwardCircuitBreaker(
+    { heavyIoStreak: 0, readGuardDenyCount: 100 },
+    { name: 'read_file', args: { Path: '/virtual/a.txt' } },
+    cfgEnforce,
+  );
+  assert.equal(highDenyOnly.level, 'normal');
+  assert.equal(highDenyOnly.triggered, false);
+  assert.equal(highDenyOnly.action, 'allow');
+  assert.equal(highDenyOnly.signals.includes('read_guard_deny_threshold'), false);
+
+  // 与无 readGuardDenyCount 的正常状态在同样 streak 下档位完全一致。
+  const withDenies = evaluateForwardCircuitBreaker(
+    { heavyIoStreak: 3, readGuardDenyCount: 50 },
+    { name: 'read_file', args: { Path: '/virtual/a.txt' } },
+    cfgEnforce,
+  );
+  const withoutDenies = evaluateForwardCircuitBreaker(
+    { heavyIoStreak: 3 },
+    { name: 'read_file', args: { Path: '/virtual/a.txt' } },
+    cfgEnforce,
+  );
+  assert.equal(withDenies.level, 'advisory');
+  assert.equal(withDenies.action, 'warn');
+  assert.equal(withoutDenies.level, withDenies.level);
+  assert.equal(withoutDenies.action, withDenies.action);
+  assert.equal(withDenies.signals.includes('read_guard_deny_threshold'), false);
+
+  // 委派身份不受高 readGuardDenyCount 影响，保持 allow 并清零 streak。
+  const delegateState = { heavyIoStreak: 9, readGuardDenyCount: 99 };
+  const delegated = evaluateForwardCircuitBreaker(
+    delegateState,
+    {
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'dsh-bridge_dsh',
+        ToolName: 'dsh_send_message',
+        Arguments: { text: '继续' },
+      },
+    },
+    cfgEnforce,
+  );
+  assert.equal(delegated.level, 'normal');
+  assert.equal(delegated.action, 'allow');
+  assert.equal(delegateState.heavyIoStreak, 0);
+
+  // observeCircuitBreaker 仍累计并持久化 readGuardDenyCount，但返回 allow。
+  for (let i = 0; i < 10; i += 1) {
+    const observed = observeCircuitBreaker(
+      {
+        conversationId: 'conv-read-guard-stats',
+        toolCall: { name: 'bridge_status_check', args: {} },
+        readGuardAction: i % 2 === 0 ? 'deny_duplicate_read' : 'deny_ranged_oversize',
+      },
+      enforceEnv,
+    );
+    assert.equal(observed.action, 'allow');
+    assert.equal(observed.level, 'normal');
+    assert.equal(observed.triggered, false);
+  }
+  const persisted = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  assert.equal(persisted.conversations['conv-read-guard-stats'].readGuardDenyCount, 10);
+
+  // enforce 下正常委派（非极小改动）在已有高 readGuardDenyCount 的会话仍 allow。
+  const reverseDelegation = observeCircuitBreaker(
+    {
+      conversationId: 'conv-read-guard-stats',
+      toolCall: {
+        name: 'dsh_create_session',
+        args: { prompt: '实现一个新功能模块并补充完整测试覆盖，跨文件整合验证。' },
+      },
+    },
+    enforceEnv,
+  );
+  assert.equal(reverseDelegation.direction, 'reverse');
+  assert.equal(reverseDelegation.action, 'allow');
+  assert.equal(reverseDelegation.triggered, false);
+  const persistedAfter = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  assert.equal(persistedAfter.conversations['conv-read-guard-stats'].readGuardDenyCount, 10);
+});
