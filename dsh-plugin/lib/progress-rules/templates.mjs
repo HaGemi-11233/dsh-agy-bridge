@@ -9,8 +9,8 @@
  */
 
 /** 第 1 级默认文案（与上游 progress-rules 0.2.1 逐字一致，保证零漂移升级）。 */
-export const DEFAULT_REMINDER = '（过程纪律提醒）上一步只执行了工具、没有输出正文。'
-  + '现在先用 1–3 句正文向用户说明：刚做了什么、得到什么结论、下一步做什么；然后再继续。';
+export const DEFAULT_REMINDER = '（过程纪律提醒）上一步的面向用户的可见正文（非思考链/thinking）为空，只执行了工具。'
+  + '请务必在可见回复正文（不要只写在 thinking/reasoning 里）先用 1–3 句向用户说明：刚做了什么、得到什么结论、下一步做什么；然后再继续调用工具。';
 
 /**
  * 会终止回合的措辞（`toolCalls.length === 0`）。
@@ -38,7 +38,8 @@ export const ESCALATED_WRAP_MIN_STREAK = 2;
  * @returns {string} 仍然要求继续调用工具的一行约束。
  */
 export function hardSystemLine() {
-  return '补充约束：你已连续多次只调用工具而没有输出正文。本条回复请先用 1–3 句说明进展'
+  return '补充约束：你已连续多次只调用工具而没有输出面向用户的可见正文（非思考链/thinking）。'
+    + '本条回复请务必在可见回复正文（不要只写在 thinking/reasoning 里）先用 1–3 句说明进展'
     + '（刚完成什么 / 关键结论 / 下一步），然后在同一回复中继续调用工具推进原任务，不要结束当前任务。';
 }
 
@@ -82,13 +83,13 @@ export function reminderText({ level, config, silentRun, summary = '' }) {
 
   const hardAfter = Math.max(2, Math.trunc(Number(config?.hardAfter ?? 3)) || 3);
   if (level >= hardAfter) {
-    return `[进度汇报提醒 · 第 ${level} 次] 你已多次忽略进度同步${suffix}。`
-      + '请先输出 1–3 句正文说明现状（刚完成什么 / 关键结论 / 下一步），'
+    return `[进度汇报提醒 · 第 ${level} 次] 你已多次仅调用工具而未输出可见正文${suffix}。`
+      + '请务必在面向用户的可见回复正文（不要只写在 thinking/reasoning 里）先输出 1–3 句说明现状（刚完成什么 / 关键结论 / 下一步），'
       + '再在同一回复中继续调用工具推进原任务，不要结束当前任务。';
   }
   if (level === 2) {
-    return `[进度汇报提醒 · 第 2 次] 上一步仍只有工具调用${suffix}。`
-      + '请在本条回复开头先用 1–3 句说明进展，然后继续调用所需工具推进原任务。';
+    return `[进度汇报提醒 · 第 2 次] 上一步的面向用户的可见正文（非思考链/thinking）为空，只有工具调用${suffix}。`
+      + '请务必在可见回复正文（不要只写在 thinking/reasoning 里）先用 1–3 句说明进展，然后继续调用所需工具推进原任务。';
   }
   return `${base}${suffix}`;
 }
@@ -133,6 +134,6 @@ export function isQualityNarration(text, minQualityChars) {
  */
 export function toolBlockReason(toolName) {
   const target = String(toolName ?? '').trim() || '该工具';
-  return '工具执行被拦下：本步尚未输出正文。请先用 1–3 句说明「刚做了什么 / 结论 / 下一步」，'
-    + `再重新调用 ${target}。这不是工具故障。`;
+  return '工具执行被拦下：本步尚未输出面向用户的可见正文（不要只写在 thinking/reasoning 里）。'
+    + `请先在可见回复正文用 1–3 句说明「刚做了什么 / 结论 / 下一步」，再重新调用 ${target}。这不是工具故障。`;
 }
