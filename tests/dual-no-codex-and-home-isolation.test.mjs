@@ -8,7 +8,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -197,7 +197,11 @@ test('isolated-home: sets all required env vars, isolates files, and auto-cleans
       assert.equal(existsSync(dir), true, `fixture directory must exist: ${dir}`);
       assert.ok(isWithin(fixture.root, dir), `fixture directory escaped temp root: ${dir}`);
     }
-    assert.equal(isWithin(realHome, fixture.root), true, 'temp fixtures live under the OS temp directory');
+    assert.equal(
+      isWithin(realpathSync(os.tmpdir()), realpathSync(fixture.root)),
+      true,
+      'temp fixtures live under the OS temp directory',
+    );
 
     writeFileSync(path.join(fixture.home, 'sentinel.txt'), 'isolated\n', 'utf8');
     assert.equal(existsSync(path.join(fixture.home, 'sentinel.txt')), true);
