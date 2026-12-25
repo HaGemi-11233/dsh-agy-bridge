@@ -21,6 +21,7 @@ import http from 'node:http';
 import { existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   AGY_PLUGIN_LEGACY,
@@ -45,6 +46,7 @@ import {
   toPosix,
 } from './lib/bridge-install.mjs';
 import { probeCapabilities } from '../dsh-plugin/lib/capability-handshake.mjs';
+import { computePluginBuildId } from '../dsh-plugin/lib/code-freshness.mjs';
 
 const HELP = `用法: node scripts/doctor.mjs [--json] [--fix [--dry-run]]
 
@@ -110,6 +112,387 @@ function httpGetJson(url, headers, timeoutMs) {
       done({ error: 'ETIMEDOUT' });
     });
     req.on('error', (err) => done({ error: (err && err.code) || 'request-error' }));
+  });
+}
+
+const BRIDGE_DISCOVERY_FILES = Object.freeze(['dsh-agy-bridge.json', 'dsh-agy-client.json']);
+const ISOLATED_ENV_KEYS = Object.freeze([
+  'DSH_BRIDGE_HOME',
+  'DSH_BRIDGE_DSH_HOME',
+  'DSH_BRIDGE_AGY_HOME',
+  'DSH_AGY_BRIDGE_FILE',
+]);
+
+/** 第一个标记隔离测试/沙箱根目录的环境变量名；无则返回空串。 */
+function isolationEnvKey(env = process.env) {
+  for (const key of ISOLATED_ENV_KEYS) {
+    if (String(env && env[key] ? env[key] : '').trim() !== '') return key;
+  }
+  return '';
+}
+
+/** @param {string} hostname */
+function isLoopbackHostname(hostname) {
+  return /^(?:localhost|\[?::1\]?|127(?:\.\d{1,3}){3})$/i.test(String(hostname || '').trim());
+}
+
+/** 2s 超时的单次 POST JSON；永远 resolve，不抛异常（与 httpGetJson 同口径）。 */
+function httpPostJson(url, headers, body, timeoutMs) {
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      resolvePromise(value);
+    };
+    const payload = Buffer.from(JSON.stringify(body === undefined ? {} : body), 'utf8');
+    let req;
+    try {
+      req = http.request(
+        url,
+        {
+          method: 'POST',
+          headers: {
+            accept: 'application/json',
+            'content-type': 'application/json',
+            'content-length': String(payload.length),
+            ...headers,
+          },
+        },
+        (res) => {
+          let text = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            text += chunk;
+          });
+          res.on('end', () => {
+            let json = null;
+            try {
+              json = JSON.parse(text);
+            } catch {
+              json = null;
+            }
+            done({ status: res.statusCode, body: text, json });
+          });
+          res.on('error', (err) => done({ status: res.statusCode, error: (err && err.code) || 'response-error' }));
+        },
+      );
+    } catch (err) {
+      done({ error: (err && err.code) || 'request-error' });
+      return;
+    }
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      done({ error: 'ETIMEDOUT' });
+    });
+    req.on('error', (err) => done({ error: (err && err.code) || 'request-error' }));
+    req.write(payload);
+    req.end();
+  });
+}
+
+/**
+ * 从仓库根 package.json 动态读取产品版本（唯一事实来源，禁止在脚本里硬编码）。
+ *
+ * @param {string} [repoRoot]
+ * @returns {{ok: boolean, version: string, error: string}}
+ */
+export function readProductVersion(repoRoot = REPO_ROOT) {
+  const read = readJsonSafe(join(repoRoot, 'package.json'));
+  if (!read.ok) {
+    return { ok: false, version: '', error: read.error && read.error.message ? read.error.message : 'unreadable' };
+  }
+  const raw = read.value && typeof read.value === 'object' ? read.value.version : '';
+  const version = typeof raw === 'string' ? raw.trim() : '';
+  if (version === '') return { ok: false, version: '', error: 'missing version' };
+  return { ok: true, version, error: '' };
+}
+
+/**
+ * 内置 fast 薄壳健康探针（只读）。
+ *
+ * 检查 agy-plugin 内置 fast 薄壳入口与 vendor/agy-fast 产物是否齐全（含
+ * bin/lib/external-agy-fast.mjs），并确认 mcp_config.json / hooks.json 仍指向
+ * fast-mcp-entry 与 fast-session-start。
+ * 缺件属于仓库被裁剪或同步不完整，返回 fail。
+ *
+ * @param {{agyPluginDir?: string}} [options]
+ */
+export function probeBuiltinFastShell(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const root =
+    typeof opts.agyPluginDir === 'string' && opts.agyPluginDir.trim() !== ''
+      ? resolve(opts.agyPluginDir.trim())
+      : AGY_PLUGIN_SOURCE;
+
+  const requiredFiles = [
+    ['bin/fast-mcp-entry.mjs', 'fast MCP 薄壳入口'],
+    ['bin/fast-session-start.mjs', 'fast SessionStart 薄壳入口'],
+    ['bin/lib/external-agy-fast.mjs', '外部 agy-fast 探测模块'],
+    ['bin/vendor/agy-fast/mcp-server.mjs', '内置 agy-fast MCP 服务'],
+    ['bin/vendor/agy-fast/session-start.mjs', '内置 agy-fast SessionStart'],
+    ['bin/vendor/agy-fast/LICENSE', '内置 agy-fast 许可文件'],
+  ];
+  const problems = [];
+  const present = [];
+  for (const [rel, label] of requiredFiles) {
+    const file = join(root, rel);
+    let size = 0;
+    try {
+      size = statSync(file).size;
+      if (!statSync(file).isFile()) size = 0;
+    } catch {
+      size = 0;
+    }
+    if (size <= 0) problems.push(`缺少 ${rel}（${label}）`);
+    else present.push(rel);
+  }
+
+  // mcp_config.json 必须仍把 fast server 指向 fast-mcp-entry.mjs。
+  const mcpFile = join(root, 'mcp_config.json');
+  try {
+    const mcp = JSON.parse(readFileSync(mcpFile, 'utf8'));
+    const fast = mcp && mcp.mcpServers && mcp.mcpServers.fast ? mcp.mcpServers.fast : null;
+    const args = fast && Array.isArray(fast.args) ? fast.args.map(String) : [];
+    const hasEntry = args.some((arg) => arg.replace(/\\/g, '/').endsWith('/bin/fast-mcp-entry.mjs'));
+    if (!fast) problems.push('mcp_config.json 缺少 mcpServers.fast');
+    else if (!hasEntry) problems.push('mcp_config.json 的 fast server 未指向 bin/fast-mcp-entry.mjs');
+  } catch (err) {
+    problems.push(`mcp_config.json 不可读：${err.message}`);
+  }
+
+  // hooks.json 的 SessionStart 必须仍指向 fast-session-start.mjs。
+  const hooksFile = join(root, 'hooks.json');
+  try {
+    const hooks = JSON.parse(readFileSync(hooksFile, 'utf8'));
+    let hasSessionStart = false;
+    for (const group of Object.values(hooks || {})) {
+      if (!group || typeof group !== 'object' || !Array.isArray(group.SessionStart)) continue;
+      for (const entry of group.SessionStart) {
+        const command = entry && typeof entry.command === 'string' ? entry.command : '';
+        if (command.replace(/\\/g, '/').includes('fast-session-start.mjs')) hasSessionStart = true;
+      }
+    }
+    if (!hasSessionStart) problems.push('hooks.json 缺少指向 fast-session-start.mjs 的 SessionStart hook');
+  } catch (err) {
+    problems.push(`hooks.json 不可读：${err.message}`);
+  }
+
+  const ok = problems.length === 0;
+  return {
+    ok,
+    status: ok ? 'ok' : 'fail',
+    root: toPosix(root),
+    present,
+    problems,
+    detail: ok
+      ? `内置 fast 薄壳健康：${present.length} 个文件齐全 · mcp_config/hooks 指向有效`
+      : `内置 fast 薄壳异常：${problems.join('；')}`,
+    hint: ok
+      ? ''
+      : '确认 agy-plugin/bin/vendor/agy-fast 未被裁剪；如需修复副本运行 node scripts/sync-installed-agy-plugin.mjs --install',
+  };
+}
+
+/**
+ * 三端契约对齐入口：内置 fast 薄壳探针（check item id: builtin-fast-probe）。
+ * 与 `probeBuiltinFastShell` 同一实现，额外带稳定 checkId 供 doctor 报告使用。
+ *
+ * @param {{agyPluginDir?: string}} [options]
+ */
+export function checkBuiltinFastProbe(options = {}) {
+  const outcome = probeBuiltinFastShell(options);
+  return { ...outcome, checkId: 'builtin-fast-probe' };
+}
+
+/**
+ * 实时生产桥探针（只读）：读取 discovery 文件，探测 /bridge/status 的
+ * buildId / stale 真检，并确认 /bridge/readonly/* 路由在线。
+ *
+ * 离线（无 discovery 文件或端口无响应）与隔离环境跳过且不报失败；
+ * 可达但 buildId 不匹配或 stale=true 属于真实陈旧，返回 fail。
+ *
+ * @param {{discoveryDir?: string, sourceBuildId?: string, allowIsolated?: boolean, env?: object}} [options]
+ */
+export async function probeProductionBridgeLive(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const env = opts.env && typeof opts.env === 'object' ? opts.env : process.env;
+  const isolatedBy = isolationEnvKey(env);
+  const discoveryDir =
+    typeof opts.discoveryDir === 'string' && opts.discoveryDir.trim() !== ''
+      ? resolve(opts.discoveryDir.trim())
+      : env.DSH_BRIDGE_DSH_HOME && String(env.DSH_BRIDGE_DSH_HOME).trim() !== ''
+        ? resolve(String(env.DSH_BRIDGE_DSH_HOME).trim())
+        : dshHome();
+  const sourceBuildId =
+    typeof opts.sourceBuildId === 'string' && opts.sourceBuildId.trim() !== ''
+      ? opts.sourceBuildId.trim()
+      : computePluginBuildId(PLUGIN_SOURCE);
+  const allowIsolated = opts.allowIsolated === true;
+
+  if (isolatedBy !== '' && !allowIsolated) {
+    return {
+      status: 'ok',
+      skipped: true,
+      detail: `跳过：隔离环境（已设置 ${isolatedBy}），生产桥实时探针不适用`,
+      evidence: `discoveryDir=${toPosix(discoveryDir)}; sourceBuildId=${sourceBuildId.slice(0, 12)}…`,
+    };
+  }
+
+  const present = [];
+  for (const name of BRIDGE_DISCOVERY_FILES) {
+    const file = join(discoveryDir, name);
+    if (!existsSync(file)) continue;
+    const read = readJsonSafe(file);
+    if (!read.ok) {
+      throw new Error(`production bridge discovery file is not valid JSON: ${toPosix(file)} (${read.error.message})`);
+    }
+    const record = read.value;
+    if (!record || typeof record !== 'object' || Array.isArray(record)) {
+      throw new Error(`production bridge discovery file must be a JSON object: ${toPosix(file)}`);
+    }
+    present.push({ file, name, record });
+  }
+  if (present.length === 0) {
+    return {
+      status: 'ok',
+      skipped: true,
+      detail: `跳过：未找到生产桥 discovery 文件（${discoveryDir}），离线或桥未运行`,
+      evidence: `looked for ${BRIDGE_DISCOVERY_FILES.join(', ')}; sourceBuildId=${sourceBuildId.slice(0, 12)}…`,
+    };
+  }
+
+  const verified = [];
+  const unreachable = [];
+  const reachableErrors = ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE'];
+  for (const { file, name, record } of present) {
+    const host = typeof record.host === 'string' && record.host.trim() !== '' ? record.host.trim() : '127.0.0.1';
+    const port = Number(record.port);
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+      throw new Error(`production bridge discovery file has no valid port: ${toPosix(file)}`);
+    }
+    const url = `http://${host}:${port}`;
+    if (!isLoopbackHostname(host)) {
+      throw new Error(`production bridge discovery file must point at a loopback http endpoint: ${toPosix(file)}`);
+    }
+    const secret =
+      typeof record.secret === 'string' && record.secret.trim() !== ''
+        ? record.secret.trim()
+        : typeof record.readSecret === 'string' && record.readSecret.trim() !== ''
+          ? record.readSecret.trim()
+          : record.secrets && typeof record.secrets.read === 'string'
+            ? record.secrets.read.trim()
+            : '';
+    if (secret === '') {
+      throw new Error(`production bridge discovery file has no bridge secret: ${toPosix(file)}`);
+    }
+
+    const statusResp = await httpGetJson(`${url}/bridge/status`, { 'x-bridge-secret': secret }, 4000);
+    if (statusResp.error) {
+      if (reachableErrors.includes(statusResp.error)) {
+        unreachable.push(`${name} (${statusResp.error})`);
+        continue;
+      }
+      throw new Error(`live production bridge /bridge/status probe failed: ${statusResp.error}`);
+    }
+    if (statusResp.status !== 200) {
+      throw new Error(
+        `live production bridge /bridge/status must be 200, got ${statusResp.status}: ${String(statusResp.body || '').slice(0, 160)}`,
+      );
+    }
+    const status = statusResp.json;
+    if (!status || typeof status !== 'object') {
+      throw new Error('live production bridge /bridge/status must return a JSON object');
+    }
+    if (status.ok !== true) throw new Error('live production bridge /bridge/status must report ok:true');
+    if (status.buildId !== sourceBuildId) {
+      throw new Error(
+        `live production bridge buildId ${status.buildId} != current source buildId ${sourceBuildId}; restart DSH to load the current plugin code`,
+      );
+    }
+    if (status.stale === true) {
+      throw new Error(
+        `live production bridge reports stale=true; restart DSH to load the current plugin code`,
+      );
+    }
+    const recordBuildId = typeof record.buildId === 'string' ? record.buildId : '';
+    if (recordBuildId !== '' && status.buildId !== recordBuildId) {
+      throw new Error(
+        `live production bridge buildId ${status.buildId} != discovery startup buildId ${recordBuildId}; restart DSH to load the current plugin code`,
+      );
+    }
+
+    const readonly = await httpPostJson(
+      `${url}/bridge/readonly/read-batch`,
+      { 'x-bridge-secret': secret },
+      {},
+      5000,
+    );
+    if (readonly.error) {
+      throw new Error(`live production bridge /bridge/readonly/read-batch probe failed: ${readonly.error}`);
+    }
+    if (readonly.status === 404) {
+      throw new Error(
+        'live production bridge /bridge/readonly/read-batch returned 404 (old bridge without readonly routes); restart/upgrade the running bridge',
+      );
+    }
+    if (![200, 400, 403].includes(readonly.status)) {
+      throw new Error(
+        `live production bridge /bridge/readonly/read-batch must answer 200/400/403, got ${readonly.status}`,
+      );
+    }
+    verified.push(`${name} readonly=${readonly.status}`);
+  }
+
+  if (verified.length === 0) {
+    return {
+      status: 'ok',
+      skipped: true,
+      detail: `跳过：discovery 文件存在但无运行中的生产桥应答（${unreachable.join('; ')}）`,
+      evidence: `discoveryDir=${toPosix(discoveryDir)}; sourceBuildId=${sourceBuildId.slice(0, 12)}…; ${unreachable.join('; ')}`,
+    };
+  }
+  return {
+    status: 'ok',
+    skipped: false,
+    detail: `生产桥在线 · buildId=${sourceBuildId.slice(0, 12)}… · stale=false · /bridge/readonly/* 可达`,
+    evidence: `${verified.join('; ')}${unreachable.length ? `; ignored unreachable: ${unreachable.join('; ')}` : ''}`,
+  };
+}
+
+async function checkProductionBridgeLive(checks, ctx) {
+  let outcome;
+  try {
+    outcome = await probeProductionBridgeLive();
+  } catch (err) {
+    outcome = {
+      status: 'fail',
+      detail: err && err.message ? err.message : String(err),
+      hint: '重启 DSH 加载当前插件代码；确认 doctor 与 DSH 读取同一 discovery 文件',
+    };
+  }
+  if (ctx && typeof ctx === 'object') ctx.productionBridgeLive = outcome;
+  checks.push({
+    id: 'production-bridge-live',
+    label: 'Production Bridge',
+    status: outcome.status || 'fail',
+    detail: outcome.detail || '',
+    ...(outcome.hint && outcome.status !== 'ok' ? { hint: outcome.hint } : {}),
+  });
+}
+
+function checkBuiltinFastShell(checks, ctx) {
+  const outcome = checkBuiltinFastProbe();
+  if (ctx && typeof ctx === 'object') {
+    ctx.fastShell = outcome;
+    ctx.builtinFastProbe = outcome;
+  }
+  checks.push({
+    id: 'builtin-fast-probe',
+    label: 'Builtin Fast Probe',
+    status: outcome.status,
+    detail: outcome.detail,
+    ...(outcome.hint ? { hint: outcome.hint } : {}),
   });
 }
 
@@ -573,7 +956,7 @@ function checkCapabilityHandshake(checks, ctx) {
   const caps = probeCapabilities({ dshHome: dshHome(), agyHome: agyHome() });
   if (ctx && typeof ctx === 'object') ctx.handshake = caps;
   const endpoints = caps.endpoints;
-  const endpointDetail = `dsh=${endpoints.dsh ? 'on' : 'off'} agy=${endpoints.agy ? 'on' : 'off'} codex=${endpoints.codex ? 'on' : 'off'}`;
+  const endpointDetail = `dsh=${endpoints.dsh ? 'on' : 'off'} agy=${endpoints.agy ? 'on' : 'off'}`;
   checks.push({
     id: 'handshake',
     label: 'handshake',
@@ -778,14 +1161,18 @@ async function main() {
   checkEnv(checks);
   checkDshProfile(checks, ctx);
   await checkBridge(checks, ctx);
+  await checkProductionBridgeLive(checks, ctx);
   checkAgyPlugin(checks, ctx);
+  checkBuiltinFastShell(checks, ctx);
   checkIdeCompanion(checks);
   checkFreshness(checks, ctx);
   checkCapabilityHandshake(checks, ctx);
 
   const summary = summarize(checks);
+  const product = readProductVersion();
   const report = {
     generatedAt: new Date().toISOString(),
+    productVersion: product.version,
     repo: toPosix(REPO_ROOT),
     dshHome: toPosix(dshHome()),
     agyHome: toPosix(agyHome()),
@@ -806,7 +1193,7 @@ async function main() {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } else {
     const icon = (status) => (status === 'ok' ? '✓' : status === 'warn' ? '⚠' : '✗');
-    console.log(`[doctor] DSH ⇄ AGY bridge 自检`);
+    console.log(`[doctor] DSH ⇄ AGY bridge 自检 · v${report.productVersion || 'unknown'}`);
     console.log(`  仓库: ${report.repo}`);
     console.log(`  DSH : ${report.dshHome}`);
     console.log(`  AGY : ${report.agyHome}`);
@@ -833,4 +1220,14 @@ async function main() {
   return summary.fail > 0 ? 1 : 0;
 }
 
-process.exitCode = await main();
+const isEntryPoint = (() => {
+  try {
+    return process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+})();
+
+if (isEntryPoint) {
+  process.exitCode = await main();
+}

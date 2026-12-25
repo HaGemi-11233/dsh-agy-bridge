@@ -2,7 +2,7 @@
   "name": "dsh-agy-bridge-workspace",
   "private": true,
   "type": "module",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "workspaces": [
     "packages/*"
   ],
@@ -20,7 +20,7 @@
     "release:pack": "node scripts/pack-release.mjs",
     "core:check": "node scripts/sync-core-to-agy.mjs --check",
     "core:sync": "node scripts/sync-core-to-agy.mjs",
-    "test": "node --test tests"
+    "test": "node --test tests/version-migration.test.mjs tests/dual-dialogue-and-inline-security.test.mjs tests/dual-doctor-hooks-parity.test.mjs tests/dual-no-codex-and-home-isolation.test.mjs tests"
   },
   "devDependencies": {
     "@modelcontextprotocol/ext-apps": "2.0.4",

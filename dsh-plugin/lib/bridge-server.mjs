@@ -23,6 +23,8 @@ import {
 import { getAcpStats } from './acp-driver.mjs';
 import { formatBridgeStatsLine, parseWindowMs, summarizeBridgeAudit } from './audit-stats.mjs';
 import { checkPluginCodeFreshness } from './code-freshness.mjs';
+import { readonlyReadBatch, readonlySearch } from './readonly-io.mjs';
+import { loadReadonlyWorkspaceRoots } from './readonly-roots.mjs';
 import { WaitReceiptStore, resolveWaitId } from './wait-receipt.mjs';
 import { planChunks } from './chunk-planner.mjs';
 
@@ -1787,6 +1789,15 @@ export async function startBridgeServer(ctx, store, config = {}) {
       : generatedScopedSecrets.execSecret || generateSecret();
   const instanceId = `dshb_${randomUUID().slice(0, 12)}`;
   const startedAtMs = Date.now();
+  // 启动时刻的源码构建指纹：运行期间源码若再变化，/bridge/status 的 stale 会变 true，
+  // buildId 仍是启动时加载的旧指纹，供 doctor 的 production-bridge-live 真检比对。
+  let startupBuildId = '';
+  try {
+    const startupFreshness = checkPluginCodeFreshness({ pluginRoot: PLUGIN_ROOT });
+    startupBuildId = typeof startupFreshness.buildId === 'string' ? startupFreshness.buildId : '';
+  } catch {
+    startupBuildId = '';
+  }
   const mcpSessions = new Set();
   const colabTarget = resolveColabTarget(config);
   // 协议层提前收口：提问工具集合与防抖（env 可覆盖；显式 `[]` 关闭检测）。
@@ -1937,6 +1948,35 @@ export async function startBridgeServer(ctx, store, config = {}) {
     } catch {
       /* 注册表不可用时不贡献根，绝不因此让对话路由失败 */
     }
+    return roots;
+  }
+
+  /**
+   * Roots authorized for `/bridge/readonly/*` only: the exec-boundary roots
+   * plus persisted read-only grants. This list is NEVER fed back into
+   * `registeredWorkspaceRoots()` or any exec/write route.
+   *
+   * @returns {string[]}
+   */
+  function currentReadonlyWorkspaceRoots() {
+    const roots = [];
+    const seen = new Set();
+    const push = (root) => {
+      const value = typeof root === 'string' ? root.trim() : '';
+      if (value === '') return;
+      const key = process.platform === 'win32' ? value.toLowerCase() : value;
+      if (seen.has(key)) return;
+      seen.add(key);
+      roots.push(value);
+    };
+    for (const root of registeredWorkspaceRoots()) push(root);
+    let persisted = [];
+    try {
+      persisted = loadReadonlyWorkspaceRoots();
+    } catch {
+      persisted = [];
+    }
+    for (const root of persisted) push(root);
     return roots;
   }
 
@@ -5352,8 +5392,10 @@ export async function startBridgeServer(ctx, store, config = {}) {
       const url = new URL(req.url || '/', `http://${host}`);
       const providedSecret = extractSecretFromHeaders(req.headers);
       // 安全域最小权限：health 只需任一有效密钥；其余按方法+路径查表，未匹配默认 exec。
+      const isReadonlyRoute =
+        url.pathname === '/bridge/readonly/read-batch' || url.pathname === '/bridge/readonly/search';
       const requiredDomain =
-        url.pathname === '/bridge/health'
+        url.pathname === '/bridge/health' || isReadonlyRoute
           ? 'read'
           : resolveRequiredDomain(req.method, url.pathname);
       const domainAuth = verifyDomainSecret(
@@ -5424,6 +5466,19 @@ export async function startBridgeServer(ctx, store, config = {}) {
         // 轻量只读摘要：单域 secret + loopback 鉴权与其它 /bridge/* 完全一致。
         // `sqliteLedger` 是 W3-C 的权威字段；`deltaLedger` 仅作旧调用方别名。
         const ledgerInfo = ledgerDeltaSummary();
+        let liveFreshness = {
+          stale: false,
+          codeStale: false,
+          buildId: startupBuildId,
+          hint: '',
+        };
+        try {
+          liveFreshness = checkPluginCodeFreshness({ pluginRoot: PLUGIN_ROOT });
+        } catch {
+          /* 自检失败不影响状态返回，保留启动指纹 */
+        }
+        const statusBuildId =
+          startupBuildId || (typeof liveFreshness.buildId === 'string' ? liveFreshness.buildId : '');
         return sendJson(res, 200, {
           ok: true,
           service: 'dsh-agy-bridge',
@@ -5431,6 +5486,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
           pid: process.pid,
           port: server.address()?.port ?? desiredPort,
           uptimeSec: Number(((Date.now() - startedAtMs) / 1000).toFixed(2)),
+          buildId: statusBuildId,
+          stale: liveFreshness.stale === true,
+          freshness: liveFreshness,
           counts: store.snapshotCounts(),
           waitReceipts: {
             size: waitReceipts.size,
@@ -5439,6 +5497,19 @@ export async function startBridgeServer(ctx, store, config = {}) {
           },
           ...(ledgerInfo ? { sqliteLedger: ledgerInfo, deltaLedger: ledgerInfo } : {}),
         });
+      }
+
+      // ── 只读文件 I/O（单桥 secret 鉴权；Worker 隔离搜索；绝不写入）──────────
+      if (url.pathname === '/bridge/readonly/read-batch' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = readonlyReadBatch(body, { allowedRoots: currentReadonlyWorkspaceRoots() });
+        return sendJson(res, out.status, out.body);
+      }
+
+      if (url.pathname === '/bridge/readonly/search' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = await readonlySearch(body, { allowedRoots: currentReadonlyWorkspaceRoots() });
+        return sendJson(res, out.status, out.body);
       }
 
       // ── W3-C：SQLite Delta 账本只读路由 ────────────────────────────────────
@@ -6046,6 +6117,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     pid: process.pid,
     host,
     port: actualPort,
+    buildId: startupBuildId,
     secret,
     secrets: { read: readSecret, exec: execSecret },
     startedAt: new Date().toISOString(),

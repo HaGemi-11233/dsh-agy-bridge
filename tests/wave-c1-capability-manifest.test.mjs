@@ -204,27 +204,14 @@ test('domain mapping: resolveClientDomainForPath 读写路由映射正确且不�
   assert.equal(resolveRequiredDomain('POST', '/bridge/exec'), 'exec');
 });
 
-test('resident tools: dual=5 / tri=7 固定顺序无 domain 字段，工具域与清单完整', () => {
+test('resident tools: dual=5 / tri=5 固定顺序无 domain 字段，工具域与清单完整', () => {
   const dual = getResidentTools('dual');
   const tri = getResidentTools('tri');
   assert.equal(dual.length, 5);
-  assert.equal(tri.length, 7);
-  assert.deepEqual(
-    dual.map((tool) => tool.name),
-    ['bridge_wait', 'bridge_inspect', 'bridge_submit', 'bridge_exec', 'bridge_control'],
-  );
-  assert.deepEqual(
-    tri.map((tool) => tool.name),
-    [
-      'bridge_wait',
-      'bridge_inspect',
-      'bridge_submit',
-      'bridge_exec',
-      'bridge_control',
-      'codex_consult',
-      'codex_review',
-    ],
-  );
+  assert.equal(tri.length, 5);
+  const expectedNames = ['bridge_wait', 'bridge_inspect', 'bridge_submit', 'bridge_exec', 'bridge_control'];
+  assert.deepEqual(dual.map((tool) => tool.name), expectedNames);
+  assert.deepEqual(tri.map((tool) => tool.name), expectedNames);
   for (const tool of [...dual, ...tri]) {
     assert.deepEqual(Object.keys(tool).sort(), ['description', 'inputSchema', 'name']);
     assert.equal(Object.prototype.hasOwnProperty.call(tool, 'domain'), false);
@@ -269,8 +256,6 @@ test('resident tools: dual=5 / tri=7 固定顺序无 domain 字段，工具域�
   assert.equal(resolveToolDomain('bridge_submit'), 'exec');
   assert.equal(resolveToolDomain('bridge_exec'), 'exec');
   assert.equal(resolveToolDomain('bridge_control'), 'exec');
-  assert.equal(resolveToolDomain('codex_consult'), 'consult');
-  assert.equal(resolveToolDomain('codex_review'), 'consult');
   for (const legacyRead of ['dsh_context', 'dsh_wait', 'dsh_quote_session', 'dsh_dialogue_library', 'dsh_cli_sessions']) {
     assert.equal(resolveToolDomain(legacyRead), 'read');
   }

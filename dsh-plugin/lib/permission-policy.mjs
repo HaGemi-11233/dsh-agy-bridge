@@ -1,5 +1,5 @@
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, posix, resolve } from 'node:path';
 
 /**
  * 权限策略（Phase 2 P1）：从 agy-driver.mjs 原样迁出的权限纯函数，外加 ACP 权限裁决。
@@ -393,4 +393,111 @@ export function evaluateAcpPermission({
 
   // 6. 未知工具：默认转人工，不静默放行。
   return { decision: 'ask', reason: '未知工具，默认转人工审批' };
+}
+
+/* ------------------------------------------------------------------ *
+ * 凭据路径判定（供内联源码扫描复用；不改变上面的 UNC 拦截语义）
+ * ------------------------------------------------------------------ */
+
+/** 命中任意路径段即视为凭据目录。 */
+const SENSITIVE_CREDENTIAL_SEGMENTS = new Set(['.dsh', '.ssh', '.aws', '.gnupg']);
+
+/**
+ * `true` 表示路径触碰受保护的凭据位置（UNC 同样视为受保护）。
+ * 相对路径绝不按宿主 process.cwd() 展开，避免把内联源码片段误判为凭据路径。
+ *
+ * @param {unknown} targetPath
+ * @param {string} [home]
+ * @param {{ baseDir?: string }} [options]
+ * @returns {boolean}
+ */
+export function isSensitiveCredentialPath(targetPath, home = homedir(), options = {}) {
+  if (typeof targetPath !== 'string') return false;
+  const trimmed = targetPath.trim();
+  if (trimmed === '') return false;
+  if (isUncPath(trimmed)) return true;
+
+  const opts = options && typeof options === 'object' ? options : {};
+  const baseDir = typeof opts.baseDir === 'string' && opts.baseDir.trim() !== '' ? opts.baseDir.trim() : '';
+
+  const expanded = expandHomeDir(trimmed, typeof home === 'string' && home !== '' ? home : homedir());
+  const variants = new Set();
+  addCredentialVariant(variants, expanded);
+  addCredentialVariant(variants, toPosixPath(expanded));
+
+  if (isAbsolute(expanded) || windowsDriveLetter(expanded) !== '') {
+    const resolved = safeResolvePath(expanded);
+    if (resolved !== '') addCredentialVariant(variants, resolved);
+  } else {
+    addCredentialVariant(variants, posix.normalize(toPosixPath(expanded)));
+    if (baseDir !== '') {
+      const resolvedFromBase = safeResolvePathFromBase(baseDir, expanded);
+      if (resolvedFromBase !== '') addCredentialVariant(variants, resolvedFromBase);
+    }
+  }
+
+  for (const variant of variants) {
+    if (matchesSensitiveCredentialSegments(variant.toLowerCase())) return true;
+  }
+  return false;
+}
+
+function safeResolvePath(value) {
+  if (typeof value !== 'string' || value.trim() === '') return '';
+  try {
+    return resolve(value.trim());
+  } catch {
+    return '';
+  }
+}
+
+function safeResolvePathFromBase(baseDir, relativePath) {
+  try {
+    return resolve(baseDir, relativePath);
+  } catch {
+    return '';
+  }
+}
+
+function canonicalCredentialPath(input) {
+  if (typeof input !== 'string' || input.trim() === '') return '';
+  let normalized = stripExtendedPrefix(normalizeCredentialSlashes(input.trim()));
+  if (normalized.length > 1) normalized = normalized.replace(/\/+$/, '');
+  const segments = normalized.split('/').map((segment) => {
+    if (segment === '' || segment === '.' || segment === '..') return segment;
+    return segment.replace(/[. ]+$/, '');
+  });
+  return segments.join('/');
+}
+
+function addCredentialVariant(variants, candidate) {
+  const canonical = canonicalCredentialPath(candidate);
+  if (canonical !== '') variants.add(canonical);
+}
+
+function matchesSensitiveCredentialSegments(lowerPath) {
+  const segments = lowerPath.split('/').filter((segment) => segment !== '');
+  return segments.some((segment) => SENSITIVE_CREDENTIAL_SEGMENTS.has(segment));
+}
+
+function expandHomeDir(input, home) {
+  if (typeof home !== 'string' || home === '') return input;
+  if (input === '~') return home;
+  if (input.startsWith('~/') || input.startsWith('~\\')) return `${home}/${input.slice(2)}`;
+  return input;
+}
+
+function toPosixPath(input) {
+  return String(input).replace(/\\/g, '/');
+}
+
+function stripExtendedPrefix(input) {
+  return /^\/\/[?.]\//.test(input) ? input.slice(4) : input;
+}
+
+function normalizeCredentialSlashes(input) {
+  const original = String(input).replace(/\\/g, '/');
+  const hasLeadingDoubleSlash = original.startsWith('//');
+  const collapsed = original.replace(/\/{2,}/g, '/');
+  return hasLeadingDoubleSlash ? `/${collapsed}` : collapsed;
 }

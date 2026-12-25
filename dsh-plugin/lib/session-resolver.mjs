@@ -42,6 +42,7 @@ import {
   ALLOW_ROOTS_ENV,
   POLICY_CODES,
   WORKSPACE_SCOPES,
+  isPathWithinRoot,
   isSessionAllowed,
   parseAllowRoots,
   resolveEffectiveRoots,
@@ -135,6 +136,52 @@ export function isSameWorkspace(left, right) {
   const a = normalizeWorkspacePath(left);
   const b = normalizeWorkspacePath(right);
   return a !== '' && a === b;
+}
+
+/**
+ * Union workspace root lists from descriptor/manifest/store records, keeping
+ * the legacy `workspaceRoot` primary merged in (normalized, de-duplicated).
+ *
+ * @param {Array<unknown>} sources
+ * @returns {string[]}
+ */
+function mergeWorkspaceRoots(sources) {
+  /** @type {string[]} */
+  const out = [];
+  const seen = new Set();
+  /** @param {unknown} value */
+  const push = (value) => {
+    const text = asText(value).trim();
+    if (text === '') return;
+    const key = normalizeWorkspacePath(text) || text.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(text);
+  };
+  for (const source of sources) {
+    const record = toObj(source);
+    if (!record) continue;
+    if (Array.isArray(record.workspaceRoots)) {
+      for (const root of record.workspaceRoots) push(root);
+    }
+    push(record.workspaceRoot);
+  }
+  return out;
+}
+
+/**
+ * First explicit `metadataComplete` boolean in precedence order; legacy
+ * metadata without the flag yields `undefined` (policy treats it as complete).
+ *
+ * @param {Array<unknown>} sources
+ * @returns {boolean | undefined}
+ */
+function resolveMetadataComplete(sources) {
+  for (const source of sources) {
+    const record = toObj(source);
+    if (record && typeof record.metadataComplete === 'boolean') return record.metadataComplete;
+  }
+  return undefined;
 }
 
 /** @param {unknown} sessionId @returns {boolean} */
@@ -477,7 +524,11 @@ function lookupAgy(context, sessionId) {
   if (livePath === null && !archived) return [];
 
   const manifestRoot = asText(manifest && manifest.workspaceRoot).trim();
-  const workspaceRoot = manifestRoot || (livePath ? peekWorkspaceRootFromText(readHead(livePath)) : '');
+  const peekedRoot =
+    manifestRoot === '' && livePath ? peekWorkspaceRootFromText(readHead(livePath)) : '';
+  const workspaceRoot = manifestRoot || peekedRoot;
+  const workspaceRoots = mergeWorkspaceRoots([manifest, { workspaceRoot: peekedRoot }]);
+  const metadataComplete = resolveMetadataComplete([manifest]);
   return [
     {
       provider: 'agy',
@@ -486,6 +537,8 @@ function lookupAgy(context, sessionId) {
       sourcePath: livePath,
       archived,
       workspaceRoot: workspaceRoot || null,
+      workspaceRoots,
+      ...(metadataComplete === undefined ? {} : { metadataComplete }),
       title: asText(manifest && manifest.title),
       turnCount: manifest && Array.isArray(manifest.turnOffsets) ? manifest.turnOffsets.length : 0,
       messageCount:
@@ -592,8 +645,17 @@ function lookupDsh(context, sessionId) {
 
   const manifestRoot = asText(manifest && manifest.workspaceRoot).trim();
   const storeRoot = asText(storeSession && storeSession.workspaceRoot).trim();
-  const workspaceRoot =
-    manifestRoot || storeRoot || (livePath ? peekWorkspaceRootFromText(readHead(livePath)) : '');
+  const peekedRoot =
+    manifestRoot === '' && storeRoot === '' && livePath
+      ? peekWorkspaceRootFromText(readHead(livePath))
+      : '';
+  const workspaceRoot = manifestRoot || storeRoot || peekedRoot;
+  const workspaceRoots = mergeWorkspaceRoots([
+    manifest,
+    storeSession,
+    { workspaceRoot: peekedRoot },
+  ]);
+  const metadataComplete = resolveMetadataComplete([manifest, storeSession]);
   const storeMessages = storeSession && Array.isArray(storeSession.messages) ? storeSession.messages : null;
 
   return [
@@ -604,6 +666,8 @@ function lookupDsh(context, sessionId) {
       sourcePath: livePath,
       archived,
       workspaceRoot: workspaceRoot || null,
+      workspaceRoots,
+      ...(metadataComplete === undefined ? {} : { metadataComplete }),
       title: asText(storeSession && storeSession.title) || asText(manifest && manifest.title),
       turnCount: manifest && Array.isArray(manifest.turnOffsets) ? manifest.turnOffsets.length : 0,
       messageCount:
@@ -800,7 +864,17 @@ function policyGate(candidate, policy, sessionId, claimed) {
     };
   }
 
-  const verdict = isSessionAllowed({ workspaceRoot: candidate.workspaceRoot }, policy);
+  // Every-Root: pass every discovered root plus the completeness flag so the
+  // policy denies multi-root sessions whose other root is out of scope and
+  // rejects metadataComplete=false outright.
+  const verdict = isSessionAllowed(
+    {
+      workspaceRoot: candidate.workspaceRoot,
+      workspaceRoots: candidate.workspaceRoots,
+      metadataComplete: candidate.metadataComplete,
+    },
+    policy,
+  );
   if (verdict.allowed === true) return null;
 
   const policyCode = verdict.code || POLICY_CODES.WORKSPACE_SCOPE_DENIED;
@@ -820,15 +894,36 @@ function policyGate(candidate, policy, sessionId, claimed) {
 }
 
 /**
+ * Legacy `allowedWorkspaces` gate, now Every-Root:
+ *   - a caller-claimed workspace must match at least one of the session roots;
+ *   - explicit `metadataComplete === false` (archive/store metadata) is
+ *     refused, while a live transcript whose provider merely could not
+ *     establish trusted metadata keeps the historical legacy contract;
+ *   - every known root of a multi-root session must be covered by `allowed`.
+ *
  * @param {SessionCandidate} candidate @param {string[]} allowed @param {string} claimed */
 function workspaceVerdict(candidate, allowed, claimed) {
-  const target = asText(candidate.workspaceRoot).trim();
-  if (target === '') return { allowed: true };
-  if (claimed !== '' && !isSameWorkspace(target, claimed)) {
+  const roots = Array.isArray(candidate.workspaceRoots) && candidate.workspaceRoots.length > 0
+    ? candidate.workspaceRoots.map((root) => asText(root).trim()).filter((root) => root !== '')
+    : asText(candidate.workspaceRoot).trim() === ''
+      ? []
+      : [asText(candidate.workspaceRoot).trim()];
+  if (roots.length === 0) return { allowed: true };
+  if (claimed !== '' && !roots.some((root) => isSameWorkspace(root, claimed))) {
     return { allowed: false, reason: 'CLAIMED_MISMATCH' };
   }
-  if (allowed.length > 0 && !allowed.some((root) => isSameWorkspace(target, root))) {
+  const explicitIncomplete =
+    candidate.metadataComplete === false && candidate.source !== 'live';
+  if (explicitIncomplete) {
     return { allowed: false, reason: 'NOT_IN_ALLOWED' };
+  }
+  if (allowed.length > 0) {
+    for (const root of roots) {
+      const covered = allowed.some(
+        (allowedRoot) => isPathWithinRoot(root, allowedRoot) || isSameWorkspace(root, allowedRoot),
+      );
+      if (!covered) return { allowed: false, reason: 'NOT_IN_ALLOWED' };
+    }
   }
   return { allowed: true };
 }
@@ -898,13 +993,14 @@ function finalizeResolution(context, providers, candidates, opts, sessionId) {
       sessionWorkspaceRoot: candidate.workspaceRoot,
       requestedWorkspaceRoot: claimed === '' ? null : claimed,
       allowedWorkspaces: allowed,
-      ...extras,
     };
   }
 
   const policy = policyRequested(opts) ? buildPolicyContext(opts) : null;
   const denied = policyGate(candidate, policy, sessionId, claimed);
-  if (denied !== null) return { ...denied, ...extras };
+  // Refusal envelopes stay metadata-free: no title, transcript, manifest,
+  // sourcePaths or export paths leak before authorization succeeds.
+  if (denied !== null) return denied;
 
   return {
     ok: true,
@@ -914,6 +1010,10 @@ function finalizeResolution(context, providers, candidates, opts, sessionId) {
     sourcePath: candidate.sourcePath,
     archived: candidate.archived,
     workspaceRoot: candidate.workspaceRoot,
+    workspaceRoots: Array.isArray(candidate.workspaceRoots) ? candidate.workspaceRoots.slice() : [],
+    ...(candidate.metadataComplete === undefined
+      ? {}
+      : { metadataComplete: candidate.metadataComplete }),
     title: candidate.title,
     turnCount: candidate.turnCount,
     messageCount: candidate.messageCount,
@@ -951,6 +1051,12 @@ async function ensureDialogue(context, resolved, options) {
   const force = options.force === true;
   const title = asText(options.title).trim() || undefined;
   const workspaceRoot = asText(resolved.workspaceRoot).trim() || undefined;
+  const workspaceRoots =
+    Array.isArray(resolved.workspaceRoots) && resolved.workspaceRoots.length > 0
+      ? resolved.workspaceRoots.slice()
+      : undefined;
+  const metadataComplete =
+    typeof resolved.metadataComplete === 'boolean' ? resolved.metadataComplete : undefined;
   const sourcePath = asText(resolved.sourcePath).trim() || undefined;
   const declaredPaths = Array.isArray(resolved.sourcePaths)
     ? resolved.sourcePaths.map((entry) => asText(entry).trim()).filter((entry) => entry !== '')
@@ -969,6 +1075,8 @@ async function ensureDialogue(context, resolved, options) {
         archiveRoot,
         title,
         workspaceRoot,
+        workspaceRoots,
+        metadataComplete,
         ...decoderOptionsFrom(options),
         force,
       });
@@ -989,6 +1097,8 @@ async function ensureDialogue(context, resolved, options) {
       archiveRoot,
       title,
       workspaceRoot,
+      workspaceRoots,
+      metadataComplete,
       ...decoderOptionsFrom(options),
       force,
     });
@@ -1112,6 +1222,12 @@ function quoteSourceExtras(resolved) {
   const extras = {};
   if (resolved && resolved.policy && typeof resolved.policy === 'object') {
     extras.policy = resolved.policy;
+  }
+  if (resolved && Array.isArray(resolved.workspaceRoots) && resolved.workspaceRoots.length > 0) {
+    extras.workspaceRoots = resolved.workspaceRoots.slice();
+  }
+  if (resolved && typeof resolved.metadataComplete === 'boolean') {
+    extras.metadataComplete = resolved.metadataComplete;
   }
   const paths = Array.isArray(resolved.sourcePaths)
     ? resolved.sourcePaths.map((entry) => asText(entry).trim()).filter((entry) => entry !== '')
@@ -1417,6 +1533,14 @@ async function describeCandidateAsync(context, provider, sessionId, opts) {
   if (workspaceRoot === '' && primary !== '') {
     workspaceRoot = await peekWorkspaceRootAsync(provider, sessionId, primary, opts);
   }
+  const workspaceRoots = mergeWorkspaceRoots([
+    descriptor,
+    manifest,
+    storeSession,
+    { workspaceRoot },
+  ]);
+  if (workspaceRoot === '' && workspaceRoots.length > 0) workspaceRoot = workspaceRoots[0];
+  const metadataComplete = resolveMetadataComplete([descriptor, manifest, storeSession]);
 
   const descriptorFormat = asText(descriptor && descriptor.sourceFormat);
   const sourceFormat = descriptorFormat || (primary === '' ? undefined : detectSourceFormat(primary));
@@ -1428,6 +1552,8 @@ async function describeCandidateAsync(context, provider, sessionId, opts) {
     sourcePath: primary === '' ? null : primary,
     archived,
     workspaceRoot: workspaceRoot === '' ? null : workspaceRoot,
+    workspaceRoots,
+    ...(metadataComplete === undefined ? {} : { metadataComplete }),
     title: asText(storeSession && storeSession.title) || asText(manifest && manifest.title),
     turnCount: manifest && Array.isArray(manifest.turnOffsets) ? manifest.turnOffsets.length : 0,
     messageCount:

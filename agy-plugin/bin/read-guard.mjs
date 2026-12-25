@@ -763,34 +763,50 @@ function resolveRequestedLineRange(params) {
   return null;
 }
 
-function resolveBridgeConfigPath(env = process.env, deps = {}) {
+function resolveBridgeConfigPaths(env = process.env, deps = {}) {
   const d = deps && typeof deps === 'object' ? deps : {};
   for (const candidate of [d.bridgeConfigPath, d.configPath, env && env.DSH_BRIDGE_CONFIG_PATH]) {
-    if (candidate != null && String(candidate).trim() !== '') return String(candidate).trim();
+    if (candidate != null && String(candidate).trim() !== '') return [String(candidate).trim()];
   }
-  return join(homedir(), '.dsh', 'dsh-agy-bridge.json');
+  const paths = [];
+  for (const candidate of [env && env.DSH_AGY_CLIENT_FILE, env && env.DSH_BRIDGE_CLIENT_FILE]) {
+    if (candidate != null && String(candidate).trim() !== '') paths.push(String(candidate).trim());
+  }
+  const dshHome = env && env.DSH_BRIDGE_DSH_HOME;
+  if (dshHome != null && String(dshHome).trim() !== '') {
+    const homeDir = String(dshHome).trim();
+    paths.push(join(homeDir, 'dsh-agy-client.json'));
+    paths.push(join(homeDir, 'dsh-agy-bridge.json'));
+  }
+  paths.push(join(homedir(), '.dsh', 'dsh-agy-client.json'));
+  paths.push(join(homedir(), '.dsh', 'dsh-agy-bridge.json'));
+  return [...new Set(paths)];
 }
 
 /**
  * 检测本地桥发现文件是否在线（存在且有效：JSON 对象含数值 port 与非空 secret）。
+ * 默认依次探测 ~/.dsh/dsh-agy-client.json 与 ~/.dsh/dsh-agy-bridge.json。
  */
 export function isBridgeConfigOnline(env = process.env, deps = {}) {
-  try {
-    const readImpl =
-      deps && typeof deps.readBridgeConfigSync === 'function' ? deps.readBridgeConfigSync : readFileSyncFs;
-    const raw = readImpl(resolveBridgeConfigPath(env, deps));
-    const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw);
-    const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
-    const port = Number(parsed.port);
-    const secret = parsed.secret;
-    const hasSecret =
-      (typeof secret === 'string' && secret.trim() !== '') ||
-      (secret && typeof secret === 'object' && !Array.isArray(secret));
-    return Number.isFinite(port) && port > 0 && Boolean(hasSecret);
-  } catch {
-    return false;
+  const readImpl =
+    deps && typeof deps.readBridgeConfigSync === 'function' ? deps.readBridgeConfigSync : readFileSyncFs;
+  for (const configPath of resolveBridgeConfigPaths(env, deps)) {
+    try {
+      const raw = readImpl(configPath);
+      const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw);
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const port = Number(parsed.port);
+      const secret = parsed.secret;
+      const hasSecret =
+        (typeof secret === 'string' && secret.trim() !== '') ||
+        (secret && typeof secret === 'object' && !Array.isArray(secret));
+      if (Number.isFinite(port) && port > 0 && Boolean(hasSecret)) return true;
+    } catch {
+      /* try next discovery file */
+    }
   }
+  return false;
 }
 
 function buildWholeReadReason(filePath, bytes, maxBytes, options = {}) {

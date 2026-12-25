@@ -24,6 +24,11 @@ export const CORE_MODULES = Object.freeze([
 /**
  * Files mirrored byte-for-byte from the DSH host plugin to the AGY thin client.
  *
+ * Latest dual-repo layout: the only byte-identical host → AGY copy is the
+ * capability manifest. The fast-shell modules (`external-agy-fast.mjs`,
+ * `fast-mcp-entry.mjs`, `fast-session-start.mjs`, `vendor/agy-fast/*`) and
+ * `economy-core.mjs` are AGY-only files, so they are not host mirrors.
+ *
  * NOTE: `dsh-plugin/lib/sparse-response.mjs` and
  * `agy-plugin/bin/lib/sparse-response.mjs` currently differ in comments/content
  * (the AGY copy is the pre-unification wording). Add sparse-response.mjs here only

@@ -1650,7 +1650,7 @@ test('hooks.json registers dsh-agy-bridge-wait-continue PostToolUse with timeout
   const entry = group.PostToolUse[0];
   assert.equal(
     entry.matcher,
-    'call_mcp_tool|mcp_+(?:(?:dsh-agy-bridge|dsh-bridge)_dsh|dsh)[_:].*',
+    '^(?:call_mcp_tool|(?:mcp_+(?:(?:dsh-agy-bridge|dsh-bridge)_dsh|dsh)[_:/]+)?(?:dsh_wait|dsh_create_session))$',
   );
   assert.ok(Array.isArray(entry.hooks) && entry.hooks.length === 1);
   assert.equal(entry.hooks[0].type, 'command');
@@ -1659,9 +1659,15 @@ test('hooks.json registers dsh-agy-bridge-wait-continue PostToolUse with timeout
 
   const matcher = new RegExp(entry.matcher);
   assert.equal(matcher.test('call_mcp_tool'), true);
+  assert.equal(matcher.test('dsh_wait'), true);
+  assert.equal(matcher.test('dsh_create_session'), true);
   assert.equal(matcher.test('mcp_dsh-agy-bridge_dsh_dsh_wait'), true);
   assert.equal(matcher.test('mcp_dsh-bridge_dsh_dsh_wait'), true);
   assert.equal(matcher.test('mcp__dsh-agy-bridge_dsh__dsh_wait'), true);
   assert.equal(matcher.test('mcp_dsh_dsh_wait'), true);
+  assert.equal(matcher.test('mcp_dsh_dsh_create_session'), true);
   assert.equal(matcher.test('read_file'), false);
+  assert.equal(matcher.test('dsh_exec'), false);
+  assert.equal(matcher.test('dsh_send_message'), false);
+  assert.equal(matcher.test('mcp_other_dsh_wait'), false);
 });

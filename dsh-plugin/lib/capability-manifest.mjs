@@ -252,44 +252,6 @@ const BRIDGE_CONTROL_TOOL = {
   },
 };
 
-const CODEX_CONSULT_TOOL = {
-  name: 'codex_consult',
-  domain: 'consult',
-  description:
-    'Read-only consult to the Codex peer for design/architecture questions, code explanation, or a second opinion. Never writes files or executes commands.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      prompt: { type: 'string', description: 'Question or review instruction for the Codex peer.' },
-      context: { type: 'string', description: 'Optional extra context.' },
-      cwd: { type: 'string', description: 'Workspace directory to read from.' },
-      timeoutSec: { type: 'number' },
-      verbose: { type: 'boolean', default: false },
-    },
-    required: ['prompt'],
-    additionalProperties: false,
-  },
-};
-
-const CODEX_REVIEW_TOOL = {
-  name: 'codex_review',
-  domain: 'consult',
-  description:
-    'Read-only Codex peer review of code or changes. Never modifies files; returns review findings as text.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      prompt: { type: 'string', description: 'Review focus / instructions.' },
-      files: { type: 'array', items: { type: 'string' }, description: 'Optional file paths to focus on.' },
-      cwd: { type: 'string', description: 'Workspace directory to review.' },
-      timeoutSec: { type: 'number' },
-      verbose: { type: 'boolean', default: false },
-    },
-    required: ['prompt'],
-    additionalProperties: false,
-  },
-};
-
 const DUAL_RESIDENT_TOOLS = [
   BRIDGE_WAIT_TOOL,
   BRIDGE_INSPECT_TOOL,
@@ -298,14 +260,13 @@ const DUAL_RESIDENT_TOOLS = [
   BRIDGE_CONTROL_TOOL,
 ];
 
+// Dual repo only ships the AGY/DSH bridge tools: the tri profile keeps the same five tools.
 const TRI_RESIDENT_TOOLS = [
   BRIDGE_WAIT_TOOL,
   BRIDGE_INSPECT_TOOL,
   BRIDGE_SUBMIT_TOOL,
   BRIDGE_EXEC_TOOL,
   BRIDGE_CONTROL_TOOL,
-  CODEX_CONSULT_TOOL,
-  CODEX_REVIEW_TOOL,
 ];
 
 const ROUTE_DOMAINS = [
@@ -418,7 +379,7 @@ export function getResidentTools(profile = 'dual') {
   }));
 }
 
-/** 工具名 → 能力域（覆盖 5/7 常驻新工具与 13 个 legacy dsh_* 工具）；未知返回 null。 */
+/** 工具名 → 能力域（覆盖 5 个常驻新工具与 13 个 legacy dsh_* 工具）；未知返回 null。 */
 export function resolveToolDomain(toolName) {
   if (typeof toolName !== 'string' || !toolName.trim()) return null;
   return TOOL_DOMAIN_MAP.get(toolName.trim()) || null;

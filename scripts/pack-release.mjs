@@ -97,7 +97,7 @@ function readVersions(repoRoot) {
   const sources = [
     { rel: 'dsh-plugin/package.json', label: 'dsh-plugin/package.json', optional: false },
     { rel: 'agy-plugin/plugin.json', label: 'agy-plugin/plugin.json', optional: false },
-    { rel: 'package.json', label: 'package.json', optional: true },
+    { rel: 'package.json', label: 'package.json', optional: false },
   ];
   const versions = [];
   const problems = [];
