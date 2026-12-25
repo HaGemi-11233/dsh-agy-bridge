@@ -1,5 +1,26 @@
 # 变更日志
 
+## v0.4.1 — 2026-12-25
+
+dsh-agy-bridge 0.4.1 是跨平台 CI 兼容性补丁版本，在保持 v0.4.0 能力不变的前提下修复测试在不同平台与 Node.js 环境下的稳定性问题。
+
+### 修复
+
+- **LS 超时回退测试保活事件循环**：超时场景下用可清理的定时器维持事件循环，确保请求挂起时按预期触发超时并稳定完成，且不遗留定时器。
+- **隔离家目录夹具断言兼容符号链接**：比较前同时解析系统临时目录与夹具的真实路径，修复 macOS、Windows 等平台因临时目录符号链接导致的断言误报。
+
+### 兼容性
+
+- 产品版本统一为 `0.4.1`：根 `package.json`、`package-lock.json`、`dsh-plugin/package.json` 与 `agy-plugin/plugin.json`。
+- 内置 agy-fast 保持 `0.3.4`，本次未升级。
+- Node.js 最低要求保持 20。
+- 功能行为与 v0.4.0 一致，无破坏性变更。
+
+### 升级与校验
+
+- 运行 `node --test --test-isolation=none tests/version-migration.test.mjs` 校验版本声明与隔离家目录回归。
+- 运行 `node scripts/doctor.mjs --json` 检查环境、生产桥与内置 fast 薄壳健康状态。
+
 ## v0.4.0 — 2026-12-25
 
 dsh-agy-bridge 0.4.0 聚焦权限边界、执行安全与运行时可观测性，并补齐回归门禁。

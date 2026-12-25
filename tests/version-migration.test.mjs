@@ -1,5 +1,5 @@
 /**
- * v0.4.0 version migration and synthetic $HOME isolation regression.
+ * v0.4.1 version migration and synthetic $HOME isolation regression.
  *
  * Pure node:test + node:assert/strict, no child_process. All environment
  * probing uses tests/helpers/isolated-home.mjs; the real host home directory is
@@ -33,7 +33,7 @@ import {
 import { BUILTIN_AGY_FAST_VERSION } from '../agy-plugin/bin/lib/external-agy-fast.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const PRODUCT_VERSION = '0.4.0';
+const PRODUCT_VERSION = '0.4.1';
 const BUILTIN_AGY_FAST_VERSION_EXPECTED = '0.3.4';
 
 function realPathKey(value) {
@@ -50,7 +50,7 @@ function readJson(relPath) {
   return JSON.parse(readFileSync(path.join(REPO_ROOT, relPath), 'utf8'));
 }
 
-test('versions: product manifests and lockfile all declare 0.4.0', () => {
+test('versions: product manifests and lockfile all declare 0.4.1', () => {
   const rootPkg = readJson('package.json');
   const dshPkg = readJson('dsh-plugin/package.json');
   const agyPlugin = readJson('agy-plugin/plugin.json');
