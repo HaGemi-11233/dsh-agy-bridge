@@ -19,14 +19,16 @@ import {
 } from '../dsh-plugin/lib/progress-rules/index.mjs';
 import {
   DEFAULT_EVERY_STEPS,
+  DEFAULT_REMINDER as STATE_DEFAULT_REMINDER,
   DEFAULT_SECTION_NAME,
+  DEFAULT_SECTION_TEXT,
   createState,
   decideReminder,
   markInjected,
   normalizeConfig,
   observeAssistant,
 } from '../dsh-plugin/lib/progress-rules/state.mjs';
-import { findForbiddenProhibition } from '../dsh-plugin/lib/progress-rules/templates.mjs';
+import { DEFAULT_REMINDER, findForbiddenProhibition } from '../dsh-plugin/lib/progress-rules/templates.mjs';
 import { BridgeStore } from '../dsh-plugin/lib/bridge-store.mjs';
 import { createProgressSink } from '../dsh-plugin/lib/host-progress.mjs';
 
@@ -150,10 +152,15 @@ test('t31-1 默认挂载：注册 systemPrompt 段，并在连续 silentRun 后�
   }
   assert.deepEqual(perStepReminders, [0, 0, 1], `第 ${DEFAULT_EVERY_STEPS} 个静默步才提醒`);
 
+  assert.equal(STATE_DEFAULT_REMINDER, DEFAULT_REMINDER, 'state.mjs 与 templates.mjs 的 DEFAULT_REMINDER 必须逐字一致');
+  assert.match(DEFAULT_SECTION_TEXT, /可见回复正文/);
+  assert.match(DEFAULT_SECTION_TEXT, /思考链|thinking/);
   const reminder = decision.messages[0];
   assert.equal(reminder.role, 'user');
   assert.equal(reminder.source.kind, 'progress-rules');
   assert.match(reminder.content[0].text, /过程纪律提醒/);
+  assert.match(reminder.content[0].text, /可见正文/);
+  assert.match(reminder.content[0].text, /thinking|reasoning/);
 
   dispose();
   assert.equal(isProgressRulesActive(), false, 'dispose 必须清理全局激活标记');
