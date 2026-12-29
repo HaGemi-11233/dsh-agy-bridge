@@ -120,6 +120,9 @@ function toIntegerOrUndefined(value) {
 export function normalizeWorkspacePath(value) {
   let text = asText(value).trim();
   if (text === '') return '';
+  if (process.platform === 'win32' && /^[a-z]:[\\/]/i.test(text) && /~\d+(?:[.\\/]|$)/.test(text)) {
+    try { text = fs.realpathSync.native(text); } catch { /* virtual or unavailable */ }
+  }
   text = text.replace(/\\/g, '/');
   text = text.replace(/\/{2,}/g, '/');
   text = text.replace(/\/+$/, '');
@@ -868,13 +871,18 @@ function policyGate(candidate, policy, sessionId, claimed) {
   // Every-Root: pass every discovered root plus the completeness flag so the
   // policy denies multi-root sessions whose other root is out of scope and
   // rejects metadataComplete=false outright.
+  // A host registration can be the long spelling of a transcript's 8.3
+  // Windows path. Use the same native comparison as workspaceVerdict.
+  const expandAlias = root => typeof root === 'string' && process.platform === 'win32' &&
+    /^[a-z]:[\\/]/i.test(root) && /~\d+(?:[.\\/]|$)/.test(root)
+    ? normalizeWorkspacePath(root) : root;
   const verdict = isSessionAllowed(
     {
-      workspaceRoot: candidate.workspaceRoot,
-      workspaceRoots: candidate.workspaceRoots,
+      workspaceRoot: expandAlias(candidate.workspaceRoot),
+      workspaceRoots: candidate.workspaceRoots?.map(expandAlias),
       metadataComplete: candidate.metadataComplete,
     },
-    policy,
+    { ...policy, effectiveRoots: policy.effectiveRoots?.map(expandAlias) },
   );
   if (verdict.allowed === true) return null;
 

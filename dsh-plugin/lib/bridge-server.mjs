@@ -2698,7 +2698,10 @@ export async function startBridgeServer(ctx, store, config = {}) {
     if (!result.ok || !trimStr(typeof hit === 'string' ? hit : hit?.id || hit?.workspaceId)) return false;
     const hostRoot = trimStr(hit?.path || hit?.workspaceRoot || hit?.root) || dir;
     if (!isAbsolute(hostRoot) || !matchWorkspaceRoot(raw, [hostRoot], options).ok) return false;
-    roots.push(dir);
+    // The policy compares lexical paths. Keep a verified Windows short
+    // name in the same spelling as the request and indexed entries.
+    const shortName = process.platform === 'win32' && /~\d+(?:[.\\/]|$)/.test(raw);
+    roots.push(shortName ? raw : dir);
     return true;
   }
 
