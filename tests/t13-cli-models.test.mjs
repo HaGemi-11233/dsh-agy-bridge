@@ -10,6 +10,16 @@ import {
 // 用 node.exe 冒充 agy：`node models` 会快速以非 0 退出，正好模拟「探测失败」。
 const FAKE_BIN = process.execPath;
 
+async function waitForModelCache() {
+  const deadline = Date.now() + 8_000;
+  do {
+    const result = await probeCliModelsAsync(FAKE_BIN, { timeoutMs: 5_000 });
+    if (!result.refreshing) return result;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  } while (Date.now() < deadline);
+  assert.fail('后台模型探测未在限定时间内写入缓存');
+}
+
 test('probeCliModels: 失败结果受 TTL 约束，不再永久缓存', () => {
   clearCliModelsCache();
   const first = probeCliModels(FAKE_BIN, { timeoutMs: 5_000, ttlMs: 60_000 });
@@ -30,8 +40,7 @@ test('probeCliModelsAsync: 无缓存先返回 refreshing，后台刷新后落地
   assert.equal(first.refreshing, true, '首次调用不得阻塞等待子进程');
   assert.equal(first.stale, true);
 
-  await new Promise((resolve) => setTimeout(resolve, 600));
-  const second = await probeCliModelsAsync(FAKE_BIN, { timeoutMs: 5_000 });
+  const second = await waitForModelCache();
   assert.equal(second.refreshing, undefined, '后台刷新完成后应返回真实缓存');
   assert.ok(second.probedAt > 0);
   assert.ok(second.error, '本次刷新应记录失败原因（node 不认识 models 子命令）');
@@ -40,8 +49,7 @@ test('probeCliModelsAsync: 无缓存先返回 refreshing，后台刷新后落地
 test('probeCliModelsAsync: 有缓存且 TTL 内不重复起进程', async () => {
   clearCliModelsCache();
   await probeCliModelsAsync(FAKE_BIN, { timeoutMs: 5_000 });
-  await new Promise((resolve) => setTimeout(resolve, 600));
-  const cached = await probeCliModelsAsync(FAKE_BIN, { timeoutMs: 5_000 });
+  const cached = await waitForModelCache();
   const again = await probeCliModelsAsync(FAKE_BIN, { timeoutMs: 5_000 });
   assert.equal(again.probedAt, cached.probedAt, 'TTL 内应直接返回同一缓存');
   assert.equal(again.stale, false);

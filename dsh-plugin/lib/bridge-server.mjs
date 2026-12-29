@@ -1,6 +1,6 @@
 import { computeEffectiveWaitBudget, normalizeWaitOutcome, runOrdered, waitStatus } from './wait-contract.mjs';
 // B4：会话引用（/bridge/quote）与共享 JobRuntime（生命周期挂载）——只连 dsh / agy 两端。
-import { quoteSessionDialogue } from './session-resolver.mjs';
+import { quoteSessionDialogue, resolveSession } from './session-resolver.mjs';
 // 回包稀疏化复用工具侧同一份实现（内核 sparse 模块优先、本地同规则兜底）：
 // 让「HTTP 对话路由」与「DSH 工具出口」的稀疏规则永远只有一处定义。
 import { loadSparseApi } from './dsh-tools.mjs';
@@ -9,7 +9,7 @@ import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runViaCli } from './agy-driver.mjs';
 import { formatExecResult, runDelegatedExec } from './exec-delegate.mjs';
@@ -32,11 +32,15 @@ import {
   POLICY_CODES as WORKSPACE_POLICY_CODES,
   POLICY_SCOPES as WORKSPACE_POLICY_SCOPES,
   WorkspacePolicy,
+  isPathWithinRoot,
+  matchWorkspaceRoot,
+  resolveCanonicalPath,
   resolveSessionIdReference,
 } from './workspace-policy.mjs';
 import {
   CapabilityHealthRegistry,
   buildBridgeHealth,
+  withTimeoutProbe,
 } from './capability-health.mjs';
 import { detectZstdCapability } from './zstd-decoder.mjs';
 
@@ -562,6 +566,7 @@ function listWorkspaceRecords(workspaceRegistry) {
     if (workspaceRegistry && typeof workspaceRegistry.list === 'function') {
       const list = workspaceRegistry.list();
       if (Array.isArray(list)) return list;
+      if (typeof list?.then === 'function') void Promise.resolve(list).catch(() => {});
     }
   } catch {
     /* ignore */
@@ -1863,7 +1868,7 @@ const QUOTE_ERROR_HTTP = Object.freeze({
  * @param {Record<string, any>} body
  * @returns {Promise<Record<string, any>>} 带 httpStatus 的响应体
  */
-async function handleQuoteRequest(body) {
+async function handleQuoteRequest(body, policy) {
   const input = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
   const requestedProvider =
     typeof input.provider === 'string' ? input.provider.trim().toLowerCase() : '';
@@ -1883,7 +1888,7 @@ async function handleQuoteRequest(body) {
 
   let out;
   try {
-    out = await quoteSessionDialogue({
+    const request = {
       sessionId,
       ...(requestedProvider && requestedProvider !== 'auto' ? { provider: requestedProvider } : {}),
       ...(typeof input.view === 'string' && input.view.trim() ? { view: input.view.trim() } : {}),
@@ -1895,7 +1900,30 @@ async function handleQuoteRequest(body) {
       ...(typeof input.workspaceRoot === 'string' && input.workspaceRoot.trim()
         ? { workspaceRoot: input.workspaceRoot.trim() }
         : {}),
-    });
+    };
+    if (policy) {
+      // Empty legacy allowedWorkspaces is unrestricted. Keep caller constraints
+      // separate from the host roots so neither can expand the other.
+      request.scope = 'allowed';
+      request.registeredRoots = await policy.registeredWorkspaceRoots();
+    }
+    out = await quoteSessionDialogue(request);
+    if (policy && out?.code === 'WORKSPACE_SCOPE_DENIED' && policy.canLookup) {
+      const descriptor = await resolveSession({ sessionId, provider: request.provider });
+      if (descriptor.ok && (descriptor.metadataComplete === true ||
+          (descriptor.provider === 'dsh' && descriptor.metadataComplete === undefined))) {
+        const roots = descriptor.workspaceRoots?.length ? descriptor.workspaceRoots : [descriptor.workspaceRoot];
+        const before = request.registeredRoots.length;
+        let covered = true;
+        for (const root of roots) {
+          if (!await policy.includeHostDialogueRoot(root, request.registeredRoots)) {
+            covered = false;
+            break;
+          }
+        }
+        if (covered && request.registeredRoots.length > before) out = await quoteSessionDialogue(request);
+      }
+    }
   } catch (error) {
     return {
       ok: false,
@@ -2554,9 +2582,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     for (const root of Array.isArray(config.execRoots) ? config.execRoots : []) addExec(root);
     try {
       const workspaceRegistry = getService(ctx, 'workspaceRegistry');
-      if (workspaceRegistry && typeof workspaceRegistry.list === 'function') {
-        for (const record of workspaceRegistry.list()) addExec(record?.path);
-      }
+      for (const record of listWorkspaceRecords(workspaceRegistry)) addExec(record?.path);
     } catch {
       /* 注册表不可用时不贡献根，绝不因此让对话路由失败 */
     }
@@ -2626,9 +2652,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
    * 服务端权威工作区清单（对话库 workspace policy 的输入）。
    * HTTP 调用方只能用自己的 `callerRoots` 进一步收窄，永远不能扩权。
    *
-   * @returns {string[]}
+   * @returns {Promise<string[]>}
    */
-  function registeredWorkspaceRoots() {
+  async function registeredWorkspaceRoots() {
     const roots = [];
     const seen = new Set();
     const push = (root) => {
@@ -2640,16 +2666,40 @@ export async function startBridgeServer(ctx, store, config = {}) {
       roots.push(value);
     };
     for (const root of Array.isArray(config.allowedWorkspaces) ? config.allowedWorkspaces : []) push(root);
+    for (const root of Array.isArray(config.execRoots) ? config.execRoots : []) push(root);
+    for (const root of Array.isArray(config.dialogueRoots) ? config.dialogueRoots : []) push(root);
     push(dialogueArchiveRoot);
-    try {
-      const workspaceRegistry = getService(ctx, 'workspaceRegistry');
-      if (workspaceRegistry && typeof workspaceRegistry.list === 'function') {
-        for (const record of workspaceRegistry.list()) push(record?.path);
+    const registry = getService(ctx, 'workspaceRegistry');
+    if (typeof registry?.list === 'function') {
+      const result = await withTimeoutProbe(() => registry.list(), 1500);
+      if (result.ok && Array.isArray(result.value)) {
+        for (const record of result.value) push(record?.path);
       }
-    } catch {
-      /* 注册表不可用时不贡献根，绝不因此让对话路由失败 */
     }
     return roots;
+  }
+
+  // Resolve only the directory being requested. Never register it, cache it
+  // in WorkspacePolicy, or implicitly grant access to a parent workspace.
+  async function includeHostDialogueRoot(requested, roots) {
+    const raw = trimStr(requested);
+    if (!isAbsolute(raw)) return false;
+    if (roots.some(root => isPathWithinRoot(raw, root))) return true;
+    const registry = getService(ctx, 'workspaceRegistry');
+    if (typeof registry?.resolveByPath !== 'function') return false;
+    const target = resolveCanonicalPath(raw);
+    if (!target.ok || !target.isDirectory) return false;
+    const dir = target.canonicalPath;
+    if (dir === parse(dir).root || normalizePathKey(dir) === normalizePathKey(homedir())) return false;
+    const options = { permission: 'dialogue', deniedRoots: workspacePolicy.listDeniedRoots() };
+    if (!matchWorkspaceRoot(raw, [dir], options).ok) return false;
+    const result = await withTimeoutProbe(() => registry.resolveByPath(dir), 1500);
+    const hit = result.value;
+    if (!result.ok || !trimStr(typeof hit === 'string' ? hit : hit?.id || hit?.workspaceId)) return false;
+    const hostRoot = trimStr(hit?.path || hit?.workspaceRoot || hit?.root) || dir;
+    if (!isAbsolute(hostRoot) || !matchWorkspaceRoot(raw, [hostRoot], options).ok) return false;
+    roots.push(dir);
+    return true;
   }
 
   /** 当前持久执行根（只读路由按 R1-C 契约作为 execRoots 传入；绝不含租约或对话根）。 */
@@ -6069,15 +6119,18 @@ export async function startBridgeServer(ctx, store, config = {}) {
    * @param {Record<string, unknown>} params
    * @returns {Record<string, unknown>}
    */
-  function dialoguePolicyOptions(params) {
+  async function dialoguePolicyOptions(params) {
     /** @type {Record<string, unknown>} */
-    const options = { registeredRoots: registeredWorkspaceRoots(), env: process.env };
+    const options = { registeredRoots: await registeredWorkspaceRoots(), env: process.env };
     const scope = dialogueText(params.scope);
     const currentWorkspace = dialogueText(params.currentWorkspace);
     const callerRoots = dialogueList(params.callerRoots);
     if (scope !== undefined) options.scope = scope;
     else if (currentWorkspace === undefined) options.scope = 'allowed';
-    if (currentWorkspace !== undefined) options.currentWorkspace = currentWorkspace;
+    if (currentWorkspace !== undefined) {
+      options.currentWorkspace = currentWorkspace;
+      await includeHostDialogueRoot(currentWorkspace, options.registeredRoots);
+    }
     if (callerRoots !== undefined) options.callerRoots = callerRoots;
     return options;
   }
@@ -6138,7 +6191,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
   async function handleDialogueList(params) {
     await ensureDialogueLibrary();
     if (!dialogueLibrary) return dialogueUnavailable('list');
-    const request = dialoguePolicyOptions(params);
+    const request = await dialoguePolicyOptions(params);
     putDialogueFilter(request, 'providers', dialogueList(params.providers));
     putDialogueFilter(request, 'status', dialogueList(params.status));
     putDialogueFilter(request, 'searchableOnly', dialogueBoolean(params.searchableOnly));
@@ -6164,7 +6217,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
   async function handleDialogueSearch(params) {
     await ensureDialogueLibrary();
     if (!dialogueLibrary) return dialogueUnavailable('search');
-    const request = dialoguePolicyOptions(params);
+    const request = await dialoguePolicyOptions(params);
     putDialogueFilter(request, 'query', dialogueText(params.query));
     putDialogueFilter(request, 'providers', dialogueList(params.providers));
     putDialogueFilter(request, 'sessionIds', dialogueList(params.sessionIds));
@@ -6197,7 +6250,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
     let libraryStatus;
     try {
-      libraryStatus = await dialogueLibrary.status(dialoguePolicyOptions(params));
+      libraryStatus = await dialogueLibrary.status(await dialoguePolicyOptions(params));
     } catch (error) {
       return dialogueFailure('status', error);
     }
@@ -6284,7 +6337,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     // Wave 3：轻量索引摘要（只读）。库未就绪时保持 null，绝不因为摘要失败而让路由失败。
     let hostSessionsSummary = null;
     if (dialogueLibrary && typeof dialogueLibrary.getHostSessionsSummary === 'function') {
-      const registeredRoots = registeredWorkspaceRoots();
+      const registeredRoots = await registeredWorkspaceRoots();
       /** @type {Record<string, unknown>} */
       const summaryParams = {
         scope: dialogueText(params.scope) || 'current',
@@ -6292,7 +6345,10 @@ export async function startBridgeServer(ctx, store, config = {}) {
         env: process.env,
       };
       const summaryWorkspace = dialogueText(params.currentWorkspace) || workspaceRoot || registeredRoots[0] || '';
-      if (summaryWorkspace !== '') summaryParams.currentWorkspace = summaryWorkspace;
+      if (summaryWorkspace !== '') {
+        summaryParams.currentWorkspace = summaryWorkspace;
+        await includeHostDialogueRoot(summaryWorkspace, registeredRoots);
+      }
       try {
         hostSessionsSummary = await dialogueLibrary.getHostSessionsSummary(summaryParams);
       } catch (error) {
@@ -6700,7 +6756,11 @@ export async function startBridgeServer(ctx, store, config = {}) {
             quoteBody = sanitized;
           }
         }
-        const out = await handleQuoteRequest(quoteBody);
+        const out = await handleQuoteRequest(quoteBody, dialogueGrant ? null : {
+          registeredWorkspaceRoots,
+          includeHostDialogueRoot,
+          canLookup: typeof getService(ctx, 'workspaceRegistry')?.resolveByPath === 'function',
+        });
         if (dialogueGrant) {
           out.dialogueGrant = {
             grantId: dialogueGrant.grantId,

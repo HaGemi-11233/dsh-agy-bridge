@@ -27,6 +27,7 @@ import {
   DEFAULT_EVIDENCE_MAX_CHARS,
   DEFAULT_SLICE_MAX_CHARS,
   exportDialogue,
+  workspaceSummaryKey,
   extractEvidenceForTurn,
   readDialogueSlice,
   resolveArchiveRoot,
@@ -903,6 +904,9 @@ function policyGate(candidate, policy, sessionId, claimed) {
  *
  * @param {SessionCandidate} candidate @param {string[]} allowed @param {string} claimed */
 function workspaceVerdict(candidate, allowed, claimed) {
+  if (candidate.workspaceScanIncomplete && (allowed.length > 0 || claimed !== '')) {
+    return { allowed: false, reason: 'NOT_IN_ALLOWED' };
+  }
   const roots = Array.isArray(candidate.workspaceRoots) && candidate.workspaceRoots.length > 0
     ? candidate.workspaceRoots.map((root) => asText(root).trim()).filter((root) => root !== '')
     : asText(candidate.workspaceRoot).trim() === ''
@@ -1540,7 +1544,15 @@ async function describeCandidateAsync(context, provider, sessionId, opts) {
     { workspaceRoot },
   ]);
   if (workspaceRoot === '' && workspaceRoots.length > 0) workspaceRoot = workspaceRoots[0];
-  const metadataComplete = resolveMetadataComplete([descriptor, manifest, storeSession]);
+  // A truncated peek cannot authorize a quote. Reuse a trusted full scan
+  // only for the identical file set and keep the union of all known roots.
+  const partialAgy = provider === 'agy' && descriptor?.metadataComplete === false;
+  const scanned = partialAgy && manifest?.metadataComplete === true &&
+    (manifest.workspaceSummaryKey ?? null) === workspaceSummaryKey(descriptor.hostWorkspaceSummary) &&
+    !!descriptor.sourceFingerprint && manifest.workspaceScanFingerprint === descriptor.sourceFingerprint &&
+    manifest.sourceFingerprint === descriptor.sourceFingerprint;
+  const metadataComplete = partialAgy ? Boolean(scanned)
+    : resolveMetadataComplete([descriptor, manifest, storeSession]);
 
   const descriptorFormat = asText(descriptor && descriptor.sourceFormat);
   const sourceFormat = descriptorFormat || (primary === '' ? undefined : detectSourceFormat(primary));
@@ -1549,6 +1561,7 @@ async function describeCandidateAsync(context, provider, sessionId, opts) {
     provider,
     sessionId,
     source: storeSession !== null ? 'store' : primary !== '' ? 'live' : 'archive',
+    workspaceScanIncomplete: provider === 'agy' && metadataComplete === false,
     sourcePath: primary === '' ? null : primary,
     archived,
     workspaceRoot: workspaceRoot === '' ? null : workspaceRoot,

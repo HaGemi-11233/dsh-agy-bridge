@@ -658,9 +658,13 @@ async function checkBridge(checks, ctx) {
     return;
   }
   const info = read.value || {};
-  const host = info.host || '127.0.0.1';
+  const host = doctorText(info.host) || '127.0.0.1';
   const port = Number(info.port);
-  if (!Number.isInteger(port) || port <= 0) {
+  if (!isLoopbackHostname(host)) {
+    checks.push({ id: 'bridge', label: 'Bridge', status: 'fail', detail: '拒绝向非回环地址发送桥接凭据' });
+    return;
+  }
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     checks.push({
       id: 'bridge',
       label: 'Bridge',
@@ -671,15 +675,23 @@ async function checkBridge(checks, ctx) {
     return;
   }
 
-  const result = await httpGetJson(
-    `http://${host}:${port}/bridge/stats`,
-    { 'x-bridge-secret': String(info.secret || '') },
-    2000,
-  );
+  const origin = `http://${host === '::1' ? '[::1]' : host}:${port}`;
+  const readSecret = doctorText(info.secrets?.read) || doctorText(info.readSecret) || doctorText(info.secret);
+  const headers = { 'x-bridge-secret': readSecret };
+  const result = await httpGetJson(`${origin}/bridge/stats`, headers, 2000);
 
   if (result.status === 200 && result.json && result.json.ok) {
     ctx.online = true;
     ctx.stats = result.json;
+    // The dual host serves live capabilities. A shared bridge-health.json may belong to another host.
+    const response = await httpGetJson(`${origin}/bridge/health`, headers, 2000);
+    const health = response.json?.health;
+    if (response.status === 200 && response.json?.service === 'dsh-agy-bridge' &&
+        health?.authenticated === true && health.reachable === true &&
+        doctorText(info.instanceId) && health.bootId === info.instanceId &&
+        Number.isFinite(health.expiresAt) && health.expiresAt > 0) {
+      ctx.health = health;
+    }
     checks.push({
       id: 'bridge',
       label: 'Bridge',
@@ -1440,16 +1452,18 @@ function doctorAggregateHealthStatus(statuses) {
 }
 
 /**
- * Build the L0/L1/L2 capability health matrix from bridge-health.json.
+ * Build the L0/L1/L2 capability health matrix from the running bridge or a standalone snapshot.
  * Never throws on missing/corrupt/expired snapshots; returns a deterministic
  * offline/unknown/stale matrix with recoverable reasons instead.
  *
  * @param {object} [options] healthFile/now/env/dshHome/healthFile:false
+ * @param {object} [bridge] Result of the current doctor handshake, omitted for file-only inspection.
  */
-export function buildCapabilityHealthMatrix(options = {}) {
+export function buildCapabilityHealthMatrix(options = {}, bridge) {
   const opts = options && typeof options === 'object' ? options : {};
   const now = Number.isFinite(Number(opts.now)) ? Number(opts.now) : Date.now();
-  const file = doctorResolveHealthFile(opts);
+  const live = opts.healthFile !== false && bridge?.health;
+  const file = bridge ? '' : doctorResolveHealthFile(opts);
   let overallStatus = 'offline';
   let overallReason = '';
   let fixHint = '';
@@ -1462,18 +1476,24 @@ export function buildCapabilityHealthMatrix(options = {}) {
   /** @type {Record<string, object>} */
   const entries = {};
 
-  if (file === '') {
+  if (opts.healthFile === false) {
     overallStatus = 'unknown';
     overallReason = 'bridge-health.json 路径被禁用，无法读取健康快照';
     fixHint = `移除 healthFile:false 或设置 ${HEALTH_FILE_ENV_NAME} 指向有效快照`;
+  } else if (bridge && !live) {
+    // Never substitute another product's snapshot for a failed handshake.
+    reachable = bridge.online === true;
+    overallStatus = reachable ? 'unknown' : 'offline';
+    overallReason = reachable ? '握手在线，未获取到当前实例的已认证健康快照' : '双端桥握手未成功，无法确认当前实例能力';
+    fixHint = reachable ? '检查 /bridge/health 和发现文件中的实例标识' : '检查双端桥启动状态及发现文件';
   } else {
-    exists = existsSync(file);
-    if (!exists) {
+    exists = !live && existsSync(file);
+    if (!live && !exists) {
       overallStatus = 'offline';
       overallReason = `未找到 bridge-health.json（${file}），桥接服务可能未启动或尚未写入健康快照`;
       fixHint = `启动 DSH / 桥接服务以生成 ${file}，或设置 ${HEALTH_FILE_ENV_NAME} 指向有效快照`;
     } else {
-      const read = doctorReadJsonObject(file);
+      const read = live ? { ok: true, value: live } : doctorReadJsonObject(file);
       valid = read.ok;
       if (!valid) {
         overallStatus = 'unknown';
@@ -1496,8 +1516,13 @@ export function buildCapabilityHealthMatrix(options = {}) {
         if (explicitlyStale || now > expiresAt) {
           overallStatus = 'stale';
           const iso = expiresAt > 0 ? new Date(expiresAt).toISOString() : '未知';
-          overallReason = `bridge-health.json 已过期（expiresAt=${iso}，当前=${new Date(now).toISOString()}），快照不再可信`;
-          fixHint = '重启 DSH 或等待桥接服务刷新 bridge-health.json（确认刷新定时器运行）';
+          overallReason = `${live ? '/bridge/health' : 'bridge-health.json'} 已过期（expiresAt=${iso}，当前=${new Date(now).toISOString()}），快照不再可信`;
+          fixHint = live ? '重新运行 doctor 获取实时健康快照' : '重启 DSH 或等待桥接服务刷新 bridge-health.json（确认刷新定时器运行）';
+        } else if (snapshot.reachable === false) {
+          reachable = false;
+          overallStatus = 'offline';
+          overallReason = '桥接服务不可达，无法确认当前实例能力';
+          fixHint = '启动 DSH 后重新运行 doctor';
         } else {
           fresh = true;
           const capabilityMap = doctorCollectHealthCapabilities(
@@ -1524,7 +1549,7 @@ export function buildCapabilityHealthMatrix(options = {}) {
                   recoverable: true,
                   snapshotStatus: '',
                   reason: `健康快照未报告 ${tier}.${name} 能力`,
-                  fixHint: `重启桥接服务以重新汇总 ${name} 能力，并检查 ${file}`,
+                  fixHint: `重启桥接服务以重新汇总 ${name} 能力，并检查 ${live ? '/bridge/health' : file}`,
                 };
                 continue;
               }
@@ -1628,6 +1653,7 @@ export function buildCapabilityHealthMatrix(options = {}) {
   return {
     status: aggregateStatus,
     ok: aggregateStatus === 'ok',
+    source: bridge ? 'live' : 'file',
     file,
     exists,
     valid,
@@ -1696,7 +1722,7 @@ export async function runDoctor(options = {}) {
   }
   let healthMatrix;
   try {
-    healthMatrix = buildCapabilityHealthMatrix(opts);
+    healthMatrix = buildCapabilityHealthMatrix(opts, ctx);
   } catch (error) {
     healthMatrix = {
       status: 'unknown',

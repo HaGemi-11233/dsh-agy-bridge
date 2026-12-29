@@ -18,11 +18,14 @@ import {
   runDoctor,
 } from '../scripts/doctor.mjs';
 import { listAgyAutoAllowTools } from '../dsh-plugin/lib/tool-catalog.mjs';
+import { startBridgeServer } from '../dsh-plugin/lib/bridge-server.mjs';
+import { BridgeStore } from '../dsh-plugin/lib/bridge-store.mjs';
 
 const ENV_KEYS = [
   'DSH_BRIDGE_AGY_HOME',
   'DSH_BRIDGE_DSH_HOME',
   'DSH_BRIDGE_HEALTH_FILE',
+  'DSH_AGY_BRIDGE_FILE',
   'DSH_BRIDGE_HOME',
   'HOME',
   'USERPROFILE',
@@ -50,6 +53,7 @@ function createIsolatedEnv(t, prefix = 'p2c-doctor-dual-') {
   process.env.DSH_BRIDGE_AGY_HOME = agyHome;
   process.env.DSH_BRIDGE_DSH_HOME = dshHome;
   process.env.DSH_BRIDGE_HEALTH_FILE = healthFile;
+  delete process.env.DSH_AGY_BRIDGE_FILE;
   process.env.HOME = home;
   process.env.USERPROFILE = home;
   delete process.env.DSH_BRIDGE_HOME;
@@ -284,4 +288,53 @@ test('buildCapabilityHealthMatrix 覆盖缺失/损坏/过期/新鲜降级/全就
   assert.equal(matrix.coreHealthy, true);
   assert.equal(matrix.summary.ok, 13);
   assert.deepEqual(Object.keys(matrix.tiers), ['L0', 'L1', 'L2']);
+});
+
+test('doctor uses authenticated dual-host capabilities without a health file and rejects other instances', async (t) => {
+  const env = createIsolatedEnv(t);
+  t.mock.method(console, 'log', () => {});
+  const discoveryFile = path.join(env.dshHome, 'dsh-agy-bridge.json');
+  const server = await startBridgeServer({}, new BridgeStore(), {
+    host: '127.0.0.1', port: 0, discoveryFile, reconcileJobs: false,
+  });
+  try {
+    const discovery = JSON.parse(fs.readFileSync(discoveryFile, 'utf8'));
+    delete discovery.secret;
+    writeJson(discoveryFile, discovery);
+    const live = await runDoctor();
+    assert.equal(live.checks.find(c => c.id === 'bridge').status, 'ok');
+    assert.equal(live.healthMatrix.source, 'live');
+    assert.equal(live.healthMatrix.L0.status, 'ok');
+    assert.equal(live.healthMatrix.L1.Session.status, 'degraded', 'test host has no session controller');
+    assert.equal(live.healthMatrix.reachable, true);
+    assert.equal(fs.existsSync(env.healthFile), false, 'doctor must not write a shared snapshot');
+
+    writeJson(env.healthFile, { reachable: true, expiresAt: Date.now() + 60_000, capabilities: readyCapabilities() });
+    writeJson(discoveryFile, { ...discovery, instanceId: 'other-host' });
+    const mismatch = await runDoctor();
+    assert.equal(mismatch.healthMatrix.status, 'unknown');
+    assert.equal(mismatch.healthMatrix.file, '');
+    assert.equal(mismatch.healthMatrix.coreHealthy, false);
+    writeJson(discoveryFile, { ...discovery, host: 'remote.invalid' });
+    const remote = await runDoctor();
+    assert.equal(remote.checks.find(c => c.id === 'bridge').status, 'fail');
+    assert.equal(remote.healthMatrix.status, 'offline');
+    writeJson(discoveryFile, discovery);
+  } finally {
+    await server.close();
+  }
+  const offline = await runDoctor();
+  assert.equal(offline.healthMatrix.status, 'offline', 'a fresh file cannot revive a stopped host');
+  assert.equal(offline.healthMatrix.file, '');
+  assert.equal(offline.healthMatrix.exists, false);
+  assert.equal(offline.healthMatrix.reachable, false);
+});
+
+test('doctor rejects expired live health and unreachable file snapshots even when all capabilities look ready', t => {
+  const env = createIsolatedEnv(t);
+  const now = Date.now();
+  const health = { reachable: true, authenticated: true, expiresAt: now - 1, capabilities: readyCapabilities() };
+  assert.equal(buildCapabilityHealthMatrix({ now }, { online: true, health }).status, 'stale');
+  writeJson(env.healthFile, { ...health, reachable: false, expiresAt: now + 10_000 });
+  assert.equal(buildCapabilityHealthMatrix({ now }).status, 'offline');
 });

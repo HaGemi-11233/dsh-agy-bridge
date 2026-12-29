@@ -152,7 +152,7 @@ function agyTranscriptText() {
       type: 'USER_INPUT',
       content: `<USER_REQUEST>${AGY_BODIES[0]}</USER_REQUEST>\n<ADDITIONAL_METADATA>{"cwd":"${AGY_WORKSPACE}"}</ADDITIONAL_METADATA>`,
     },
-    { step_index: 1, source: 'SYSTEM_MESSAGE', type: 'SYSTEM_MESSAGE', content: '你是 AGY 系统提示，不应导出' },
+    { step_index: 1, source: 'SYSTEM_MESSAGE', type: 'SYSTEM_MESSAGE', cwd: AGY_WORKSPACE, content: '你是 AGY 系统提示，不应导出' },
     {
       step_index: 2,
       source: 'MODEL',
@@ -268,6 +268,7 @@ async function startHarness({ ctx, label = 'bridge', config = {} } = {}) {
     discoveryFile: path.join(dir, 'bridge.json'),
     runsDir: path.join(dir, 'runs'),
     jobsRoot: path.join(dir, 'jobs'),
+    allowedWorkspaces: [AGY_WORKSPACE, DSH_WORKSPACE],
     // 毫秒级单测口径：轮询与 stall 探针全部压到 10ms 量级。
     waitPollMs: 10,
     stallSeqPollMs: 10,
@@ -394,7 +395,7 @@ test('quote: AGY transcript 的 dialogue 视图按 fromTurn/toTurn 切片并透�
 
 /** 11 轮长会话（正文 ~14KB）：默认 12_000 预算必然截断，用来验证续读坐标。 */
 function longAgyTranscriptText() {
-  const records = [];
+  const records = [{ source: 'SYSTEM_MESSAGE', type: 'SYSTEM_MESSAGE', cwd: AGY_WORKSPACE }];
   let step = 0;
   for (let turn = 1; turn <= 11; turn += 1) {
     const body = `续读#${turn} ` + `轮次内容${turn}。`.repeat(200);
@@ -634,6 +635,56 @@ test('quote: 同 ID 双宿主 409 AMBIGUOUS_SESSION_ID + candidates；显式 pro
 /* ------------------------------------------------------------------ *
  * 5. P0-C：工作区越界
  * ------------------------------------------------------------------ */
+
+test('cold dialogue reads consult only the host registry and keep every session root scoped', async () => {
+  const roots = makeQuoteRoots('cold-registry');
+  const first = path.join(roots.base, 'first');
+  const other = path.join(roots.base, 'other');
+  for (const dir of [first, other]) fs.mkdirSync(dir);
+  const trusted = fs.realpathSync.native(first);
+  const second = fs.realpathSync.native(other);
+  const system = cwd => ({ type: 'SYSTEM_MESSAGE', source: 'SYSTEM_MESSAGE', cwd });
+  const user = { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>hello</USER_REQUEST>' };
+  writeAgyTranscript(roots, 'one', jsonl([system(trusted), user]));
+  writeAgyTranscript(roots, 'multi', jsonl([system(trusted), user, system(second)]));
+  let mode = 'lookup';
+  let writes = 0;
+  const registry = {
+    async list() { return mode === 'list' ? [{ id: 'one', path: trusted }] : []; },
+    async resolveByPath(dir) {
+      return mode === 'lookup' && dir === trusted ? { id: 'one', path: trusted } : null;
+    },
+    create() { writes++; },
+  };
+  await withQuoteEnv(roots, async () => {
+    const h = await startHarness({
+      ctx: { workspaceRegistry: registry },
+      config: { allowedWorkspaces: [], dialogueArchiveRoot: roots.archiveRoot },
+    });
+    const lookup = async (action, cwd) => {
+      const query = new URLSearchParams({ currentWorkspace: cwd, query: 'hello', verbose: 'true' });
+      const response = await fetch(`${h.base}/bridge/dialogue-library/${action}?${query}`, { headers: h.headers });
+      assert.equal(response.status, 200);
+      return (await response.json()).policy;
+    };
+    for (const action of ['list', 'search', 'status']) {
+      assert.equal((await lookup(action, trusted)).denied, false, action);
+      assert.equal((await lookup(action, second)).denied, true, action);
+    }
+    const quote = (sessionId, extra) => h.post('/bridge/quote', { provider: 'agy', sessionId, ...extra });
+    assert.equal((await quote('one')).status, 200);
+    assert.equal((await quote('multi', { allowedWorkspaces: [trusted, second] })).status, 403);
+    assert.equal((await quote('one', { allowedWorkspaces: [second] })).status, 403);
+    assert.equal((await quote('one', { callerSessionId: 'no-intent-grant' })).status, 403);
+    mode = 'list';
+    assert.equal((await lookup('list', trusted)).denied, false);
+    assert.equal((await quote('one')).status, 200);
+    mode = 'removed';
+    assert.equal((await lookup('list', trusted)).denied, true);
+    assert.equal((await quote('one', { allowedWorkspaces: [trusted] })).status, 403);
+    assert.equal(writes, 0);
+  });
+});
 
 test('quote: 会话工作区不在 allowedWorkspaces 内时 403 WORKSPACE_SCOPE_DENIED', async () => {
   const roots = makeQuoteRoots('quote-scope');
