@@ -25,9 +25,16 @@ import {
   resolveProgressRulesConfig,
   shouldMountProgressRules,
 } from './lib/progress-rules/index.mjs';
+import {
+  PLUGIN_SETTINGS_METADATA,
+  loadHostConfigSchema,
+  syncSettingsToFile,
+} from './lib/plugin-settings.mjs';
 
 export const name = '@local/dsh-agy-bridge';
 export const inject = [];
+export const Config = (await loadHostConfigSchema()) ?? undefined;
+export { PLUGIN_SETTINGS_METADATA };
 
 function sessionIdOf(context) {
   if (typeof context !== 'object' || context === null) return '';
@@ -41,6 +48,8 @@ function sessionIdOf(context) {
 
 export function apply(ctx, rawConfig = {}) {
   const config = rawConfig && typeof rawConfig === 'object' ? rawConfig : {};
+  // Sync cross-process settings (e.g. tokenUsageMode) so AGY hooks honor DSH config.
+  syncSettingsToFile({ config });
   const auditFile =
     config.auditFile === false
       ? ''

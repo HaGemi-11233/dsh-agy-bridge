@@ -36,6 +36,7 @@
 
 | 设置 | 默认值 | 可以怎么改 |
 | --- | --- | --- |
+| AGY 对话里的 Token 统计条 `tokenUsageMode` | `both`（全部显示） | 可选 `both`（单步 + 本轮汇总）/ `turn`（仅本轮汇总）/ `step`（仅单步）/ `off`（关闭）。DSH 变更后会同步写入 `~/.dsh/dsh-agy-bridge-settings.json` 供 AGY `PostInvocation` 钩子读取；若显式设置了 `DSH_BRIDGE_TOKEN_USAGE_MODE` 环境变量，则以环境变量优先 |
 | 本机连接 `host` / `port` | `127.0.0.1` / `47821` | 可指定端口，保留本机地址 |
 | 端口冲突时自动换端口 `portFallback` | 开 `true` | 设为 `false` 后，端口被占用会启动失败 |
 | 将桥收件箱加入 DSH 提示词 `injectPromptContext` | 开 `true` | 设为 `false` 后停用这项上下文注入 |
