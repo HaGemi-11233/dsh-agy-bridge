@@ -104,6 +104,8 @@ function makeHost() {
 
 async function startServer() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 't37-chunks-'));
+  const workspace = path.join(tmpDir, 'workspace');
+  fs.mkdirSync(workspace, { recursive: true });
   const host = makeHost();
   const store = new BridgeStore({ auditFile: path.join(tmpDir, 'audit.jsonl') });
   const srv = await startBridgeServer(host.ctx, store, {
@@ -121,9 +123,11 @@ async function startServer() {
     waitPollMs: 20,
     stallSeqPollMs: 20,
     minWaitTurnMs: 50,
+    allowedWorkspaces: [workspace],
   });
   return {
     tmpDir,
+    workspace,
     host,
     srv,
     base: `http://127.0.0.1:${srv.port}`,
@@ -289,6 +293,44 @@ test('t37-3 Wave 0 并发派发：返回 targets[] 且后续波次不提前创�
     }
     assert.equal(res.json.dispatched.length, 3);
     assert.ok(res.json.dispatched.every((item) => item.ok === true));
+  } finally {
+    await env.close();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 3b. 任一 chunk 越界：整波 403 且零创建零派发
+ * ------------------------------------------------------------------ */
+test('t37-3b 任一 chunk 越界时整波返回 403 且零创建零派发', async () => {
+  const env = await startServer();
+  try {
+    const workspace = env.workspace;
+    const outside = path.join(env.tmpDir, 'outside');
+    fs.mkdirSync(outside, { recursive: true });
+    const contract = {
+      chunks: [
+        chunk('a', 'a.mjs', { prompt: 'prompt-a', cwd: workspace }),
+        chunk('b', 'b.mjs', { prompt: 'prompt-b', cwd: outside }),
+        chunk('c', 'c.mjs', { prompt: 'prompt-c', cwd: workspace }),
+      ],
+    };
+    const res = await postJson(env.base, '/bridge/chunks/dispatch', env.srv.execSecret, {
+      contract,
+      maxConcurrency: 3,
+      cwd: workspace,
+      title: 't37-out-of-bounds',
+      permissionMode: 'workspace-write',
+      approvalPolicy: 'ask',
+    });
+    assert.equal(res.status, 403);
+    assert.equal(res.json.ok, false);
+    assert.equal(res.json.code, 'PATH_OUTSIDE_WORKSPACE');
+    assert.equal(res.json.deniedChunkId, 'b');
+    assert.deepEqual(res.json.dispatched, []);
+    assert.deepEqual(res.json.targets, []);
+    assert.equal(env.host.calls.create.length, 0, '越界时不得创建任何会话');
+    assert.equal(env.host.calls.prompt.length, 0, '越界时不得派发任何 prompt');
+    assert.equal(env.host.calls.rename.length, 0);
   } finally {
     await env.close();
   }

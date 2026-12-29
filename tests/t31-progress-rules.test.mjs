@@ -22,8 +22,11 @@ import {
   DEFAULT_REMINDER as STATE_DEFAULT_REMINDER,
   DEFAULT_SECTION_NAME,
   DEFAULT_SECTION_TEXT,
+  HARD_GATE_EXEMPT_TOOLS,
   createState,
   decideReminder,
+  decideToolBlock,
+  isHardGateExemptTool,
   markInjected,
   normalizeConfig,
   observeAssistant,
@@ -371,4 +374,58 @@ test('t31-8 重复 revision 去重，不同 revision 相同文本保留', () => 
   } finally {
     store.dispose();
   }
+});
+
+test('t31-9 冷却后低频恢复与硬闸白名单豁免', () => {
+  const config = normalizeConfig({
+    everySteps: 1,
+    maxConsecutiveMisses: 1,
+    cooldownSteps: 2,
+    recoveryEverySteps: 2,
+  });
+  const state = createState();
+  const observation = (seq) => ({ seq, hasText: false, hasReasoning: false, textLength: 0 });
+
+  observeAssistant(state, observation(1), config);
+  const first = decideReminder(state, config);
+  assert.equal(first.inject, true);
+  assert.equal(first.reason, 'due');
+  markInjected(state, first);
+
+  observeAssistant(state, observation(2), config);
+  const broken = decideReminder(state, config);
+  assert.equal(broken.inject, false);
+  assert.equal(broken.reason, 'circuit-broken');
+  assert.equal(state.coolingDown, true);
+  assert.equal(state.circuitBrokenCount, 1);
+
+  observeAssistant(state, observation(3), config);
+  const recovery = decideReminder(state, config);
+  assert.equal(recovery.inject, true);
+  assert.equal(recovery.reason, 'recovery');
+  assert.equal(recovery.recovery, true);
+  markInjected(state, recovery);
+  assert.equal(state.cooldownRecovered, true);
+
+  observeAssistant(state, observation(4), config);
+  assert.equal(decideReminder(state, config).inject, false, '恢复提醒后再次进入低频冷却');
+  observeAssistant(state, observation(5), config);
+  assert.equal(decideReminder(state, config).inject, true, '低频恢复间隔到达后再次提醒');
+
+  assert.ok(HARD_GATE_EXEMPT_TOOLS.includes('ask_user_question'));
+  assert.equal(isHardGateExemptTool('job_kill'), true);
+  assert.equal(isHardGateExemptTool('goal_cancel'), true);
+  assert.equal(isHardGateExemptTool('ops_bash'), false);
+
+  const gateState = createState();
+  gateState.streak = 5;
+  const gateConfig = normalizeConfig({ hardGate: { enabled: true, triggerStreak: 1 } });
+  assert.equal(
+    decideToolBlock(gateState, { stepKey: 1, hasText: false, toolName: 'ask_user_question' }, gateConfig).reason,
+    'exempt',
+  );
+  assert.equal(
+    decideToolBlock(gateState, { stepKey: 1, hasText: false, toolName: 'ops_bash' }, gateConfig).deny,
+    true,
+  );
 });

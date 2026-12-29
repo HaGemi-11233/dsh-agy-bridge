@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BridgeStore } from '../dsh-plugin/lib/bridge-store.mjs';
@@ -122,6 +122,8 @@ async function withServer({ ctx, config = {}, store = null, tmpDir = null }, fn)
     discoveryFile: join(dir, 'bridge.json'),
     runsDir: join(dir, 'runs'),
     lifecycleFilePath: join(dir, 'lifecycle.json'),
+    bridgeStateDir: join(dir, 'state'),
+    allowedWorkspaces: [dir],
     ...config,
   });
   const base = `http://127.0.0.1:${srv.port}`;
@@ -536,32 +538,53 @@ test('t31-10 默认标题 BridgeLab：物理路径仍 ~/.dsh/colab，显式 CoLa
   assert.equal(custom.title, 'Mine');
 });
 
-test('t31-11 自动登记标题为 BridgeLab · <目录名>，并标记 createdByBridge', async () => {
+test('t31-11 R3 安全边界：绝不自动登记工作区；显式登记后按路径精确命中', async () => {
   const { dir, cleanup } = tmp('dsh-t31-autoreg-');
   try {
     const target = join(dir, 'my-project');
+    // 未登记工作区：降级为 cwd，绝不调用 workspaceRegistry.create 自动登记。
     const registry = makeRegistry();
     const sc = makeMockSessionController();
-    const store = makeMockStore();
     const out = await createDshSession(
       buildCtx({ sessionController: sc, workspaceRegistry: registry }),
-      store,
+      makeMockStore(),
       { cwd: target },
     );
     assert.equal(out.ok, true);
-    assert.equal(out.workspaceResolution, 'auto-registered');
-    assert.equal(registry.calls.create[0][1], 'BridgeLab · my-project');
+    assert.equal(out.workspaceResolution, 'cwd');
+    assert.equal(out.workspaceAutoRegistered, false);
+    assert.equal(out.workspaceId, null);
+    assert.equal(registry.calls.create.length, 0, 'R3：未登记工作区不得自动登记');
 
-    // 显式传入 CoLab 标题（存量兼容）仍原样落库。
+    // 显式登记的工作区：精确命中，仍不得触发自动登记。
+    const registered = makeRegistry([
+      { id: 'ws-explicit', path: target, title: 'BridgeLab · my-project', sessionIds: [] },
+    ]);
+    const explicitSc = makeMockSessionController();
+    const explicitOut = await createDshSession(
+      buildCtx({ sessionController: explicitSc, workspaceRegistry: registered }),
+      makeMockStore(),
+      { cwd: target },
+    );
+    assert.equal(explicitOut.ok, true);
+    assert.equal(explicitOut.workspaceId, 'ws-explicit');
+    assert.equal(explicitOut.workspaceResolution, 'exact');
+    assert.equal(explicitOut.workspaceAutoRegistered, false);
+    assert.equal(registered.calls.create.length, 0);
+
+    // 默认 CoLab 目标同样不得被自动登记。
     const legacyRegistry = makeRegistry();
     const legacySc = makeMockSessionController();
-    await createDshSession(
+    const colabOut = await createDshSession(
       buildCtx({ sessionController: legacySc, workspaceRegistry: legacyRegistry }),
       makeMockStore(),
       {},
       { colabWorkspacePath: join(dir, 'colab'), colabWorkspaceTitle: 'CoLab' },
     );
-    assert.equal(legacyRegistry.calls.create[0][1], 'CoLab');
+    assert.equal(colabOut.ok, true);
+    assert.equal(colabOut.workspaceResolution, 'cwd');
+    assert.equal(colabOut.workspaceAutoRegistered, false);
+    assert.equal(legacyRegistry.calls.create.length, 0, 'R3：绝不能自动登记默认工作区');
   } finally {
     cleanup();
   }
@@ -885,6 +908,7 @@ test('t31-18 复用会话 baselineSeq 在 sessionId 选定后采样：历史消�
   const dir = mkdtempSync(join(tmpdir(), 'dsh-t31-baseline-'));
   try {
     const proj = join(dir, 'proj');
+    mkdirSync(proj, { recursive: true });
     const registry = makeRegistry([{ id: 'ws-1', path: proj, title: 'BridgeLab · proj', sessionIds: [] }]);
     // 复用会话已有历史：最后序号 42。
     const host = makeHost({
@@ -930,7 +954,7 @@ test('t31-18 复用会话 baselineSeq 在 sessionId 选定后采样：历史消�
           prompt: '继续上次的工作',
           messagesMode: 'final_only',
         });
-        assert.equal(json.ok, true);
+        assert.equal(json.ok, true, JSON.stringify(json));
         assert.equal(json.reused, true);
         assert.equal(json.sessionId, 'sess-old');
         assert.equal(host.createCalls.length, 0, '复用不应新建会话');
@@ -998,6 +1022,7 @@ test('t31-20 create-session(prompt+wait)：turnResult 同步透传 waiting_for_u
   await withServer(
     { ctx: host.ctx, store, config: { ...FAST_CONFIG, userQuestionDebounceMs: 20 } },
     async ({ base, headers, dir }) => {
+      mkdirSync(join(dir, 'proj'), { recursive: true });
       const { json } = await postJson(base, headers, '/bridge/create-session', {
         cwd: join(dir, 'proj'),
         prompt: '请回答这个问题',

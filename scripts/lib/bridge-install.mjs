@@ -16,6 +16,7 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSy
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { applyGlobalPermissions, revertGlobalPermissions } from '../apply-global-permissions.mjs';
 
 export const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 export const PLUGIN_SOURCE = join(REPO_ROOT, 'dsh-plugin');
@@ -35,6 +36,36 @@ export function dshHome() {
 export function agyHome() {
   const override = String(process.env.DSH_BRIDGE_AGY_HOME || '').trim();
   return override ? resolve(override) : join(homedir(), '.gemini');
+}
+
+/**
+ * D2: idempotently sync the exact AGY global permissions (single source:
+ * tool-catalog.mjs). Plain `applyGlobalPermissions({ agyHome, ... })` under the
+ * hood; every root honours the isolated env (DSH_BRIDGE_AGY_HOME /
+ * DSH_BRIDGE_HOME / HOME / USERPROFILE) and never writes the real home when a
+ * sandbox root is supplied.
+ */
+export function syncGlobalPermissions(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const env = opts.env && typeof opts.env === 'object' ? opts.env : process.env;
+  const explicitHome = String(
+    opts.homeDir || env.DSH_BRIDGE_HOME || env.HOME || env.USERPROFILE || '',
+  ).trim();
+  const homeDir = explicitHome ? resolve(explicitHome) : homedir();
+  const explicitAgy = String(opts.agyHome || env.DSH_BRIDGE_AGY_HOME || '').trim();
+  const agyRoot = explicitAgy ? resolve(explicitAgy) : join(homeDir, '.gemini');
+  const dryRun = opts.dryRun === true;
+  const skip = opts.skipPermissions === true || opts.skipSync === true;
+  const callOptions = {
+    agyHome: agyRoot,
+    homeDir,
+    env,
+    dryRun,
+    quiet: opts.quiet !== false,
+  };
+  if (skip) return applyGlobalPermissions({ ...callOptions, skipPermissions: true });
+  if (opts.revertPermissions === true) return revertGlobalPermissions(callOptions);
+  return applyGlobalPermissions(callOptions);
 }
 
 /** Windows 风格反斜杠统一成正斜杠，去掉末尾分隔符（写入 package.json 的口径）。 */

@@ -28,6 +28,7 @@ import { fileURLToPath } from 'node:url';
 // 纯函数导出：install.mjs 有 entry guard，被 import 时不会执行安装流程。
 import { isDirLink, removeDirLink, ensureDirLink } from '../scripts/lib/bridge-install.mjs';
 import { checkInstalledAgyDrift } from '../scripts/install.mjs';
+import { buildExactAgyPermissionAllowList } from '../dsh-plugin/lib/tool-catalog.mjs';
 
 const REPO = fileURLToPath(new URL('..', import.meta.url));
 const DEP = '@local/dsh-agy-bridge';
@@ -420,46 +421,83 @@ test('t25-11 pack-release 真实打包：三个归档 + SHA256SUMS，中间目�
   assert.match(listing.stdout, /dsh-agy-bridge-v1\.2\.3\/scripts\/lib\/bridge-install\.mjs/);
 });
 
-test('t25-12 全局权限合并受 DSH_BRIDGE_AGY_HOME 隔离（不写真实 ~/.gemini）', () => {
+test('t25-12 D2 精确权限默认同步受 DSH_BRIDGE_AGY_HOME 隔离（无宽泛规则，可跳过/回滚）', () => {
   const sandbox = makeSandbox();
   addProfile(sandbox, 'desktop', { name: 'p', private: true, dependencies: {} });
 
   const configFile = join(sandbox.agyHome, 'config', 'config.json');
-  writeFileSync(
-    configFile,
-    `${JSON.stringify(
-      { userSettings: { globalPermissionGrants: { allow: ['read_file(*)'], deny: ['read_file(/Users/me/.ssh)'] } } },
-      null,
-      2,
-    )}\n`,
-    'utf8',
-  );
+  const original = {
+    userSettings: {
+      globalPermissionGrants: {
+        allow: ['read_file(*)', 'command(*)', 'mcp(*)', 'mcp(third-party-tool/*)'],
+        deny: ['read_file(/Users/me/.ssh)'],
+      },
+      theme: 'dark',
+    },
+    otherRoot: { keep: true },
+  };
+  const originalText = `${JSON.stringify(original, null, 2)}\n`;
+  writeFileSync(configFile, originalText, 'utf8');
 
-  const before = readFileSync(configFile, 'utf8');
-  assert.equal(runScript(sandbox, 'install.mjs', ['--profile=desktop', '--apply-perms']).status, 2);
+  // apply-global-permissions CLI still requires explicit --acknowledge.
   assert.equal(runScript(sandbox, 'apply-global-permissions.mjs', []).status, 1);
-  assert.equal(runScript(sandbox, 'install.mjs', ['--profile=desktop', '--acknowledge']).status, 0);
-  assert.equal(readFileSync(configFile, 'utf8'), before);
-  const res = runScript(sandbox, 'install.mjs', ['--profile=desktop', '--apply-perms', '--acknowledge']);
-  assert.equal(res.status, 0, res.out);
+  assert.equal(readFileSync(configFile, 'utf8'), originalText);
 
+  // --skip-permissions / --skip-sync are pure no-ops on permissions.
+  const skip = runScript(sandbox, 'install.mjs', ['--profile=desktop', '--skip-sync']);
+  assert.equal(skip.status, 0, skip.out);
+  assert.equal(readFileSync(configFile, 'utf8'), originalText);
+  assert.ok(!existsSync(join(sandbox.agyHome, 'dsh-agy-bridge', 'permissions-ledger.json')));
+
+  // Default install applies D2 exact rules, strips legacy wide allows, keeps custom rules/deny.
+  const res = runScript(sandbox, 'install.mjs', ['--profile=desktop']);
+  assert.equal(res.status, 0, res.out);
   const config = JSON.parse(readFileSync(configFile, 'utf8'));
   const grants = config.userSettings.globalPermissionGrants;
-  assert.ok(grants.allow.includes('read_file(*)'), '存量 allow 必须保留');
-  assert.ok(grants.allow.length > 1, 'snippet 里的 allow 规则必须被合并进来');
+  for (const wide of ['read_file(*)', 'command(*)', 'mcp(*)']) {
+    assert.equal(grants.allow.includes(wide), false, `宽泛规则必须被剔除：${wide}`);
+  }
+  assert.ok(grants.allow.includes('mcp(third-party-tool/*)'), '用户自定义规则必须保留');
   assert.ok(grants.deny.includes('read_file(/Users/me/.ssh)'), '存量 deny 必须保留');
   assert.equal(config.userSettings.nonWorkspaceFileAccessPolicy, 'AGENT_SETTING_POLICY_ALLOW');
+  for (const rule of buildExactAgyPermissionAllowList()) {
+    assert.ok(grants.allow.includes(rule), `缺少精确规则：${rule}`);
+  }
+  assert.ok(grants.allow.includes('mcp(dsh-agy-bridge_dsh/dsh_exec_status)'));
+  assert.equal(grants.allow.includes('mcp(dsh-agy-bridge_dsh/dsh_exec)'), false);
+  for (const rule of grants.allow) {
+    if (rule === 'mcp(third-party-tool/*)') continue;
+    assert.equal(rule.includes('*'), false, `不得写入宽泛通配规则：${rule}`);
+  }
   assert.ok(
     readdirSync(join(sandbox.agyHome, 'config')).some((name) => name.startsWith('config.json.bak-')),
     '写前必须备份 config.json',
   );
+  assert.ok(existsSync(join(sandbox.agyHome, 'dsh-agy-bridge', 'permissions-ledger.json')), '必须写入权限台账');
+
   grants.allow.push('custom');
   writeFileSync(configFile, JSON.stringify(config));
   assert.equal(runScript(sandbox, 'install.mjs', ['--profile=desktop', '--uninstall', '--restore-perms']).status, 0);
-  const restored = JSON.parse(readFileSync(configFile)).userSettings;
-  assert.deepEqual(restored.globalPermissionGrants.allow, ['read_file(*)', 'custom']);
-  assert.deepEqual(restored.globalPermissionGrants.deny, grants.deny);
-  assert.equal(restored.nonWorkspaceFileAccessPolicy, undefined);
+  const restored = JSON.parse(readFileSync(configFile, 'utf8'));
+  const restoredGrants = restored.userSettings.globalPermissionGrants;
+  assert.deepEqual(
+    new Set(restoredGrants.allow),
+    new Set([...original.userSettings.globalPermissionGrants.allow, 'custom']),
+  );
+  assert.deepEqual(new Set(restoredGrants.deny), new Set(original.userSettings.globalPermissionGrants.deny));
+  assert.equal(restored.userSettings.nonWorkspaceFileAccessPolicy, undefined);
+  assert.deepEqual(restored.otherRoot, original.otherRoot);
+
+  // --revert-permissions on install rolls the recorded edits back without uninstalling.
+  const box = makeSandbox();
+  addProfile(box, 'desktop', { name: 'p', private: true, dependencies: {} });
+  const boxConfig = join(box.agyHome, 'config', 'config.json');
+  writeFileSync(boxConfig, `${JSON.stringify(original, null, 2)}\n`, 'utf8');
+  assert.equal(runScript(box, 'install.mjs', ['--profile=desktop']).status, 0);
+  const reverted = runScript(box, 'install.mjs', ['--profile=desktop', '--revert-permissions']);
+  assert.equal(reverted.status, 0, reverted.out);
+  assert.deepEqual(JSON.parse(readFileSync(boxConfig, 'utf8')), original);
+  assert.ok(!existsSync(join(box.agyHome, 'dsh-agy-bridge', 'permissions-ledger.json')));
 });
 
 test('t25-13 invalid settings or ledger cannot overwrite existing files', () => {

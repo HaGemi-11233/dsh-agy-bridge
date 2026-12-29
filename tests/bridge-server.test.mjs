@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BridgeStore } from '../dsh-plugin/lib/bridge-store.mjs';
@@ -237,17 +237,35 @@ test('/bridge/cli/run 默认权限档：未传 workspace，显式档位保留', 
 
 test('/bridge/exec：放行只读命令并返回文本，破坏性命令返回 400', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-bridge-exec-'));
+  const workspace = join(tmpDir, 'workspace');
+  mkdirSync(workspace, { recursive: true });
   const discoveryFile = join(tmpDir, 'bridge.json');
   const store = new BridgeStore();
   let srv;
   try {
-    srv = await startBridgeServer({}, store, { host: '127.0.0.1', port: 0, discoveryFile });
+    srv = await startBridgeServer({}, store, {
+      host: '127.0.0.1',
+      port: 0,
+      discoveryFile,
+      allowedWorkspaces: [workspace],
+      bridgeStateDir: join(tmpDir, 'state'),
+      runsDir: join(tmpDir, 'runs'),
+      jobsRoot: join(tmpDir, 'jobs'),
+      lifecycleFilePath: join(tmpDir, 'lifecycle.json'),
+      leaseStorePath: join(tmpDir, 'leases.json'),
+      reconcileJobs: false,
+    });
     const headers = { 'content-type': 'application/json', 'x-bridge-secret': srv.secret };
 
     const okRes = await fetch(`http://127.0.0.1:${srv.port}/bridge/exec`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ command: 'console.log("exec-ok")', interpreter: 'node', timeoutSec: 30 }),
+      body: JSON.stringify({
+        command: 'console.log("exec-ok")',
+        interpreter: 'node',
+        timeoutSec: 30,
+        cwd: workspace,
+      }),
     });
     assert.equal(okRes.status, 200);
     const okJson = await okRes.json();
@@ -263,6 +281,7 @@ test('/bridge/exec：放行只读命令并返回文本，破坏性命令返回 4
         command: 'console.log("out-line"); console.error("err-line"); process.exit(2)',
         interpreter: 'node',
         timeoutSec: 30,
+        cwd: workspace,
       }),
     });
     assert.equal(failedRes.status, 200, '执行过但非 0 退出不得映射为 400');
@@ -282,6 +301,7 @@ test('/bridge/exec：放行只读命令并返回文本，破坏性命令返回 4
         command: 'console.log("before-timeout"); setTimeout(() => {}, 5000)',
         interpreter: 'node',
         timeoutSec: 1,
+        cwd: workspace,
       }),
     });
     assert.equal(timeoutRes.status, 200);
@@ -294,7 +314,7 @@ test('/bridge/exec：放行只读命令并返回文本，破坏性命令返回 4
     const deniedRes = await fetch(`http://127.0.0.1:${srv.port}/bridge/exec`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ command: 'rm -rf /' }),
+      body: JSON.stringify({ command: 'rm -rf /', cwd: workspace }),
     });
     assert.equal(deniedRes.status, 400);
     const deniedJson = await deniedRes.json();
@@ -307,6 +327,74 @@ test('/bridge/exec：放行只读命令并返回文本，破坏性命令返回 4
   }
 });
 
+
+test('/bridge/exec：空执行根拒绝（403）与越界 cwd 拒绝（403）', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-bridge-exec-deny-'));
+  const workspace = join(tmpDir, 'workspace');
+  const outside = join(tmpDir, 'outside');
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  const store = new BridgeStore();
+  const baseConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    bridgeStateDir: join(tmpDir, 'state'),
+    runsDir: join(tmpDir, 'runs'),
+    jobsRoot: join(tmpDir, 'jobs'),
+    lifecycleFilePath: join(tmpDir, 'lifecycle.json'),
+    leaseStorePath: join(tmpDir, 'leases.json'),
+    reconcileJobs: false,
+  };
+  let emptySrv;
+  let scopedSrv;
+  try {
+    // 空执行根：任何 exec 目标都不得放行。
+    emptySrv = await startBridgeServer({}, store, {
+      ...baseConfig,
+      discoveryFile: join(tmpDir, 'empty.json'),
+      allowedWorkspaces: [],
+    });
+    const emptyRes = await fetch(`http://127.0.0.1:${emptySrv.port}/bridge/exec`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-bridge-secret': emptySrv.execSecret || emptySrv.secret,
+      },
+      body: JSON.stringify({ command: 'console.log(1)', interpreter: 'node', timeoutSec: 5 }),
+    });
+    assert.equal(emptyRes.status, 403);
+    const emptyJson = await emptyRes.json();
+    assert.equal(emptyJson.ok, false);
+    assert.equal(emptyJson.code, 'WORKSPACE_UNREGISTERED');
+    await emptySrv.close();
+    emptySrv = null;
+
+    // 显式执行根之外的 cwd：403 + 具体错误码。
+    scopedSrv = await startBridgeServer({}, store, {
+      ...baseConfig,
+      discoveryFile: join(tmpDir, 'scoped.json'),
+      allowedWorkspaces: [workspace],
+    });
+    const outsideRes = await fetch(`http://127.0.0.1:${scopedSrv.port}/bridge/exec`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-bridge-secret': scopedSrv.execSecret || scopedSrv.secret,
+      },
+      body: JSON.stringify({ command: 'console.log(1)', interpreter: 'node', timeoutSec: 5, cwd: outside }),
+    });
+    assert.equal(outsideRes.status, 403);
+    const outsideJson = await outsideRes.json();
+    assert.equal(outsideJson.ok, false);
+    assert.equal(outsideJson.httpStatus, 403);
+    assert.equal(outsideJson.code, 'PATH_OUTSIDE_WORKSPACE');
+  } finally {
+    store.dispose();
+    if (emptySrv) await emptySrv.close();
+    if (scopedSrv) await scopedSrv.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 
 test('buildQuotaView: 只给水位与重置时间，不做费用换算', () => {
   const view = buildQuotaView({

@@ -20,7 +20,7 @@
     "release:pack": "node scripts/pack-release.mjs",
     "core:check": "node scripts/sync-core-to-agy.mjs --check",
     "core:sync": "node scripts/sync-core-to-agy.mjs",
-    "test": "node --test tests/version-migration.test.mjs tests/dual-dialogue-and-inline-security.test.mjs tests/dual-doctor-hooks-parity.test.mjs tests/dual-no-codex-and-home-isolation.test.mjs tests"
+    "test": "node --test tests/version-migration.test.mjs tests/dual-dialogue-and-inline-security.test.mjs tests/dual-doctor-hooks-parity.test.mjs tests/dual-no-codex-and-home-isolation.test.mjs tests/p0-dual-workspace-and-fsm.test.mjs tests/p1-agy-permissions-and-hook.test.mjs tests/p1-mcp-annotations-and-exec-status.test.mjs tests/p1-tool-catalog.test.mjs tests/p2-l2-worker-isolation.test.mjs tests/p2-mcp-hot-restart-rediscovery.test.mjs tests/p2-doctor-diagnostics.test.mjs tests/p2-fault-injection-matrix.test.mjs tests"
   },
   "devDependencies": {
     "@modelcontextprotocol/ext-apps": "2.0.4",

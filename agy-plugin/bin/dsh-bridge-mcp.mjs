@@ -15,6 +15,7 @@ import {
 } from './lib/cli-sessions.mjs';
 import { startMcpStdioServer } from './lib/mcp-stdio.mjs';
 import { getResidentTools } from './lib/capability-manifest.mjs';
+import { getMcpAnnotations } from './lib/tool-catalog.mjs';
 import { performance } from 'node:perf_hooks';
 import { randomUUID } from 'node:crypto';
 
@@ -181,7 +182,6 @@ const TOOLS = [
           enum: ['ask', 'never', 'inherit'],
           description: "Default ask. 'never' explicitly disables prompts.",
         },
-        autoRegisterWorkspace: { type: 'boolean', description: 'Auto-register cwd (def true).' },
         forceNew: {
           type: 'boolean',
           description: 'Force a brand-new session instead of reusing an idle bridge session for the same target (def false).',
@@ -224,7 +224,7 @@ const TOOLS = [
         contract: {
           type: 'object',
           description:
-            'Chunk contract { chunks:[{ chunkId, ownedFiles[], readOnlyRefs[], verifyCmd, dependsOn[], prompt, cwd?, title?, permissionMode?, approvalPolicy?, autoRegisterWorkspace? }] }.',
+            'Chunk contract { chunks:[{ chunkId, ownedFiles[], readOnlyRefs[], verifyCmd, dependsOn[], prompt, cwd?, title?, permissionMode?, approvalPolicy? }] }.',
         },
         chunks: {
           type: 'array',
@@ -240,14 +240,13 @@ const TOOLS = [
           enum: ['ask', 'never', 'inherit'],
           description: "Default ask. 'never' explicitly disables prompts.",
         },
-        autoRegisterWorkspace: { type: 'boolean', description: 'Auto-register cwd (def true).' },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'dsh_exec',
-    description: 'Run shell/script on DSH host (no AGY call, no Stage 2/3 tax); prefer file + args; judge by exitCode.',
+    description: 'Run shell/script on DSH host (no AGY call, no Stage 2/3 tax); prefer file + args; judge by exitCode. For polling an existing job prefer the read-only dsh_exec_status tool (no approval / ticket).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -262,8 +261,26 @@ const TOOLS = [
         cwd: { type: 'string', description: 'Def: host cwd.' },
         timeoutSec: { type: 'number', description: 'Seconds (1-600, def 120).' },
         maxOutputChars: { type: 'number', description: 'Def 20000.' },
+        async: { type: 'boolean', description: 'Run in background; returns jobId.' },
+        jobId: { type: 'string', description: 'Read-only status lookup for an async job; prefer dsh_exec_status.' },
+        waitTimeoutMs: { type: 'number', description: 'Optional wait budget (ms) for a jobId lookup.' },
         conversationId: { type: 'string' },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_exec_status',
+    description: 'Read-only exec job status/claim (read scope, zero ticket/approval): pass jobId; optional waitTimeoutMs or action="wait". Prefer this for polling; no approval prompt.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Async exec job id returned by dsh_exec(async:true).' },
+        waitTimeoutMs: { type: 'number', description: 'Optional bounded wait (ms) for the job to settle.' },
+        action: { type: 'string', description: 'Optional action: status (default) | wait.' },
+        conversationId: { type: 'string' },
+      },
+      required: ['jobId'],
       additionalProperties: false,
     },
   },
@@ -601,11 +618,20 @@ for (const tool of TOOLS) {
       description: 'Return the full unsimplified payload (default false: sparse).',
     };
   }
+  const annotations = getMcpAnnotations(tool.name);
+  if (annotations) tool.annotations = annotations;
 }
 
 // Wave C1：常驻工具面切换（默认 legacy 保持 100% 兼容；compact 暴露 5 个常驻工具）。
 const TOOL_SURFACE = String(process.env.DSH_BRIDGE_TOOL_SURFACE || '').trim().toLowerCase();
-const ACTIVE_MCP_TOOLS = TOOL_SURFACE === 'compact' ? getResidentTools('dual') : TOOLS;
+const RESIDENT_READ_ONLY_ANNOTATIONS = getMcpAnnotations('dsh_context');
+const RESIDENT_EXEC_ANNOTATIONS = getMcpAnnotations('dsh_exec');
+const ACTIVE_MCP_TOOLS = (TOOL_SURFACE === 'compact' ? getResidentTools('dual') : TOOLS).map((tool) => {
+  const annotations =
+    getMcpAnnotations(tool.name) ||
+    (tool.domain === 'read' ? RESIDENT_READ_ONLY_ANNOTATIONS : RESIDENT_EXEC_ANNOTATIONS);
+  return tool.annotations ? tool : { ...tool, annotations };
+});
 
 function withConvId(args) {
   const cid = args.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '';
@@ -885,7 +911,17 @@ function quoteStructuredContent(res, verbose) {
 // renderExecResult 已抽到 ./lib/exec-render.mjs：纯函数零副作用，单测可直接 import，
 // 不必把本文件顶层启动的 stdio 服务器一起拉起来。
 
-startMcpStdioServer({
+function isMainModule() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return resolve(entry).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) startMcpStdioServer({
   name: 'dsh-agy-bridge-mcp',
   version: '0.2.0',
   tools: ACTIVE_MCP_TOOLS,
@@ -953,6 +989,41 @@ startMcpStdioServer({
     return null;
   },
   async onToolCall(name, args) {
+    try {
+      return await handleToolCall(name, args);
+    } catch (error) {
+      return bridgeToolFailure(error);
+    }
+  },
+});
+
+export function bridgeToolFailure(error) {
+  const code = typeof error?.code === 'string' && error.code ? error.code : 'BRIDGE_ERROR';
+  const message = error?.message || String(error);
+  const status = error?.status;
+  const reconnect = error?.reconnected === true
+    ? {
+        reconnected: true,
+        retryable: error?.retryable === true,
+        ...(error?.previousBootId ? { previousBootId: error.previousBootId } : {}),
+        ...(error?.currentBootId ? { currentBootId: error.currentBootId } : {}),
+      }
+    : {};
+  return {
+    content: [{ type: 'text', text: `❌ ${code}${status ? ` (HTTP ${status})` : ''}: ${message}` }],
+    structuredContent: {
+      ok: false,
+      code,
+      error: message,
+      ...(status !== undefined ? { status } : {}),
+      ...reconnect,
+      ...(error?.body && typeof error.body === 'object' ? { body: error.body } : {}),
+    },
+    isError: true,
+  };
+}
+
+async function handleToolCall(name, args) {
     const requested = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
     // `verbose` 是纯客户端开关：它只决定回包要不要稀疏，绝不作为业务字段下发给桥
     // （各路由的 body 都带 additionalProperties 校验，透传会被判成非法字段）。
@@ -1034,6 +1105,25 @@ startMcpStdioServer({
       }
     }
 
+    // 向后兼容：dsh_exec({ jobId }) 是纯只读状态查询，改走 read 域 status 端点，
+    // 不消耗票据/不触发审批（新调用应优先使用 dsh_exec_status）。
+    if (
+      name === 'dsh_exec' &&
+      typeof payload.jobId === 'string' &&
+      payload.jobId.trim() !== '' &&
+      !payload.command &&
+      !payload.file
+    ) {
+      const lookup = { jobId: payload.jobId.trim() };
+      if (payload.waitTimeoutMs !== undefined) lookup.waitTimeoutMs = payload.waitTimeoutMs;
+      if (typeof payload.action === 'string' && payload.action.trim() !== '') {
+        lookup.action = payload.action.trim();
+      }
+      if (payload.conversationId !== undefined) lookup.conversationId = payload.conversationId;
+      payload = lookup;
+      name = 'dsh_exec_status';
+    }
+
     switch (name) {
       case 'dsh_context': {
         const qs = new URLSearchParams();
@@ -1104,10 +1194,17 @@ startMcpStdioServer({
         }
         return shape(res);
       }
+      case 'dsh_exec_status': {
+        const waitMs = Number(payload.waitTimeoutMs);
+        const timeoutMs =
+          Number.isFinite(waitMs) && waitMs > 0 ? Math.min(615_000, Math.floor(waitMs) + 15_000) : 30_000;
+        return shape(await callBridge('/v1/exec/status', { method: 'POST', body: payload, timeoutMs }));
+      }
       case 'dsh_exec': {
         const timeoutSec = Math.max(1, Math.min(600, Number(payload.timeoutSec) || 120));
         const timeoutMs = Math.min(615_000, timeoutSec * 1000 + 15_000);
         const res = await callBridge('/bridge/exec', { method: 'POST', body: payload, timeoutMs });
+        if (payload.async === true) return shape(res);
         return {
           content: [{ type: 'text', text: renderExecResult(res) }],
           structuredContent: shape(res),
@@ -1359,5 +1456,4 @@ startMcpStdioServer({
       default:
         throw new Error(`Unknown tool: ${name}`);
     }
-  },
-});
+}

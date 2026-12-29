@@ -206,6 +206,7 @@ async function startFixture(t, { store, host } = {}) {
     port: 0,
     discoveryFile: path.join(dir, 'dsh-agy-bridge.json'),
     runsDir: path.join(dir, 'runs'),
+    allowedWorkspaces: [sandbox],
     // 毫秒级单测口径：轮询/下限全部压到 10–20ms，不改生产默认值。
     waitPollMs: 10,
     stallSeqPollMs: 10,

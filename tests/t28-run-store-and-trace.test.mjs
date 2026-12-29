@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BridgeStore } from '../dsh-plugin/lib/bridge-store.mjs';
@@ -68,12 +68,16 @@ const FAST_CONFIG = { minStallTimeoutMs: 50, waitPollMs: 20, stallSeqPollMs: 20 
 
 async function withServer({ ctx, config }, fn) {
   const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-t28-'));
+  const workspace = join(tmpDir, 'workspace');
+  mkdirSync(workspace, { recursive: true });
   const auditFile = join(tmpDir, 'audit.jsonl');
   const store = new BridgeStore({ auditFile });
   const srv = await startBridgeServer(ctx, store, {
     host: '127.0.0.1',
     port: 0,
     discoveryFile: join(tmpDir, 'bridge.json'),
+    allowedWorkspaces: [workspace],
+    colabWorkspacePath: workspace,
     ...config,
   });
   const base = `http://127.0.0.1:${srv.port}`;

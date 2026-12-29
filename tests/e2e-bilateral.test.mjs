@@ -263,6 +263,7 @@ test('End-to-end cross-process bilateral DSH <-> AGY bridge', async () => {
       'dsh_create_session',
       'dsh_dispatch_chunks',
       'dsh_exec',
+      'dsh_exec_status',
       'dsh_send_message',
       'dsh_wait',
       'dsh_quote_session',

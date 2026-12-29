@@ -141,10 +141,10 @@ test('resolveColabTarget: 默认 ~/.dsh/colab + title BridgeLab，可被 config 
   assert.equal(custom.title, 'MyColab');
 });
 
-test('不传 workspaceId/cwd：默认落到 BridgeLab 工作区（显式 CoLab 标题仍兼容），create 收 { workspaceId } 且不含 cwd', async () => {
+test('不传 workspaceId/cwd：显式注册的 CoLab 工作区命中 workspaceId，未注册不自动落库', async () => {
   const { dir, cleanup } = withTempDir('dsh-t4-colab-');
   const colabPath = join(dir, 'colab');
-  const registry = createMockWorkspaceRegistry();
+  const registry = createMockWorkspaceRegistry([{ id: 'ws-colab', title: 'CoLab', path: colabPath }]);
   const sc = createMockSessionController();
   const store = createMockStore();
   try {
@@ -157,14 +157,32 @@ test('不传 workspaceId/cwd：默认落到 BridgeLab 工作区（显式 CoLab �
 
     assert.equal(out.ok, true);
     assert.equal(sc.calls.create.length, 1);
-    assert.deepEqual(sc.calls.create[0], { workspaceId: 'ws-auto-1' });
+    assert.deepEqual(sc.calls.create[0], { workspaceId: 'ws-colab' });
     assert.equal('cwd' in sc.calls.create[0], false);
-    assert.equal(registry.calls.create.length, 1);
-    assert.equal(normPath(registry.calls.create[0]), normPath(colabPath));
+    assert.equal(registry.calls.create.length, 0, '禁止自动登记工作区');
     assert.equal(existsSync(colabPath), true, 'CoLab 目录应在创建会话时建立');
-    assert.equal(out.workspaceId, 'ws-auto-1');
+    assert.equal(out.workspaceId, 'ws-colab');
+    assert.equal(out.workspaceResolution, 'exact');
+    assert.equal(out.workspaceAutoRegistered, false);
     assert.equal(out.cwd, null);
     assert.equal(sc.calls.selectModel, 0);
+
+    // 未注册的 CoLab 目录只降级为 cwd，不得调用 workspaceRegistry.create。
+    const bareRegistry = createMockWorkspaceRegistry();
+    const bareSc = createMockSessionController();
+    const barePath = join(dir, 'colab-unregistered');
+    const bareOut = await createDshSession(
+      buildCtx({ sessionController: bareSc, workspaceRegistry: bareRegistry }),
+      store,
+      {},
+      { colabWorkspacePath: barePath, colabWorkspaceTitle: 'CoLab' },
+    );
+    assert.equal(bareOut.ok, true);
+    assert.equal(bareRegistry.calls.create.length, 0);
+    assert.equal(bareOut.workspaceId, null);
+    assert.equal(bareOut.workspaceResolution, 'cwd');
+    assert.equal(bareOut.workspaceAutoRegistered, false);
+    assert.deepEqual(bareSc.calls.create[0], { cwd: resolve(barePath) });
   } finally {
     cleanup();
   }
@@ -316,9 +334,9 @@ test('sessionController.create 缺失时返回 503', async () => {
   assert.equal(out.status, 503);
 });
 
-// —— T7：三级解析（自动登记 / 祖先命中 / cwd 降级） ——
+// —— T7：显式注册解析（祖先命中 / 未注册降级 cwd，禁止自动登记） ——
 
-test('T7-1 未注册 cwd 默认自动登记：create 调用一次并绑定非空 workspaceId', async () => {
+test('T7-1 未注册 cwd 不自动登记：不调用 registry.create，降级 cwd 且 workspaceResolution=cwd', async () => {
   const { dir, cleanup } = withTempDir('dsh-t7-auto-');
   const target = join(dir, 'my-project');
   const registry = createMockWorkspaceRegistry();
@@ -332,15 +350,13 @@ test('T7-1 未注册 cwd 默认自动登记：create 调用一次并绑定非空
     );
 
     assert.equal(out.ok, true);
-    assert.equal(registry.calls.create.length, 1);
-    assert.equal(normPath(registry.calls.create[0]), normPath(target));
-    assert.equal(registry.calls.createArgs[0][1], 'BridgeLab · my-project', 'create 第二参应为 BridgeLab · 目录名');
-    assert.ok(out.workspaceId, '自动登记成功时不得返回 workspaceId: null');
-    assert.equal(out.workspaceResolution, 'auto-registered');
-    assert.equal(out.workspaceAutoRegistered, true);
-    assert.deepEqual(sc.calls.create[0], { workspaceId: out.workspaceId });
-    assert.equal('cwd' in sc.calls.create[0], false);
-    assert.equal(out.cwd, null);
+    assert.equal(registry.calls.create.length, 0, '禁止自动登记工作区');
+    assert.equal(registry.workspaces.length, 0, '未注册 cwd 不得写入 workspaceRegistry');
+    assert.equal(out.workspaceId, null);
+    assert.equal(out.workspaceResolution, 'cwd');
+    assert.equal(out.workspaceAutoRegistered, false);
+    assert.deepEqual(sc.calls.create[0], { cwd: resolve(target) });
+    assert.equal(out.cwd, resolve(target));
   } finally {
     cleanup();
   }
@@ -370,7 +386,7 @@ test('T7-3 cwd 位于已注册工作区子目录：命中祖先 workspaceId，�
   }
 });
 
-test('T7 祖先匹配遵守分隔符边界：foo 不匹配 foobar 子目录', async () => {
+test('T7 祖先匹配遵守分隔符边界：foo 不匹配 foobar 子目录（未注册不自动登记）', async () => {
   const { dir, cleanup } = withTempDir('dsh-t7-bnd-');
   const registry = createMockWorkspaceRegistry([{ id: 'ws-foo', title: 'foo', path: join(dir, 'foo') }]);
   const sc = createMockSessionController();
@@ -384,46 +400,22 @@ test('T7 祖先匹配遵守分隔符边界：foo 不匹配 foobar 子目录', as
 
     assert.equal(out.ok, true);
     assert.notEqual(out.workspaceId, 'ws-foo', 'E:\\foo 不得误匹配 E:\\foobar');
-    assert.equal(out.workspaceResolution, 'auto-registered');
-    assert.equal(registry.calls.create.length, 1);
+    assert.equal(out.workspaceId, null, 'foo 不得误匹配 foobar 子目录');
+    assert.equal(out.workspaceResolution, 'cwd');
+    assert.equal(out.workspaceAutoRegistered, false);
+    assert.equal(registry.calls.create.length, 0, '未注册 cwd 不得自动登记');
+    assert.deepEqual(sc.calls.create[0], { cwd: resolve(join(dir, 'foobar', 'sub')) });
   } finally {
     cleanup();
   }
 });
 
-// —— T7-b：并发自动登记去重（同一新目录并发建会话不得重复登记、不得降级 cwd） ——
+// —— T7-b：显式注册夹具下的并发与实例隔离（禁止自动登记） ——
 
-// create 内部真实异步（模拟 DSH registry 落盘延迟）：保证多个请求都在任何登记完成前抵达自动登记分支，
-// 从而真正走到 in-flight 去重路径（mock 若同步登记，第二个请求会直接命中精确匹配，测不到去重）。
-function createSlowWorkspaceRegistry({ delayMs = 15, prefix = 'ws' } = {}) {
-  const workspaces = [];
-  const calls = { create: [], createArgs: [] };
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  return {
-    workspaces,
-    calls,
-    list: () => workspaces,
-    get: (id) => workspaces.find((w) => w.id === id),
-    resolveByPath(target) {
-      const key = normPath(target);
-      return workspaces.find((w) => normPath(w.path) === key) || null;
-    },
-    async create(targetPath, title) {
-      calls.create.push(targetPath);
-      calls.createArgs.push([targetPath, title]);
-      const id = `${prefix}-race-${calls.create.length}`;
-      await sleep(delayMs);
-      const ws = { id, path: targetPath, title: title || '' };
-      workspaces.push(ws);
-      return ws;
-    },
-  };
-}
-
-test('T7-4 并发 create-session 指向同一未注册 cwd：只登记 1 次，三个响应同一 workspaceId', async () => {
+test('T7-4 并发 create-session 命中已显式注册 cwd：全部返回同一 workspaceId 且不写 registry', async () => {
   const { dir, cleanup } = withTempDir('dsh-t7-race-');
   const target = join(dir, 'race-project');
-  const registry = createSlowWorkspaceRegistry();
+  const registry = createMockWorkspaceRegistry([{ id: 'ws-race', title: 'race', path: target }]);
   const sc = createMockSessionController();
   const store = createMockStore();
   try {
@@ -434,44 +426,29 @@ test('T7-4 并发 create-session 指向同一未注册 cwd：只登记 1 次，�
       createDshSession(ctx, store, { cwd: target }),
     ]);
 
-    assert.equal(registry.calls.create.length, 1, '同一路径并发登记只能调用一次 registry.create');
-    assert.equal(registry.workspaces.length, 1, '只应产出一个工作区记录');
-
-    const ids = results.map((r) => r.workspaceId);
-    assert.ok(
-      ids.every((id) => typeof id === 'string' && id.length > 0),
-      '三个响应都必须带 workspaceId，不得降级为纯 cwd',
-    );
-    assert.equal(new Set(ids).size, 1, '三个响应必须是同一个 workspaceId');
-    assert.equal(ids[0], registry.workspaces[0].id);
-
+    assert.equal(registry.calls.create.length, 0, '显式注册路径不得调用 registry.create');
+    assert.equal(registry.workspaces.length, 1, '不得新增工作区记录');
     for (const r of results) {
       assert.equal(r.ok, true);
-      assert.equal(r.workspaceResolution, 'auto-registered');
-      assert.equal(r.workspaceAutoRegistered, true);
+      assert.equal(r.workspaceId, 'ws-race');
+      assert.equal(r.workspaceResolution, 'exact');
+      assert.equal(r.workspaceAutoRegistered, false);
     }
-    // 三个会话都只带 workspaceId 建会话，没有 cwd 降级（cwd 降级才会掉进「未分组」）。
     assert.equal(sc.calls.create.length, 3);
     for (const req of sc.calls.create) {
-      assert.equal(req.workspaceId, ids[0]);
+      assert.equal(req.workspaceId, 'ws-race');
       assert.equal('cwd' in req, false);
     }
-
-    // 登记完成后 in-flight 表必须已清理：同路径再建一次走精确命中，不再 create。
-    const later = await createDshSession(ctx, store, { cwd: target });
-    assert.equal(later.workspaceId, ids[0]);
-    assert.equal(later.workspaceResolution, 'exact');
-    assert.equal(registry.calls.create.length, 1, '登记完成后重复请求不得再次 create');
   } finally {
     cleanup();
   }
 });
 
-test('T7-5 去重按 registry 实例隔离：两个注册表的同一路径并行登记各自只 create 一次', async () => {
+test('T7-5 显式注册按 registry 实例隔离：同一路径在两个注册表中各自命中自己的 workspaceId', async () => {
   const { dir, cleanup } = withTempDir('dsh-t7-iso-');
   const target = join(dir, 'shared-project');
-  const regA = createSlowWorkspaceRegistry({ prefix: 'wsA' });
-  const regB = createSlowWorkspaceRegistry({ prefix: 'wsB' });
+  const regA = createMockWorkspaceRegistry([{ id: 'wsA-1', title: 'A', path: target }]);
+  const regB = createMockWorkspaceRegistry([{ id: 'wsB-1', title: 'B', path: target }]);
   const store = createMockStore();
   try {
     const ctxA = buildCtx({ sessionController: createMockSessionController(), workspaceRegistry: regA });
@@ -483,11 +460,12 @@ test('T7-5 去重按 registry 实例隔离：两个注册表的同一路径并�
       createDshSession(ctxB, store, { cwd: target }),
     ]);
 
-    // 若去重表是全局的（不按 registry 隔离），B 会 await A 的 Promise、拿到 A 的 id，B 的 create 变成 0。
-    assert.equal(regA.calls.create.length, 1);
-    assert.equal(regB.calls.create.length, 1);
-    assert.equal(a1.workspaceId, a2.workspaceId);
-    assert.equal(b1.workspaceId, b2.workspaceId);
+    assert.equal(regA.calls.create.length, 0);
+    assert.equal(regB.calls.create.length, 0);
+    assert.equal(a1.workspaceId, 'wsA-1');
+    assert.equal(a2.workspaceId, 'wsA-1');
+    assert.equal(b1.workspaceId, 'wsB-1');
+    assert.equal(b2.workspaceId, 'wsB-1');
     assert.notEqual(a1.workspaceId, b1.workspaceId, '不同注册表不得共享 workspaceId');
   } finally {
     cleanup();
@@ -602,7 +580,7 @@ test('T8 未知预设：不调用 set、不施加审批策略并记录降级原�
 test('T8-7 审计记录含 workspaceResolution/permissionMode/permissionPreset/approvalPolicy', async () => {
   const { dir, cleanup } = withTempDir('dsh-t8-audit-');
   const target = join(dir, 'audit-proj');
-  const registry = createMockWorkspaceRegistry();
+  const registry = createMockWorkspaceRegistry([{ id: 'ws-1', title: 'audit', path: target }]);
   const sc = createMockSessionController();
   const store = createMockStore();
   const perm = createMockPermissionServices();
@@ -616,12 +594,12 @@ test('T8-7 审计记录含 workspaceResolution/permissionMode/permissionPreset/a
     assert.equal(out.ok, true);
     const audit = store.audits.find((e) => e.type === 'create_dsh_session');
     assert.ok(audit, '应写入 create_dsh_session 审计');
-    assert.equal(audit.workspaceResolution, 'auto-registered');
+    assert.equal(audit.workspaceResolution, 'exact');
     assert.equal(audit.permissionMode, 'workspace-write');
     assert.equal(audit.permissionPreset, 'workspace-write');
     assert.equal(audit.approvalPolicy, 'ask');
     assert.equal(audit.permissionModeApplied, true);
-    assert.equal(audit.workspaceAutoRegistered, true);
+    assert.equal(audit.workspaceAutoRegistered, false);
   } finally {
     cleanup();
   }

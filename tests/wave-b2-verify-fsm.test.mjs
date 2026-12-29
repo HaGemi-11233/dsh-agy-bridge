@@ -370,6 +370,7 @@ test('6. bridge-server HTTP 集成：createSession 契约 → waitForTurn 终态
     bridgeStateDir: path.join(tmpDir, 'state'),
     runsDir,
     jobsRoot: path.join(tmpDir, 'jobs'),
+    allowedWorkspaces: [root],
     reconcileJobs: false,
     dialogueLibrary: {},
     dialogueSyncScheduler: {},

@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,9 +13,34 @@ import {
   readCircuitBreakerConfig,
   evaluateForwardCircuitBreaker,
   evaluateReverseCircuitBreaker,
-  observeCircuitBreaker,
+  observeCircuitBreaker as observeCircuitBreakerRaw,
 } from '../agy-plugin/bin/lib/circuit-breaker.mjs';
-import { handlePreToolUse } from '../agy-plugin/bin/hook-pre-tool-use.mjs';
+import { handlePreToolUse as handlePreToolUseRaw } from '../agy-plugin/bin/hook-pre-tool-use.mjs';
+
+// 测试强制隔离真实 ~/.dsh 健康文件与 discovery，只走注入/deps 路径。
+const ISOLATED_DISCOVERY_DIR = fs.mkdtempSync(
+  path.join(os.tmpdir(), 'wave-b2-isolated-discovery-'),
+);
+after(() => {
+  try {
+    fs.rmSync(ISOLATED_DISCOVERY_DIR, { recursive: true, force: true });
+  } catch {
+    // Best-effort temp cleanup on Windows.
+  }
+});
+const HEALTH_ISOLATION = Object.freeze({
+  skipDefaultHealthFile: true,
+  healthFile: false,
+  discoveryDir: ISOLATED_DISCOVERY_DIR,
+});
+
+function observeCircuitBreaker(context, env, deps = {}) {
+  return observeCircuitBreakerRaw(context, env, { ...HEALTH_ISOLATION, ...(deps || {}) });
+}
+
+function handlePreToolUse(input, env, deps = {}) {
+  return handlePreToolUseRaw(input, env, { ...HEALTH_ISOLATION, ...(deps || {}) });
+}
 
 const ALLOWED_PRE_TOOL_USE_KEYS = new Set([
   'decision',
@@ -675,4 +700,90 @@ test('test 6: readGuardDenyCount 仅保留兼容统计，不再升级档位或�
   assert.equal(reverseDelegation.triggered, false);
   const persistedAfter = JSON.parse(fs.readFileSync(statePath, 'utf8'));
   assert.equal(persistedAfter.conversations['conv-read-guard-stats'].readGuardDenyCount, 10);
+});
+
+test('test 7: stale snapshot / null probe fail closed; refused probe lifts only economy', (t) => {
+  const dir = makeTempDir(t);
+  const workspace = path.join(dir, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const staleEnv = {
+    DSH_BRIDGE_CIRCUIT_BREAKER_MODE: 'enforce',
+    DSH_BRIDGE_CIRCUIT_BREAKER_STATE_PATH: path.join(dir, 'stale-state.json'),
+  };
+  let staleResult;
+  for (let i = 0; i < 12; i += 1) {
+    staleResult = observeCircuitBreaker(
+      {
+        conversationId: 'conv-stale-bridge',
+        cwd: workspace,
+        toolCall: { name: 'read_file', args: {} },
+      },
+      staleEnv,
+      {
+        bridgeHealth: {
+          reachable: false,
+          bootId: 'stale-bridge-boot',
+          expiresAt: Date.now() - 1000,
+        },
+      },
+    );
+    assert.notEqual(staleResult.suspended, true);
+  }
+  assert.equal(staleResult.level, 'trip_budget');
+  assert.equal(staleResult.action, 'deny');
+
+  const probeNull = observeCircuitBreaker(
+    {
+      conversationId: 'conv-probe-null-bridge',
+      cwd: workspace,
+      toolCall: { name: 'run_command', args: {} },
+    },
+    {
+      DSH_BRIDGE_CIRCUIT_BREAKER_MODE: 'enforce',
+      DSH_BRIDGE_CIRCUIT_BREAKER_STATE_PATH: path.join(dir, 'probe-null-state.json'),
+    },
+    {
+      bridgeHealth: {
+        reachable: false,
+        bootId: 'stale-probe-null-bridge',
+        expiresAt: Date.now() - 1000,
+      },
+      probe: () => null,
+    },
+  );
+  assert.notEqual(probeNull.suspended, true);
+
+  const refused = observeCircuitBreaker(
+    {
+      conversationId: 'conv-refused-bridge',
+      cwd: workspace,
+      toolCall: { name: 'read_file', args: {} },
+    },
+    {
+      DSH_BRIDGE_CIRCUIT_BREAKER_MODE: 'enforce',
+      DSH_BRIDGE_CIRCUIT_BREAKER_STATE_PATH: path.join(dir, 'refused-state.json'),
+    },
+    { probe: () => false },
+  );
+  assert.equal(refused.action, 'allow');
+  assert.equal(refused.suspended, true);
+  assert.equal(refused.suspendedReason, 'offline');
+
+  const refusedSecurity = observeCircuitBreaker(
+    {
+      conversationId: 'conv-refused-security-bridge',
+      cwd: workspace,
+      toolCall: { name: 'read_file', args: { Path: '~/.ssh/id_rsa' } },
+      securityDenied: true,
+      securityReason: 'credential path denied',
+    },
+    {
+      DSH_BRIDGE_CIRCUIT_BREAKER_MODE: 'enforce',
+      DSH_BRIDGE_CIRCUIT_BREAKER_STATE_PATH: path.join(dir, 'refused-security-state.json'),
+    },
+    { probe: () => false },
+  );
+  assert.equal(refusedSecurity.action, 'deny');
+  assert.equal(refusedSecurity.securityDenied, true);
+  assert.deepEqual(refusedSecurity.signals, ['security_deny_preserved']);
 });

@@ -75,7 +75,7 @@ agy_route({ task: "打开页面截图并核对按钮", files: [...], addDirs: [.
 - **自动续接（热 KV Cache）**：未显式传 `conversationId` 时，若同一 DSH 会话在 **5 分钟（300s，`autoResumeIdleMs` 默认值）内**有过一次**成功**的 ACP 运行，则复用该会话（`data.autoResumed: true`）。4 条硬护栏同时成立才续接：`resume !== false`、cwd 一致、model（或 `expectedModel`）一致、累计 `turnCount < 4`；传 `resume: false` 强制新会话。续接失败降级冷启会标 `data.resumeFallback` 与原因。审计同步记录 `autoResumeReason`（为何续接/为何放弃）、`autoResumed` / `resumeFallback`；`resume` 字段按「本次是否真的带了 `conversationId` 运行」（`effectiveResume`）记录，`retried` / `firstErrorCode` 表示首轮失败后是否重试及首个错误码。
 - **配额水位**：`GET /bridge/cli/quota`（AGY 侧工具 `cli_app_usage`）返回 `{ fiveHourPct, fiveHourResetAt, sevenDayPct, sevenDayResetAt, stale, sampledAt }`；5h/7d 与 token 无精确换算，**只显示百分比，不做费用估算**。
 - **`dsh_create_session` 的权限**：新增 `permissionMode`（DSH 权限预设名：`workspace-write` / `danger-full-access` / `inherit`）与 `approvalPolicy`（`ask` / `never` / `inherit`）。桥接默认 `defaultSessionPermissionMode=workspace-write` + `defaultSessionApprovalPolicy=never`，效果是「工作区内改码/测试免审、跨出工作区仍由沙箱拦截」。该组合不在宿主预设表中，DSH UI 可能显示为 `custom`。返回体回显 `permissionMode` / `permissionPreset` / `approvalPolicy` / `permissionModeApplied`；旧宿主不支持时优雅降级（`permissionModeApplied:false` + `permissionModeNote`）。
-- **新建会话的 cwd 三级解析**：精确命中 → 祖先工作区（最长前缀）→ 自动登记命名工作区（`autoRegisterWorkspace` 默认 `true`，显式传 `false` 可关闭，且仅此时降级为 `cwd`）；返回 `workspaceResolution`（`exact` / `ancestor` / `auto-registered` / `cwd`）与 `workspaceAutoRegistered`，不再落入「未分组」。
+- **新建会话的 cwd 解析与工作区授权**：只解析已显式注册的工作区（精确命中 → 祖先工作区，最长前缀）；未注册工作区或越界 cwd 一律 403（`WORKSPACE_UNREGISTERED` / `PATH_OUTSIDE_WORKSPACE`），禁止自动登记工作区，需显式注册工作区或会话级授权放行。返回 `workspaceResolution`（`exact` / `ancestor` / `cwd`）与 `workspaceAutoRegistered`（不再自动落库，恒为 `false`）。
 
 ## 5. 执行委派（`dsh_exec`）
 

@@ -7,7 +7,7 @@ import { loadSparseApi } from './dsh-tools.mjs';
 import { getSharedRuntime, resolveJobsRoot } from './job-runtime.mjs';
 import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,6 +27,18 @@ import { readonlyReadBatch, readonlySearch } from './readonly-io.mjs';
 import { loadReadonlyWorkspaceRoots } from './readonly-roots.mjs';
 import { WaitReceiptStore, resolveWaitId } from './wait-receipt.mjs';
 import { planChunks } from './chunk-planner.mjs';
+import { parseAllowRoots, ALLOW_ROOTS_ENV } from './dialogue-workspace-policy.mjs';
+import {
+  POLICY_CODES as WORKSPACE_POLICY_CODES,
+  POLICY_SCOPES as WORKSPACE_POLICY_SCOPES,
+  WorkspacePolicy,
+  resolveSessionIdReference,
+} from './workspace-policy.mjs';
+import {
+  CapabilityHealthRegistry,
+  buildBridgeHealth,
+} from './capability-health.mjs';
+import { detectZstdCapability } from './zstd-decoder.mjs';
 
 /** 插件根目录（本文件位于 `<root>/lib/bridge-server.mjs`），供 P-03 代码新鲜度扫描。 */
 const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -56,6 +68,7 @@ import {
   isLoopbackHostHeader,
   resolveDiscoveryFile,
   verifyDomainSecret,
+  verifySecret,
   writeDiscoveryAtomic,
 } from './protocol.mjs';
 import { resolveRequiredDomain } from './capability-manifest.mjs';
@@ -70,6 +83,7 @@ export const DEFAULT_CLI_RUN_PERMISSION_PROFILE = 'workspace';
  * B4 的统一等待契约只读它做预算收敛，不改变实际等待行为。
  */
 export const WAIT_TURN_MAX_MS = 300_000;
+export const EXEC_STATUS_PATH = '/v1/exec/status';
 
 /**
  * `/bridge/cli/run` 的默认权限档：未显式传时统一 workspace，
@@ -79,6 +93,277 @@ export function resolveCliRunPermissionProfile(body) {
   const requested =
     body && typeof body.permissionProfile === 'string' ? body.permissionProfile.trim() : '';
   return PERMISSION_PROFILES.includes(requested) ? requested : DEFAULT_CLI_RUN_PERMISSION_PROFILE;
+}
+
+/* ------------------------------------------------------------------ *
+ * Wave P0-B2：会话级可恢复权限状态机
+ * ------------------------------------------------------------------ */
+
+export const SESSION_PERMISSION_STATES = Object.freeze([
+  'pending',
+  'confirmed',
+  'retryable',
+  'degraded-readonly',
+  'denied',
+  'revoked',
+]);
+
+const SESSION_TRANSITIONS = Object.freeze({
+  pending: new Set(['confirmed', 'retryable', 'denied', 'revoked']),
+  confirmed: new Set(['retryable', 'degraded-readonly', 'denied', 'revoked']),
+  retryable: new Set(['confirmed', 'retryable', 'degraded-readonly', 'denied', 'revoked']),
+  'degraded-readonly': new Set(['confirmed', 'retryable', 'denied', 'revoked']),
+  denied: new Set(['confirmed', 'revoked']),
+  revoked: new Set(['confirmed', 'retryable']),
+});
+
+export class SessionPermissionStateMachine {
+  /**
+   * @param {{ verify?: (sessionId: string, record: object) => Promise<any>|any, now?: () => number }} [options]
+   */
+  constructor(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    this.verify = typeof opts.verify === 'function' ? opts.verify : null;
+    this.now = typeof opts.now === 'function' ? opts.now : () => Date.now();
+    /** @type {Map<string, object>} */
+    this.sessions = new Map();
+  }
+
+  #id(sessionId) {
+    return typeof sessionId === 'string' ? sessionId.trim() : '';
+  }
+
+  set(sessionId, state, details = {}) {
+    const id = this.#id(sessionId);
+    if (id === '') return null;
+    const nextState = SESSION_PERMISSION_STATES.includes(state) ? state : 'retryable';
+    const existing = this.sessions.get(id);
+    const extra = details && typeof details === 'object' ? details : {};
+    const transitions = existing ? SESSION_TRANSITIONS[existing.state] : null;
+    if (existing && transitions && !transitions.has(nextState)) {
+      // Keep an explicit terminal denial/revocation sticky unless re-validated.
+      return { ...existing };
+    }
+    const record = {
+      sessionId: id,
+      state: nextState,
+      recoverable: nextState === 'retryable' || nextState === 'degraded-readonly' || nextState === 'pending',
+      reason: typeof extra.reason === 'string' ? extra.reason : '',
+      code: typeof extra.code === 'string' ? extra.code : '',
+      updatedAt: Number(this.now()) || Date.now(),
+      ...(extra.permissionMode ? { permissionMode: extra.permissionMode } : {}),
+      ...(extra.approvalPolicy ? { approvalPolicy: extra.approvalPolicy } : {}),
+      details: {
+        ...(existing?.details && typeof existing.details === 'object' ? existing.details : {}),
+        ...extra,
+      },
+    };
+    this.sessions.set(id, record);
+    return { ...record };
+  }
+
+  get(sessionId) {
+    const id = this.#id(sessionId);
+    const record = this.sessions.get(id);
+    return record ? { ...record, details: { ...(record.details || {}) } } : null;
+  }
+
+  stateOf(sessionId) {
+    const id = this.#id(sessionId);
+    return this.sessions.get(id)?.state || 'confirmed';
+  }
+
+  isConfirmed(sessionId) {
+    return this.stateOf(sessionId) === 'confirmed';
+  }
+
+  isBlocked(sessionId) {
+    const record = this.get(sessionId);
+    return Boolean(record) && record.state !== 'confirmed';
+  }
+
+  markConfirmed(sessionId, details = {}) {
+    return this.#force(sessionId, 'confirmed', details);
+  }
+
+  markRetryable(sessionId, details = {}) {
+    return this.#force(sessionId, 'retryable', details);
+  }
+
+  markDegradedReadonly(sessionId, details = {}) {
+    return this.#force(sessionId, 'degraded-readonly', details);
+  }
+
+  markDenied(sessionId, details = {}) {
+    return this.#force(sessionId, 'denied', details);
+  }
+
+  markRevoked(sessionId, details = {}) {
+    return this.#force(sessionId, 'revoked', details);
+  }
+
+  #force(sessionId, state, details) {
+    const id = this.#id(sessionId);
+    if (id === '') return null;
+    const existing = this.sessions.get(id);
+    const extra = details && typeof details === 'object' ? details : {};
+    const record = {
+      sessionId: id,
+      state,
+      recoverable: state === 'retryable' || state === 'degraded-readonly' || state === 'pending',
+      reason: typeof extra.reason === 'string' ? extra.reason : '',
+      code: typeof extra.code === 'string' ? extra.code : '',
+      updatedAt: Number(this.now()) || Date.now(),
+      ...(extra.permissionMode
+        ? { permissionMode: extra.permissionMode }
+        : existing?.permissionMode
+          ? { permissionMode: existing.permissionMode }
+          : {}),
+      ...(extra.approvalPolicy
+        ? { approvalPolicy: extra.approvalPolicy }
+        : existing?.approvalPolicy
+          ? { approvalPolicy: existing.approvalPolicy }
+          : {}),
+      details: {
+        ...(existing?.details && typeof existing.details === 'object' ? existing.details : {}),
+        ...extra,
+      },
+    };
+    this.sessions.set(id, record);
+    return { ...record };
+  }
+
+  /**
+   * 宿主恢复后自动重新验证：仅对可恢复状态执行，成功后迁移到 confirmed。
+   * @param {string} sessionId
+   */
+  async revalidate(sessionId) {
+    const id = this.#id(sessionId);
+    if (id === '') return null;
+    const existing = this.get(id);
+    if (!existing) return null;
+    if (!['pending', 'retryable', 'degraded-readonly', 'revoked'].includes(existing.state)) {
+      return existing;
+    }
+    if (typeof this.verify !== 'function') {
+      return this.markConfirmed(id, { reason: 'no verifier configured' });
+    }
+    try {
+      const verdict = await Promise.resolve(this.verify(id, existing));
+      if (verdict === true || verdict?.verified === true) {
+        return this.markConfirmed(id, { reason: 'host recovered' });
+      }
+      if (verdict && verdict.denied === true) {
+        return this.markDenied(id, { reason: verdict.error || verdict.reason || 'permission denied' });
+      }
+      return this.markRetryable(id, {
+        reason: verdict?.error || verdict?.reason || existing.reason || 'permission not confirmed',
+      });
+    } catch (error) {
+      return this.markRetryable(id, {
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  snapshot() {
+    const out = {};
+    for (const [id, record] of this.sessions) out[id] = record.state;
+    return out;
+  }
+}
+
+export function createSessionPermissionStateMachine(options = {}) {
+  return new SessionPermissionStateMachine(options);
+}
+
+/* ------------------------------------------------------------------ *
+ * 可选模块可恢复加载器（失败不永久缓存）
+ * ------------------------------------------------------------------ */
+
+const DEFAULT_MODULE_RETRY_MS = 5000;
+
+export function createRecoverableModuleLoader(loader, options = {}) {
+  if (typeof loader !== 'function') {
+    throw new TypeError('createRecoverableModuleLoader requires a loader function');
+  }
+  const opts = options && typeof options === 'object' ? options : {};
+  const retryMs =
+    Number.isFinite(Number(opts.retryMs)) && Number(opts.retryMs) > 0
+      ? Math.floor(Number(opts.retryMs))
+      : DEFAULT_MODULE_RETRY_MS;
+  const maxRetryMs =
+    Number.isFinite(Number(opts.maxRetryMs)) && Number(opts.maxRetryMs) > 0
+      ? Math.floor(Number(opts.maxRetryMs))
+      : retryMs * 8;
+  const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
+  let cached = null;
+  let inflight = null;
+  let lastError = '';
+  let failures = 0;
+  let retryAfter = 0;
+
+  return {
+    async load() {
+      if (cached) return cached;
+      if (inflight) return inflight;
+      const current = Number(now());
+      if (lastError && Number.isFinite(current) && current < retryAfter) {
+        return { __loadError: lastError, __retryAfter: retryAfter, __degraded: true, __failures: failures };
+      }
+      inflight = Promise.resolve()
+        .then(() => loader())
+        .then((mod) => {
+          if (mod && typeof mod === 'object' && typeof mod.__loadError === 'string' && mod.__loadError) {
+            throw new Error(mod.__loadError);
+          }
+          cached = mod;
+          failures = 0;
+          lastError = '';
+          retryAfter = 0;
+          try {
+            opts.onSuccess?.(mod);
+          } catch {
+            /* observer failures must not poison loading */
+          }
+          return mod;
+        })
+        .catch((error) => {
+          failures += 1;
+          lastError = error instanceof Error ? error.message : String(error);
+          const backoff = Math.min(retryMs * Math.max(1, failures), maxRetryMs);
+          const base = Number(now());
+          retryAfter = (Number.isFinite(base) ? base : Date.now()) + backoff;
+          try {
+            opts.onFailure?.(lastError, failures);
+          } catch {
+            /* observer failures must not poison loading */
+          }
+          return { __loadError: lastError, __retryAfter: retryAfter, __degraded: true, __failures: failures };
+        })
+        .finally(() => {
+          inflight = null;
+        });
+      return inflight;
+    },
+    reset() {
+      cached = null;
+      inflight = null;
+      lastError = '';
+      failures = 0;
+      retryAfter = 0;
+    },
+    status() {
+      return {
+        loaded: Boolean(cached),
+        loading: Boolean(inflight),
+        degraded: Boolean(lastError) && !cached,
+        lastError,
+        failures,
+        retryAfter,
+      };
+    },
+  };
 }
 
 /**
@@ -344,84 +629,6 @@ function findWorkspaceByPathDetailed(workspaceRegistry, targetPath) {
 
 function findWorkspaceByPath(workspaceRegistry, targetPath) {
   return findWorkspaceByPathDetailed(workspaceRegistry, targetPath).matched;
-}
-
-// 并发自动登记去重（根治「同一新目录并发建会话 → 重复 create → 降级 cwd → 未分组」）：
-// WeakMap 按 workspaceRegistry 实例隔离，避免不同单测/不同注册表之间串台；
-// 内层 Map 以 normalizePathKey 归一化路径为键，缓存「正在登记中」的 Promise。
-const inFlightWorkspaceRegistrations = new WeakMap();
-
-function inFlightMapFor(workspaceRegistry) {
-  let map = inFlightWorkspaceRegistrations.get(workspaceRegistry);
-  if (!map) {
-    map = new Map();
-    inFlightWorkspaceRegistrations.set(workspaceRegistry, map);
-  }
-  return map;
-}
-
-// 同一归一化路径的并发请求共享同一次 create：首个请求真正登记，其余 await 同一个 Promise，
-// 保证 N 个并发 create-session 只产生 1 个工作区、且全部拿到同一个 workspaceId。
-async function autoRegisterWorkspaceForPath(workspaceRegistry, targetPath) {
-  if (!workspaceRegistry || typeof workspaceRegistry.create !== 'function') {
-    return { workspaceId: '', created: false, title: '' };
-  }
-  const trimmedTarget = trimStr(targetPath);
-  // 非对象 registry 无法作为 WeakMap 键；空路径不可能登记成功：两者都直接走单次登记。
-  if (!trimmedTarget || (typeof workspaceRegistry !== 'object' && typeof workspaceRegistry !== 'function')) {
-    return await performWorkspaceRegistration(workspaceRegistry, targetPath);
-  }
-  // 与 findWorkspaceByPathDetailed 同口径：先 resolve 再归一，同一目录的不同写法合并到同一个键。
-  const key = normalizePathKey(resolve(trimmedTarget));
-  const inFlight = inFlightMapFor(workspaceRegistry);
-  const pending = inFlight.get(key);
-  if (pending) return await pending;
-
-  const task = performWorkspaceRegistration(workspaceRegistry, targetPath);
-  inFlight.set(key, task);
-  try {
-    return await task;
-  } finally {
-    // 只清理自己写入的那一条，避免与后续同键登记互相覆盖。
-    if (inFlight.get(key) === task) inFlight.delete(key);
-  }
-}
-
-// T7 第三级（去重后的实际登记动作）：未命中时把 cwd 自动登记为命名工作区。
-// 方案 B 命名：默认标题 `BridgeLab · <目录名>`。
-// 返回值三态明确：`created === true` 仅当「创建前按路径未命中 + 创建后拿到 workspaceId」，
-// 供调用方判定是否记入生命周期登记（防并发误认领用户工作区）。
-async function performWorkspaceRegistration(workspaceRegistry, targetPath) {
-  const miss = { workspaceId: '', created: false, title: '' };
-  if (!workspaceRegistry || typeof workspaceRegistry.create !== 'function') return miss;
-  // 创建前再确认一次：竞态下另一个请求可能已登记，此时绝不能标成「桥新建」。
-  const before = findWorkspaceByPathDetailed(workspaceRegistry, targetPath);
-  if (before.matched && trimStr(before.matched.id)) {
-    return {
-      workspaceId: trimStr(before.matched.id),
-      created: false,
-      title: trimStr(before.matched.title),
-    };
-  }
-  const parts = String(targetPath || '').split(/[\\/]+/).filter(Boolean);
-  const base = parts.length ? parts[parts.length - 1] : '';
-  const title = base ? `${BRIDGE_LAB_TITLE_PREFIX}${base}` : '';
-  const attempts = title ? [[targetPath, title], [targetPath]] : [[targetPath]];
-  for (const args of attempts) {
-    let created = null;
-    try {
-      created = await workspaceRegistry.create(...args);
-    } catch {
-      /* 换下一组参数重试 */
-    }
-    const directId = trimStr(created?.id ?? created?.workspaceId);
-    if (directId) return { workspaceId: directId, created: true, title };
-    const after = findWorkspaceByPathDetailed(workspaceRegistry, targetPath);
-    if (after.matched && trimStr(after.matched.id)) {
-      return { workspaceId: trimStr(after.matched.id), created: true, title };
-    }
-  }
-  return miss;
 }
 
 /** 生命周期登记文件路径：config > env > 与自定义 discoveryFile 同目录 > 默认 `~/.dsh/dsh-agy-bridge-lifecycle.json`。 */
@@ -868,11 +1075,6 @@ const MCP_TOOLS = [
           description:
             "Optional approval policy: 'never' auto-approves workspace-scoped work, 'ask' restores prompts, 'inherit' leaves it untouched; omitted falls back to the bridge config defaultSessionApprovalPolicy (ask).",
         },
-        autoRegisterWorkspace: {
-          type: 'boolean',
-          description:
-            'When cwd matches no registered workspace or its subtree, auto-register it as a named workspace (default true). false forces plain cwd binding.',
-        },
         forceNew: {
           type: 'boolean',
           description:
@@ -1267,24 +1469,13 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
       }
     }
   } else if (requestedCwd) {
-    // 仅 cwd（T7 三级解析）：精确命中 → 祖先工作区 → 自动登记 → 降级 cwd。
+    // 仅 cwd（T7 三级解析）：精确命中 → 祖先工作区 → 降级 cwd；绝不自动登记工作区。
     const target = resolve(requestedCwd);
     const { matched, resolution } = findWorkspaceByPathDetailed(workspaceRegistry, target);
     if (matched && trimStr(matched.id)) {
       resolvedWorkspaceId = trimStr(matched.id);
       workspaceResolution = resolution || 'exact';
-    } else if (opts.autoRegisterWorkspace !== false) {
-      const auto = await autoRegisterWorkspaceForPath(workspaceRegistry, target);
-      if (auto.workspaceId) {
-        resolvedWorkspaceId = auto.workspaceId;
-        workspaceResolution = 'auto-registered';
-        workspaceAutoRegistered = true;
-        workspaceCreatedByBridge = auto.created === true;
-        workspaceRegisteredTitle = auto.title || '';
-        workspaceRegisteredKind = 'temporary';
-      }
-    }
-    if (!resolvedWorkspaceId) {
+    } else {
       resolvedCwd = target;
       workspaceResolution = 'cwd';
     }
@@ -1300,29 +1491,10 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
       /* 目录不可建时降级为 cwd */
     }
     const colabResolved = findWorkspaceByPathDetailed(workspaceRegistry, colab.path);
-    let matched = colabResolved.matched;
-    let colabAutoRegistered = false;
-    if (!matched && workspaceRegistry && typeof workspaceRegistry.create === 'function') {
-      try {
-        // 契约 §3.1：registry.create(path, title?)，title 为字符串第二参（已从 DSH 源码核实）。
-        await workspaceRegistry.create(colab.path, colab.title);
-      } catch {
-        try {
-          await workspaceRegistry.create(colab.path);
-        } catch {
-          /* ignore; 下面重新解析，失败则降级 cwd */
-        }
-      }
-      const afterCreate = findWorkspaceByPathDetailed(workspaceRegistry, colab.path);
-      matched = afterCreate.matched;
-      colabAutoRegistered = Boolean(matched && trimStr(matched.id));
-    }
+    const matched = colabResolved.matched;
     if (matched && trimStr(matched.id)) {
       resolvedWorkspaceId = trimStr(matched.id);
-      workspaceResolution = colabAutoRegistered ? 'auto-registered' : colabResolved.resolution || 'exact';
-      workspaceAutoRegistered = colabAutoRegistered;
-      // 默认 BridgeLab/CoLab 是根工作区：登记为 root，永不进入临时工作区清理。
-      workspaceCreatedByBridge = colabAutoRegistered;
+      workspaceResolution = colabResolved.resolution || 'exact';
       workspaceRegisteredTitle = colab.title;
       workspaceRegisteredKind = 'root';
     } else {
@@ -1393,7 +1565,24 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
         approvalPolicy: wantApprovalPolicy,
       });
 
-  if (!permission.verified) deps.blockSession?.(newSessionId);
+  if (!permission.verified) {
+    if (typeof deps.markSessionPermission === 'function') {
+      deps.markSessionPermission(newSessionId, 'retryable', {
+        code: 'PERMISSION_NOT_CONFIRMED',
+        reason: permission.note || 'permission not confirmed',
+        permissionMode: wantPermissionMode,
+        approvalPolicy: wantApprovalPolicy,
+        recoverable: true,
+      });
+    } else {
+      deps.blockSession?.(newSessionId);
+    }
+  } else if (typeof deps.markSessionPermission === 'function') {
+    deps.markSessionPermission(newSessionId, 'confirmed', {
+      permissionMode: wantPermissionMode,
+      approvalPolicy: wantApprovalPolicy,
+    });
+  }
   let appliedTitle = '';
   const title = trimStr(opts.title);
   if (!reused && title && typeof sessionController.rename === 'function') {
@@ -1573,8 +1762,18 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
   return {
     ok: !promptError,
     permissionConfirmed: permission.verified,
+    permissionState: permission.verified ? 'confirmed' : 'retryable',
     requestedApprovalPolicy: wantApprovalPolicy,
-    ...(promptError ? { status: 409, code: promptError, error: permission.note || promptError } : {}),
+    ...(promptError
+      ? {
+          status: 403,
+          httpStatus: 403,
+          code: promptError,
+          error: permission.note || promptError,
+          permissionState: 'retryable',
+          recoverable: true,
+        }
+      : {}),
     sessionId: newSessionId,
     workspaceId: resolvedWorkspaceId || null,
     cwd: resolvedCwd || null,
@@ -1641,6 +1840,8 @@ const QUOTE_ERROR_HTTP = Object.freeze({
   AMBIGUOUS_SESSION_ID: 409,
   PROVIDER_DISABLED: 403,
   WORKSPACE_SCOPE_DENIED: 403,
+  SESSION_WORKSPACE_MISMATCH: 403,
+  SESSION_CLIENT_MISMATCH: 403,
   SESSION_NOT_FOUND: 404,
   TURN_NOT_FOUND: 404,
   RANGE_NOT_FOUND: 404,
@@ -1715,29 +1916,24 @@ async function handleQuoteRequest(body) {
  *
  * 用动态 `import()` 而不是顶层静态导入是**故意的**：这两个模块属于内核对话库
  * （`dialogue-library.mjs` / `dialogue-sync-scheduler.mjs`），与桥的其余能力解耦。
- * 模块尚未随内核落地、或加载本身抛错时，四条对话路由降级为显式 503，
- * 桥的其余能力（context / quote / wait / exec / job）继续照常工作。
+ * P0-B2：加载失败只标 degraded，绝不永久缓存失败结果；退避窗口后可重新 import。
  *
  * @returns {Promise<Record<string, any>>} 模块命名空间；失败时返回带 `__loadError` 的对象
  */
-let dialogueLibraryModulePromise = null;
+const dialogueLibraryModuleLoader = createRecoverableModuleLoader(
+  () => import('./dialogue-library.mjs'),
+  { retryMs: Number(process.env.DSH_BRIDGE_MODULE_RETRY_MS) || DEFAULT_MODULE_RETRY_MS },
+);
 function importDialogueLibraryModule() {
-  if (dialogueLibraryModulePromise === null) {
-    dialogueLibraryModulePromise = import('./dialogue-library.mjs').catch((error) => ({
-      __loadError: error instanceof Error ? error.message : String(error),
-    }));
-  }
-  return dialogueLibraryModulePromise;
+  return dialogueLibraryModuleLoader.load();
 }
 
-let dialogueSchedulerModulePromise = null;
+const dialogueSchedulerModuleLoader = createRecoverableModuleLoader(
+  () => import('./dialogue-sync-scheduler.mjs'),
+  { retryMs: Number(process.env.DSH_BRIDGE_MODULE_RETRY_MS) || DEFAULT_MODULE_RETRY_MS },
+);
 function importDialogueSchedulerModule() {
-  if (dialogueSchedulerModulePromise === null) {
-    dialogueSchedulerModulePromise = import('./dialogue-sync-scheduler.mjs').catch((error) => ({
-      __loadError: error instanceof Error ? error.message : String(error),
-    }));
-  }
-  return dialogueSchedulerModulePromise;
+  return dialogueSchedulerModuleLoader.load();
 }
 
 /** 有界等待：超时不取消对端，只是不再阻塞 `close()`。 */
@@ -1787,6 +1983,12 @@ export async function startBridgeServer(ctx, store, config = {}) {
     typeof config.execSecret === 'string' && config.execSecret.trim()
       ? config.execSecret.trim()
       : generatedScopedSecrets.execSecret || generateSecret();
+  // D1：可信用户 Hook 通道专用凭据。只随本机 discovery 文件下发给真实 hook 进程；
+  // 普通 HTTP 请求仅持 read/exec 密钥不能自签 intent-grant。
+  const hookSecret =
+    typeof config.hookSecret === 'string' && config.hookSecret.trim()
+      ? config.hookSecret.trim()
+      : generateSecret();
   const instanceId = `dshb_${randomUUID().slice(0, 12)}`;
   const startedAtMs = Date.now();
   // 启动时刻的源码构建指纹：运行期间源码若再变化，/bridge/status 的 stale 会变 true，
@@ -1858,6 +2060,261 @@ export async function startBridgeServer(ctx, store, config = {}) {
       jobReconcile = null;
     }
   }
+
+  // ── P1-A: exec job ownership ledger (client/session scoped, persisted) ────
+  /** @type {Map<string, {clientId: string, callerSessionId: string, provider: string, action: string}>} */
+  const bridgeJobOwners = new Map();
+  const jobOwnersFile = join(
+    jobRuntime.jobsRoot || resolveJobsRoot(config.jobsRoot),
+    'job-owners.json',
+  );
+  try {
+    const raw = JSON.parse(readFileSync(jobOwnersFile, 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [jobId, owner] of Object.entries(raw)) {
+        if (!owner || typeof owner !== 'object') continue;
+        const clientId = trimStr(owner.clientId);
+        if (clientId === '') continue;
+        bridgeJobOwners.set(jobId, {
+          clientId,
+          callerSessionId: trimStr(owner.callerSessionId),
+          provider: trimStr(owner.provider),
+          action: trimStr(owner.action),
+        });
+      }
+    }
+  } catch {
+    /* no ownership ledger yet */
+  }
+
+  function persistJobOwners() {
+    try {
+      mkdirSync(dirname(jobOwnersFile), { recursive: true });
+      writeFileSync(jobOwnersFile, JSON.stringify(Object.fromEntries(bridgeJobOwners)), 'utf8');
+    } catch {
+      /* ownership persistence is best-effort; in-memory ownership still holds */
+    }
+  }
+
+  function recordJobOwner(jobId, caller, extra = {}) {
+    const id = trimStr(jobId);
+    if (id === '') return;
+    bridgeJobOwners.set(id, {
+      clientId: trimStr(caller && caller.clientId),
+      callerSessionId: trimStr(caller && caller.callerSessionId),
+      provider: trimStr(extra.provider),
+      action: trimStr(extra.action),
+    });
+    while (bridgeJobOwners.size > 4096) {
+      const first = bridgeJobOwners.keys().next().value;
+      if (first === undefined) break;
+      bridgeJobOwners.delete(first);
+    }
+    persistJobOwners();
+  }
+
+  function lookupJobOwner(jobId, jobRecord) {
+    const id = trimStr(jobId);
+    const stored = bridgeJobOwners.get(id);
+    if (stored && trimStr(stored.clientId) !== '') return stored;
+    const record = jobRecord && typeof jobRecord === 'object' ? jobRecord : {};
+    const meta =
+      record.metadata && typeof record.metadata === 'object' && !Array.isArray(record.metadata)
+        ? record.metadata
+        : record.job && record.job.metadata && typeof record.job.metadata === 'object'
+          ? record.job.metadata
+          : null;
+    if (meta && trimStr(meta.clientId) !== '') {
+      return {
+        clientId: trimStr(meta.clientId),
+        callerSessionId: trimStr(meta.callerSessionId),
+        provider: trimStr(record.provider || record.job?.provider),
+        action: trimStr(record.action || record.job?.action),
+      };
+    }
+    const direct = trimStr(record.clientId ?? record.owner ?? record.ownerClientId);
+    if (direct !== '') return { clientId: direct, callerSessionId: '', provider: '', action: '' };
+    return null;
+  }
+
+  function denyJobOwnership(jobId, provider, owner, detail = '') {
+    return {
+      status: 403,
+      body: {
+        ok: false,
+        code: 'JOB_OWNERSHIP_DENIED',
+        provider,
+        jobId,
+        ...(owner && owner.clientId ? { owner: owner.clientId } : {}),
+        recoverable: false,
+        httpStatus: 403,
+        error:
+          detail ||
+          `job ${jobId} belongs to another client${owner && owner.clientId ? ` (${owner.clientId})` : ''}`,
+      },
+    };
+  }
+
+  function checkJobOwnership(caller, jobId, options = {}) {
+    const id = trimStr(jobId);
+    const owner = lookupJobOwner(id, options.jobRecord);
+    if (!owner) return null;
+    const callerClient = trimStr(caller && caller.clientId).toLowerCase();
+    const ownerClient = trimStr(owner.clientId).toLowerCase();
+    if (callerClient === '' || ownerClient === '' || callerClient !== ownerClient) {
+      return denyJobOwnership(id, options.provider, owner, `job ${id} belongs to another client`);
+    }
+    const callerSession = trimStr(caller && caller.callerSessionId);
+    const ownerSession = trimStr(owner.callerSessionId);
+    if (callerSession === '' || ownerSession === '' || callerSession !== ownerSession) {
+      return denyJobOwnership(id, options.provider, owner, `job ${id} belongs to another session`);
+    }
+    return null;
+  }
+
+  function requireJobCaller(req, body) {
+    const caller = readonlyCallerFromRequest(req, body);
+    if (trimStr(caller.clientId) === '' || trimStr(caller.callerSessionId) === '') {
+      return {
+        ok: false,
+        outcome: {
+          status: 403,
+          body: {
+            ok: false,
+            code: 'CALLER_SESSION_REQUIRED',
+            error: 'clientId and callerSessionId are required to prove exec job ownership',
+            recoverable: false,
+            httpStatus: 403,
+          },
+        },
+      };
+    }
+    return { ok: true, caller };
+  }
+
+  async function handleExecStatus(req, body) {
+    const identity = requireJobCaller(req, body);
+    if (!identity.ok) return identity.outcome;
+    const caller = identity.caller;
+    const source = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+    const jobId = trimStr(source.jobId);
+    if (jobId === '') {
+      return {
+        status: 400,
+        body: { ok: false, code: 'EXEC_JOB_ID_REQUIRED', jobId: null, error: 'jobId is required' },
+      };
+    }
+    const visible = jobRuntime.getJob(jobId, { includePrompt: false });
+    if (!visible || visible.ok !== true) {
+      return {
+        status: 404,
+        body: { ok: false, code: 'EXEC_JOB_NOT_FOUND', jobId, error: `unknown exec job: ${jobId}` },
+      };
+    }
+    const record = visible.job && typeof visible.job === 'object' ? visible.job : visible;
+    const provider = trimStr(visible.provider ?? record.provider).toLowerCase();
+    const action = trimStr(visible.action ?? record.action).toLowerCase();
+    const owner = lookupJobOwner(jobId, record);
+    if (provider !== '' && provider !== 'dsh') {
+      return denyJobOwnership(jobId, 'dsh', owner, `job ${jobId} belongs to provider ${provider}`);
+    }
+    if (action !== '' && action !== 'exec') {
+      return denyJobOwnership(jobId, 'dsh', owner, `job ${jobId} is not an exec job (${action})`);
+    }
+    const denied = checkJobOwnership(caller, jobId, { provider: 'dsh', jobRecord: record });
+    if (denied) return denied;
+
+    const requestedAction = trimStr(source.action).toLowerCase();
+    let waitMs = 0;
+    const rawWait = source.waitTimeoutMs;
+    if (rawWait !== undefined && rawWait !== null && rawWait !== '') {
+      const numeric = Number(rawWait);
+      if (Number.isFinite(numeric) && numeric > 0) waitMs = Math.min(600_000, Math.floor(numeric));
+    } else if (requestedAction === 'wait') {
+      waitMs = 120_000;
+    }
+    let snapshot = record;
+    let waitStatus = trimStr(record.status) || 'unknown';
+    if (waitMs > 0 && !['completed', 'failed', 'cancelled', 'timed_out', 'orphaned'].includes(waitStatus)) {
+      const waited = await jobRuntime.waitJob(jobId, { timeoutMs: waitMs, includePrompt: false });
+      if (waited && typeof waited === 'object') {
+        if (waited.job && typeof waited.job === 'object') snapshot = waited.job;
+        const waitedTask = trimStr(waited.taskStatus) || trimStr(snapshot.status);
+        waitStatus = trimStr(waited.waitStatus) === 'timeout' ? 'timeout' : waitedTask || waitStatus;
+      }
+    }
+    const status = trimStr(snapshot.status) || waitStatus;
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        jobId: trimStr(snapshot.jobId) || jobId,
+        status,
+        taskStatus: status,
+        waitStatus,
+        provider: trimStr(snapshot.provider) || 'dsh',
+        action: trimStr(snapshot.action) || 'exec',
+        ...(snapshot.resultPath ? { resultPath: snapshot.resultPath } : {}),
+        ...(snapshot.error ? { error: snapshot.error } : {}),
+        job: snapshot,
+      },
+    };
+  }
+
+  async function handleExecHttp(req, body) {
+    const source = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+    if (trimStr(source.jobId) !== '') return handleExecStatus(req, source);
+    if (source.async === true) {
+      const identity = requireJobCaller(req, source);
+      if (!identity.ok) return identity.outcome;
+      const caller = identity.caller;
+      const execTarget =
+        trimStr(source.file) || trimStr(source.cwd) || trimStr(source.workspaceRoot) || process.cwd();
+      const execPolicy = authorizeWorkspacePolicy('exec', {
+        targetPath: execTarget,
+        ...(trimStr(source.cwd) ? { cwd: trimStr(source.cwd) } : {}),
+        ...(trimStr(source.workspaceRoot) ? { workspaceRoot: trimStr(source.workspaceRoot) } : {}),
+        caller,
+      });
+      if (!execPolicy.ok) return { status: 403, body: execPolicy };
+      const submitted = jobRuntime.submitJob({
+        provider: 'dsh',
+        action: 'exec',
+        workspaceRoot: trimStr(source.cwd) || trimStr(source.workspaceRoot) || process.cwd(),
+        ...(trimStr(source.requestId) ? { requestId: trimStr(source.requestId) } : {}),
+        prompt: trimStr(source.file) || trimStr(source.command) || 'dsh_exec',
+        metadata: {
+          clientId: caller.clientId,
+          callerSessionId: caller.callerSessionId,
+          source: 'dsh_exec',
+        },
+        run: async () => {
+          const result = await executeBridgeTool('dsh_exec', { ...source, async: false });
+          return { ok: result?.ok !== false, text: result?.text || formatExecResult(result), data: result };
+        },
+      });
+      if (!submitted || submitted.ok !== true) {
+        return { status: 400, body: submitted || { ok: false, code: 'SUBMIT_FAILED' } };
+      }
+      recordJobOwner(submitted.jobId, caller, { provider: 'dsh', action: 'exec' });
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          async: true,
+          jobId: submitted.jobId,
+          status: submitted.status || submitted.taskStatus || 'queued',
+          ...(submitted.requestId ? { requestId: submitted.requestId } : {}),
+          ...(submitted.reused === true ? { reused: true } : {}),
+          job: submitted.job || submitted,
+        },
+      };
+    }
+    const out = await executeBridgeTool('dsh_exec', source);
+    const policyDenied = out?.httpStatus === 403 || out?.status === 403;
+    const clientError = EXEC_CLIENT_ERROR_CODES.has(out?.code);
+    return { status: policyDenied ? 403 : clientError ? 400 : 200, body: out };
+  }
   // LT-6 测试接缝：只允许注入「读配额快照」的函数，生产默认仍走 usage-probe 缓存，
   // 不引入任何写路径或安全敞口。`config.getQuotaSnapshot` 与 `config.deps.getQuotaSnapshot` 都认。
   const getQuotaSnapshot =
@@ -1866,6 +2323,87 @@ export async function startBridgeServer(ctx, store, config = {}) {
       : typeof config.deps?.getQuotaSnapshot === 'function'
         ? config.deps.getQuotaSnapshot
         : getCachedAgyUsage;
+
+  // ── Wave P0-B2：L0/L1/L2 能力健康注册表（无凭据快照 BrainHealth）──────────
+  const capabilityHealth =
+    config.capabilityHealth instanceof CapabilityHealthRegistry
+      ? config.capabilityHealth
+      : new CapabilityHealthRegistry(typeof config.now === 'function' ? { now: config.now } : {});
+  function seedInitialCapability(name, status, details = {}) {
+    const current = typeof capabilityHealth.get === 'function' ? capabilityHealth.get(name) : null;
+    if (
+      current &&
+      (current.status !== 'unavailable' ||
+        (Number(current.consecutiveFailures) || 0) > 0 ||
+        (Number(current.circuitOpenUntil) || 0) > 0)
+    ) {
+      return;
+    }
+    if (status === 'ready') {
+      capabilityHealth.markReady(name, details);
+    } else if (status === 'degraded') {
+      capabilityHealth.markDegraded(name, { ...details, countFailure: false });
+    }
+  }
+
+  for (const name of ['Transport', 'Auth', 'WorkspacePolicy', 'Health']) {
+    seedInitialCapability(name, 'ready');
+  }
+  seedInitialCapability('ReadonlyIO', 'ready');
+  seedInitialCapability('Exec', 'ready');
+  seedInitialCapability('Drivers', 'ready');
+  if (getService(ctx, 'sessionController')) seedInitialCapability('Session', 'ready');
+  else seedInitialCapability('Session', 'degraded', { error: 'DSH sessionController service is unavailable' });
+  let sqliteHealthy = false;
+  let sqliteReason = 'sqlite ledger unavailable';
+  if (deltaLedger) {
+    const sqlHealth =
+      typeof deltaLedger.getHealthSnapshot === 'function' ? deltaLedger.getHealthSnapshot() : null;
+    const isSqlDegraded = sqlHealth
+      ? sqlHealth.degraded === true || sqlHealth.ready === false || sqlHealth.status !== 'ready'
+      : Boolean(deltaLedger._degraded);
+    if (isSqlDegraded) {
+      sqliteReason =
+        (sqlHealth && (sqlHealth.lastError || sqlHealth.code)) ||
+        (deltaLedger._degraded && deltaLedger._degraded.message) ||
+        'sqlite ledger degraded';
+      seedInitialCapability('SQLite', 'degraded', { error: sqliteReason });
+    } else {
+      sqliteHealthy = true;
+      seedInitialCapability('SQLite', 'ready');
+    }
+  } else {
+    seedInitialCapability('SQLite', 'degraded', { error: sqliteReason });
+  }
+  try {
+    const zstdCap = detectZstdCapability({ disableCli: true });
+    if (zstdCap && zstdCap.available) {
+      seedInitialCapability('Zstd', 'ready');
+    } else {
+      seedInitialCapability('Zstd', 'degraded', {
+        error: (zstdCap && zstdCap.reasonCode) || 'zstd decoder unavailable',
+      });
+    }
+  } catch (error) {
+    seedInitialCapability('Zstd', 'degraded', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  if (sqliteHealthy) {
+    seedInitialCapability('Ledger', 'ready');
+  } else {
+    seedInitialCapability('Ledger', 'degraded', { error: sqliteReason });
+  }
+  seedInitialCapability('Economy', 'ready');
+
+  // ── Wave P0-B2：WorkspacePolicy 唯一授权入口（分域隔离）──────────────────
+  const workspacePolicy =
+    config.workspacePolicy instanceof WorkspacePolicy
+      ? config.workspacePolicy
+      : new WorkspacePolicy({
+          bootId: instanceId,
+          home: typeof config.home === 'string' && config.home.trim() ? config.home.trim() : homedir(),
+        });
 
   // ── Wave 3：对话库 + 同步调度器（可注入；构造失败 fail-soft → 503）────────
   // 两条注入缝：`config.dialogueLibrary` / `config.dialogueSyncScheduler` 直接替换实现
@@ -1878,21 +2416,32 @@ export async function startBridgeServer(ctx, store, config = {}) {
     typeof config.dialogueArchiveRoot === 'string' ? config.dialogueArchiveRoot.trim() : '';
 
   let dialogueLibrary = null;
+  let dialogueLibraryError = '';
   if (config.dialogueLibrary && typeof config.dialogueLibrary === 'object') {
     dialogueLibrary = config.dialogueLibrary;
+    capabilityHealth.markReady('DialogueLibrary');
   } else {
     try {
       const mod = await importDialogueLibraryModule();
-      if (typeof mod?.createDialogueLibrary === 'function') {
+      if (mod?.__loadError) {
+        dialogueLibraryError = String(mod.__loadError);
+        capabilityHealth.markDegraded('DialogueLibrary', dialogueLibraryError);
+      } else if (typeof mod?.createDialogueLibrary === 'function') {
         dialogueLibrary = mod.createDialogueLibrary({
           // 双端仓：只有 dsh / agy 两个宿主，绝不带第三端 surface。
           product: 'dual',
           ...(dialogueProviders ? { providers: dialogueProviders } : {}),
           ...(dialogueArchiveRoot === '' ? {} : { archiveRoot: resolve(dialogueArchiveRoot) }),
         });
+        capabilityHealth.markReady('DialogueLibrary');
+      } else {
+        dialogueLibraryError = 'dialogue library module has no createDialogueLibrary export';
+        capabilityHealth.markDegraded('DialogueLibrary', dialogueLibraryError);
       }
-    } catch {
+    } catch (error) {
+      dialogueLibraryError = error instanceof Error ? error.message : String(error);
       dialogueLibrary = null;
+      capabilityHealth.markDegraded('DialogueLibrary', dialogueLibraryError);
     }
   }
 
@@ -1906,7 +2455,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
     const pollIntervalMs = Number(config.dialoguePollIntervalMs);
     try {
       const mod = await importDialogueSchedulerModule();
-      if (typeof mod?.createDialogueSyncScheduler === 'function') {
+      if (mod?.__loadError) {
+        capabilityHealth.markDegraded('ProgressUI', mod.__loadError);
+      } else if (typeof mod?.createDialogueSyncScheduler === 'function') {
         dialogueSyncScheduler = mod.createDialogueSyncScheduler({
           syncFn: (runOptions) =>
             library && typeof library.sync === 'function'
@@ -1915,10 +2466,160 @@ export async function startBridgeServer(ctx, store, config = {}) {
           ...(dialogueProviders ? { defaultProviders: dialogueProviders } : {}),
           ...(Number.isFinite(pollIntervalMs) && pollIntervalMs >= 0 ? { pollIntervalMs } : {}),
         });
+        capabilityHealth.markReady('ProgressUI');
+      } else {
+        capabilityHealth.markDegraded('ProgressUI', 'dialogue scheduler module has no factory export');
+      }
+    } catch (error) {
+      dialogueSyncScheduler = null;
+      capabilityHealth.markDegraded('ProgressUI', error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  /** 可恢复加载：路由发现库缺失时允许退避后重试，而不是永久 503。 */
+  async function ensureDialogueLibrary() {
+    if (dialogueLibrary) return dialogueLibrary;
+    if (config.dialogueLibrary && typeof config.dialogueLibrary === 'object') {
+      dialogueLibrary = config.dialogueLibrary;
+      return dialogueLibrary;
+    }
+    try {
+      const mod = await importDialogueLibraryModule();
+      if (mod?.__loadError) {
+        dialogueLibraryError = String(mod.__loadError);
+        capabilityHealth.markDegraded('DialogueLibrary', dialogueLibraryError);
+        return null;
+      }
+      if (typeof mod?.createDialogueLibrary !== 'function') return null;
+      dialogueLibrary = mod.createDialogueLibrary({
+        product: 'dual',
+        ...(dialogueProviders ? { providers: dialogueProviders } : {}),
+        ...(dialogueArchiveRoot === '' ? {} : { archiveRoot: resolve(dialogueArchiveRoot) }),
+      });
+      dialogueLibraryError = '';
+      capabilityHealth.markReady('DialogueLibrary');
+      return dialogueLibrary;
+    } catch (error) {
+      dialogueLibraryError = error instanceof Error ? error.message : String(error);
+      capabilityHealth.markDegraded('DialogueLibrary', dialogueLibraryError);
+      return null;
+    }
+  }
+
+  async function ensureDialogueScheduler() {
+    if (dialogueSyncScheduler) return dialogueSyncScheduler;
+    if (config.dialogueSyncScheduler && typeof config.dialogueSyncScheduler === 'object') {
+      dialogueSyncScheduler = config.dialogueSyncScheduler;
+      return dialogueSyncScheduler;
+    }
+    try {
+      const library = await ensureDialogueLibrary();
+      const mod = await importDialogueSchedulerModule();
+      if (mod?.__loadError) {
+        capabilityHealth.markDegraded('ProgressUI', mod.__loadError);
+        return null;
+      }
+      if (typeof mod?.createDialogueSyncScheduler !== 'function') return null;
+      const pollIntervalMs = Number(config.dialoguePollIntervalMs);
+      dialogueSyncScheduler = mod.createDialogueSyncScheduler({
+        syncFn: (runOptions) =>
+          library && typeof library.sync === 'function'
+            ? library.sync(runOptions)
+            : { ok: false, code: 'LIBRARY_UNAVAILABLE', error: 'dialogue library is not available' },
+        ...(dialogueProviders ? { defaultProviders: dialogueProviders } : {}),
+        ...(Number.isFinite(pollIntervalMs) && pollIntervalMs >= 0 ? { pollIntervalMs } : {}),
+      });
+      capabilityHealth.markReady('ProgressUI');
+      return dialogueSyncScheduler;
+    } catch (error) {
+      capabilityHealth.markDegraded('ProgressUI', error instanceof Error ? error.message : String(error));
+      return null;
+    }
+  }
+
+  /**
+   * 把当前服务端权威来源同步进 WorkspacePolicy（分域隔离）：
+   *   - execRoots: config.allowedWorkspaces / execRoots / 宿主 workspaceRegistry；
+   *   - readonlyRoots: 持久化只读授权（永不升级为 exec）；
+   *   - dialogueRoots: 对话归档根 / config.dialogueRoots / DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS，
+   *     绝不进入 execRoots 或 readonlyRoots。
+   */
+  function syncWorkspacePolicyRoots() {
+    const addExec = (root) => {
+      if (typeof root === 'string' && root.trim() !== '') {
+        workspacePolicy.addExecRoot({ root: root.trim(), source: 'host' });
+      }
+    };
+    for (const root of Array.isArray(config.allowedWorkspaces) ? config.allowedWorkspaces : []) addExec(root);
+    for (const root of Array.isArray(config.execRoots) ? config.execRoots : []) addExec(root);
+    try {
+      const workspaceRegistry = getService(ctx, 'workspaceRegistry');
+      if (workspaceRegistry && typeof workspaceRegistry.list === 'function') {
+        for (const record of workspaceRegistry.list()) addExec(record?.path);
       }
     } catch {
-      dialogueSyncScheduler = null;
+      /* 注册表不可用时不贡献根，绝不因此让对话路由失败 */
     }
+    let persistedReadonly = [];
+    try {
+      persistedReadonly = loadReadonlyWorkspaceRoots();
+    } catch {
+      persistedReadonly = [];
+    }
+    for (const root of persistedReadonly) {
+      if (typeof root === 'string' && root.trim() !== '') {
+        workspacePolicy.addReadonlyRoot({ root: root.trim(), source: 'user-explicit' });
+      }
+    }
+    if (dialogueArchiveRoot !== '') {
+      workspacePolicy.addDialogueRoot({ root: dialogueArchiveRoot, source: 'dialogue-only' });
+    }
+    for (const root of Array.isArray(config.dialogueRoots) ? config.dialogueRoots : []) {
+      if (typeof root === 'string' && root.trim() !== '') {
+        workspacePolicy.addDialogueRoot({ root: root.trim(), source: 'dialogue-only' });
+      }
+    }
+    let envDialogueRoots = [];
+    try {
+      envDialogueRoots = parseAllowRoots(process.env[ALLOW_ROOTS_ENV]);
+    } catch {
+      envDialogueRoots = [];
+    }
+    for (const root of envDialogueRoots) {
+      workspacePolicy.addDialogueRoot({ root, source: 'dialogue-only' });
+    }
+    for (const root of Array.isArray(config.deniedRoots) ? config.deniedRoots : []) {
+      workspacePolicy.addDeniedRoot(root);
+    }
+  }
+  syncWorkspacePolicyRoots();
+
+  function policyFailure(result) {
+    const code =
+      typeof result?.code === 'string' && result.code
+        ? result.code
+        : WORKSPACE_POLICY_CODES.PERMISSION_DENIED;
+    return {
+      ...(result && typeof result === 'object' ? result : {}),
+      ok: false,
+      httpStatus: 403,
+      status: 403,
+      code,
+      error: result?.error || result?.reason || code,
+      recoverable: result?.recoverable === true,
+    };
+  }
+
+  /** 所有路径权限统一经 WorkspacePolicy（失败统一 HTTP 403）。 */
+  function authorizeWorkspacePolicy(permission, input = {}) {
+    syncWorkspacePolicyRoots();
+    const opts = input && typeof input === 'object' ? input : {};
+    const result = workspacePolicy.authorizePath({
+      ...opts,
+      permission,
+      caller: opts.caller && typeof opts.caller === 'object' ? opts.caller : { bootId: instanceId },
+    });
+    return result?.ok === true ? result : policyFailure(result);
   }
 
   /**
@@ -1951,14 +2652,29 @@ export async function startBridgeServer(ctx, store, config = {}) {
     return roots;
   }
 
+  /** 当前持久执行根（只读路由按 R1-C 契约作为 execRoots 传入；绝不含租约或对话根）。 */
+  function currentWorkspaceRoots() {
+    syncWorkspacePolicyRoots();
+    return workspacePolicy.listExecRoots();
+  }
+
+  function normalizeCallerClientId(value) {
+    return typeof value === 'string' ? value.trim().toLowerCase() : '';
+  }
+
   /**
-   * Roots authorized for `/bridge/readonly/*` only: the exec-boundary roots
-   * plus persisted read-only grants. This list is NEVER fed back into
-   * `registeredWorkspaceRoots()` or any exec/write route.
+   * Roots authorized for `/bridge/readonly/*` only: readonlyRoots + execRoots
+   * (read derivation) + session read/exec leases. dialogueRoots 永不进入此集合。
    *
+   * R2：租约根必须严格按调用方 `clientId`、会话 `callerSessionId`、`bootId`、
+   * 有效期与 `policyVersion` 过滤；调用方身份不全时绝不并入任何租约根，
+   * 防止跨会话 / 过期 / 旧 boot / 旧策略租约泄漏。
+   *
+   * @param {{clientId?: string, callerSessionId?: string, bootId?: string}|null} [caller]
    * @returns {string[]}
    */
-  function currentReadonlyWorkspaceRoots() {
+  function currentReadonlyWorkspaceRoots(caller = null) {
+    syncWorkspacePolicyRoots();
     const roots = [];
     const seen = new Set();
     const push = (root) => {
@@ -1969,15 +2685,133 @@ export async function startBridgeServer(ctx, store, config = {}) {
       seen.add(key);
       roots.push(value);
     };
-    for (const root of registeredWorkspaceRoots()) push(root);
-    let persisted = [];
+    for (const root of workspacePolicy.listReadonlyRoots()) push(root);
+    for (const root of workspacePolicy.listExecRoots()) push(root);
+    const callerClientId = normalizeCallerClientId(caller?.clientId);
+    const callerSessionId = typeof caller?.callerSessionId === 'string' ? caller.callerSessionId.trim() : '';
+    const callerBootId = typeof caller?.bootId === 'string' ? caller.bootId.trim() : '';
+    if (callerClientId === '' || callerSessionId === '') return roots;
+    if (callerBootId !== '' && callerBootId !== workspacePolicy.bootId) return roots;
+    const nowMs = Date.now();
     try {
-      persisted = loadReadonlyWorkspaceRoots();
+      for (const lease of workspacePolicy.leases.values()) {
+        if (!lease || (lease.type !== 'read' && lease.type !== 'exec')) continue;
+        if (lease.bootId !== workspacePolicy.bootId) continue;
+        if (lease.policyVersion !== workspacePolicy.policyVersion) continue;
+        if (!(Number(lease.expiresAt) > nowMs)) continue;
+        if (normalizeCallerClientId(lease.clientId) !== callerClientId) continue;
+        if (trimStr(lease.callerSessionId) !== callerSessionId) continue;
+        push(lease.workspaceRoot);
+      }
     } catch {
-      persisted = [];
+      /* ignore lease iteration failures */
     }
-    for (const root of persisted) push(root);
     return roots;
+  }
+
+  /** 从请求 header / body 提取只读路由的调用方身份（clientId + callerSessionId）。 */
+  function readonlyCallerFromRequest(req, body) {
+    const input = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+    const headers = req && typeof req.headers === 'object' && req.headers ? req.headers : {};
+    const headerText = (name) => {
+      const value = headers[name];
+      return typeof value === 'string' ? value.trim() : '';
+    };
+    return {
+      clientId:
+        headerText('x-dsh-client-id') ||
+        trimStr(input.clientId),
+      callerSessionId:
+        headerText('x-dsh-caller-session-id') ||
+        headerText('x-dsh-conversation-id') ||
+        trimStr(input.callerSessionId) ||
+        trimStr(input.conversationId),
+      bootId: workspacePolicy.bootId,
+    };
+  }
+
+  /**
+   * 调用方「已验证的当前工作区」：只接受请求显式声明的 currentWorkspace
+   * （header 或 body.currentWorkspace），且必须能通过 WorkspacePolicy 的 read 授权；
+   * 绝不以 body.cwd 反推 defaultCwd。
+   */
+  function verifiedDefaultCwd(req, body, caller) {
+    const input = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+    const headers = req && typeof req.headers === 'object' && req.headers ? req.headers : {};
+    const headerText = (name) => {
+      const value = headers[name];
+      return typeof value === 'string' ? value.trim() : '';
+    };
+    const raw =
+      headerText('x-dsh-current-workspace') ||
+      trimStr(input.currentWorkspace) ||
+      trimStr(input.workspaceRoot);
+    if (raw === '') return '';
+    const verdict = authorizeWorkspacePolicy('read', {
+      targetPath: raw,
+      cwd: raw,
+      caller,
+    });
+    if (!verdict.ok) return '';
+    return trimStr(verdict.canonicalPath) || trimStr(verdict.workspaceRoot);
+  }
+
+  // ── Wave P0-B2：会话级可恢复权限状态机（按 sessionId 隔离）───────────────
+  const permissionStates = new SessionPermissionStateMachine({
+    verify: async (sessionId, record) => {
+      const mode =
+        record?.permissionMode ||
+        record?.details?.permissionMode ||
+        trimStr(config.defaultSessionPermissionMode) ||
+        DEFAULT_SESSION_PERMISSION_MODE;
+      const approval =
+        record?.approvalPolicy ||
+        record?.details?.approvalPolicy ||
+        trimStr(config.defaultSessionApprovalPolicy) ||
+        DEFAULT_SESSION_APPROVAL_POLICY;
+      const result = await applySessionPermissions(ctx, sessionId, {
+        permissionMode: mode,
+        approvalPolicy: approval,
+      });
+      if (result?.verified === true) {
+        capabilityHealth.markReady('Session');
+        return { verified: true };
+      }
+      capabilityHealth.markDegraded('Session', result?.note || 'permission not confirmed');
+      return { verified: false, error: result?.note || 'permission not confirmed' };
+    },
+  });
+
+  /** 发送 prompt 前复核；宿主恢复后自动重新验证并回到 confirmed。 */
+  async function ensureSessionPermission(sessionId) {
+    const id = trimStr(sessionId);
+    if (id === '') return { confirmed: false, state: 'pending', code: 'SESSION_ID_REQUIRED', recoverable: true };
+    const record = permissionStates.get(id);
+    if (!record) return { confirmed: true, state: 'confirmed', recovered: false };
+    if (record.state === 'confirmed') return { confirmed: true, state: 'confirmed', recovered: false };
+    if (['pending', 'retryable', 'degraded-readonly', 'revoked'].includes(record.state)) {
+      const updated = await permissionStates.revalidate(id);
+      if (updated?.state === 'confirmed') {
+        return { confirmed: true, state: 'confirmed', recovered: true };
+      }
+    }
+    const state = permissionStates.stateOf(id);
+    const code =
+      state === 'revoked'
+        ? 'PERMISSION_REVOKED'
+        : state === 'denied'
+          ? 'PERMISSION_DENIED'
+          : 'PERMISSION_NOT_CONFIRMED';
+    const recoverable = state !== 'denied';
+    return {
+      confirmed: false,
+      state,
+      code,
+      recoverable,
+      error: recoverable
+        ? 'Session permission is not confirmed yet; retry after the host recovers.'
+        : 'Session permission was denied by policy.',
+    };
   }
 
   // ── 进度签名与 context 游标去重 ────────────────────────────────────────────
@@ -2105,8 +2939,6 @@ export async function startBridgeServer(ctx, store, config = {}) {
     };
   }
 
-  const blockedSessions = new Set();
-
   /** 该会话是否有未决 ask/approval（查询失败时保守返回 true，宁可不归档）。 */
   function hasPendingDecisionsForSession(targetSessionId) {
     try {
@@ -2131,13 +2963,57 @@ export async function startBridgeServer(ctx, store, config = {}) {
     workspaceRegistry: getService(ctx, 'workspaceRegistry'),
     isSessionRunning: (id) => isSessionRunning(id),
     hasPendingDecisions: (id) => hasPendingDecisionsForSession(id),
-    isBlocked: (id) => blockedSessions.has(id),
+    isBlocked: (id) => permissionStates.isBlocked(id),
     config,
   });
   lifecycle.start();
 
   async function createSession(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
+    // ── Wave P0-R2 R3：建会话目标无条件经 WorkspacePolicy 校验（无执行根即拒绝）──
+    // 不再因 execRoots 为空而跳过检查，也不再对任何 caller cwd 做自动注册。
+    {
+      const requestedCwd = trimStr(opts.cwd);
+      const requestedWorkspaceId = trimStr(opts.workspaceId);
+      let requestedWorkspaceRoot = trimStr(opts.workspaceRoot);
+      if (!requestedWorkspaceRoot && requestedWorkspaceId) {
+        const matched = findWorkspaceById(getService(ctx, 'workspaceRegistry'), requestedWorkspaceId);
+        requestedWorkspaceRoot = trimStr(matched?.path);
+      }
+      if (requestedWorkspaceId !== '' && requestedWorkspaceRoot === '') {
+        return {
+          ...policyFailure({
+            code: WORKSPACE_POLICY_CODES.WORKSPACE_UNREGISTERED,
+            error: 'workspaceId does not map to an authorized workspace root',
+            recoverable: false,
+          }),
+          ok: false,
+        };
+      }
+      let targetCwd = requestedCwd;
+      const targetRoot = requestedWorkspaceRoot;
+      if (targetCwd === '' && targetRoot === '') {
+        // 默认落 CoLab/BridgeLab：默认路径同样必须已被显式授权，绝不隐式扩权。
+        targetCwd = resolveColabTarget({
+          colabWorkspacePath: config.colabWorkspacePath ?? config.deps?.colabWorkspacePath,
+          colabWorkspaceTitle: config.colabWorkspaceTitle ?? config.deps?.colabWorkspaceTitle,
+        }).path;
+      }
+      const verdict = authorizeWorkspacePolicy('exec', {
+        ...(targetCwd !== '' ? { targetPath: targetCwd, cwd: targetCwd } : {}),
+        ...(targetRoot !== '' ? { workspaceRoot: targetRoot } : {}),
+        ...(targetCwd === '' && targetRoot !== '' ? { targetPath: targetRoot } : {}),
+      });
+      if (!verdict.ok) {
+        return {
+          ...verdict,
+          ok: false,
+          status: 403,
+          httpStatus: 403,
+          recoverable: verdict.recoverable === true,
+        };
+      }
+    }
     // ── Wave B2 Chunk 1：可选冻结验收契约（verifyContract 或扁平字段）──────────
     const verifyContractRaw =
       opts.verifyContract && typeof opts.verifyContract === 'object' && !Array.isArray(opts.verifyContract)
@@ -2304,8 +3180,16 @@ export async function startBridgeServer(ctx, store, config = {}) {
     try {
       out = await createDshSession(ctx, store, opts, {
         config,
+        colabWorkspacePath: config.colabWorkspacePath ?? config.deps?.colabWorkspacePath,
+        colabWorkspaceTitle: config.colabWorkspaceTitle ?? config.deps?.colabWorkspaceTitle,
         lifecycle,
-        blockSession: id => blockedSessions.add(id),
+        markSessionPermission: (id, state, details) => {
+          if (state === 'confirmed') permissionStates.markConfirmed(id, details || {});
+          else if (state === 'denied') permissionStates.markDenied(id, details || {});
+          else if (state === 'degraded-readonly') permissionStates.markDegradedReadonly(id, details || {});
+          else if (state === 'revoked') permissionStates.markRevoked(id, details || {});
+          else permissionStates.markRetryable(id, details || {});
+        },
         defaultSessionPermissionMode: config.defaultSessionPermissionMode,
         defaultSessionApprovalPolicy: config.defaultSessionApprovalPolicy,
         sendPromptToDsh,
@@ -4211,9 +5095,40 @@ export async function startBridgeServer(ctx, store, config = {}) {
       title: trimStr(body.title),
       permissionMode: trimStr(body.permissionMode),
       approvalPolicy: trimStr(body.approvalPolicy),
-      autoRegisterWorkspace:
-        typeof body.autoRegisterWorkspace === 'boolean' ? body.autoRegisterWorkspace : undefined,
     };
+
+    // Wave P0-R2：逐块 cwd/workspaceRoot 统一经 WorkspacePolicy 裁决，契约内任一块越界即整轮拒绝，
+    // 确保 403 时零创建、零派发（不仅限于 Wave 0）。
+    for (const rawChunk of rawChunks) {
+      if (!rawChunk || typeof rawChunk !== 'object' || Array.isArray(rawChunk)) continue;
+      const chunkId = trimStr(rawChunk.chunkId);
+      const chunk = chunkId !== '' && rawById.has(chunkId) ? rawById.get(chunkId) : rawChunk;
+      const chunkCwd = pickText(chunk, 'cwd', base.cwd);
+      const chunkWorkspaceRoot =
+        trimStr(chunk.workspaceRoot) || trimStr(body.workspaceRoot) || trimStr(contractInput?.workspaceRoot);
+      if (chunkCwd === '' && chunkWorkspaceRoot === '') continue;
+      const verdict = authorizeWorkspacePolicy('exec', {
+        ...(chunkCwd !== '' ? { targetPath: chunkCwd, cwd: chunkCwd } : {}),
+        ...(chunkWorkspaceRoot !== ''
+          ? { workspaceRoot: chunkWorkspaceRoot, ...(chunkCwd === '' ? { targetPath: chunkWorkspaceRoot } : {}) }
+          : {}),
+      });
+      if (!verdict.ok) {
+        return {
+          ...plan,
+          ok: false,
+          httpStatus: 403,
+          code: verdict.code,
+          error: verdict.error,
+          recoverable: verdict.recoverable === true,
+          ...(chunkId !== '' ? { deniedChunkId: chunkId } : {}),
+          dispatchedWave: 0,
+          remainingWaves: plan.waves.slice(1),
+          dispatched: [],
+          targets: [],
+        };
+      }
+    }
 
     const dispatched = await Promise.all(
       wave0.map(async (chunkId) => {
@@ -4227,11 +5142,6 @@ export async function startBridgeServer(ctx, store, config = {}) {
         if (permissionMode !== '') options.permissionMode = permissionMode;
         const approvalPolicy = pickText(chunk, 'approvalPolicy', base.approvalPolicy);
         if (approvalPolicy !== '') options.approvalPolicy = approvalPolicy;
-        const autoRegister =
-          typeof chunk.autoRegisterWorkspace === 'boolean'
-            ? chunk.autoRegisterWorkspace
-            : base.autoRegisterWorkspace;
-        if (typeof autoRegister === 'boolean') options.autoRegisterWorkspace = autoRegister;
 
         let created;
         try {
@@ -4748,8 +5658,19 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
     const targetId = trimStr(sessionId) || store.getBoundSession(conversationId);
     if (!targetId) return missingTarget();
-    if (blockedSessions.has(targetId)) return { ok: false, status: 409, code: 'PERMISSION_NOT_CONFIRMED',
-      error: 'Create a new session with a supported permission policy.' };
+    const permissionCheck = await ensureSessionPermission(targetId);
+    if (!permissionCheck.confirmed) {
+      return {
+        ok: false,
+        status: 403,
+        httpStatus: 403,
+        code: permissionCheck.code || 'PERMISSION_NOT_CONFIRMED',
+        error: permissionCheck.error || 'Session permission is not confirmed.',
+        permissionState: permissionCheck.state || 'retryable',
+        recoverable: permissionCheck.recoverable !== false,
+        sessionId: targetId,
+      };
+    }
     const initial = await confirmedSession(targetId);
     let isRunningNow = initial?.running ?? null;
     if (isRunningNow === null && (interrupt || !trimStr(sessionId))) return unknownState(targetId);
@@ -4920,6 +5841,14 @@ export async function startBridgeServer(ctx, store, config = {}) {
       case 'dsh_create_session':
         return await createSession({ ...args, messagesMode: normalizeMessagesMode(args.messagesMode) });
       case 'dsh_exec': {
+        const execTarget =
+          trimStr(args.file) || trimStr(args.cwd) || trimStr(args.workspaceRoot) || process.cwd();
+        const execPolicy = authorizeWorkspacePolicy('exec', {
+          targetPath: execTarget,
+          ...(trimStr(args.cwd) ? { cwd: trimStr(args.cwd) } : {}),
+          ...(trimStr(args.workspaceRoot) ? { workspaceRoot: trimStr(args.workspaceRoot) } : {}),
+        });
+        if (!execPolicy.ok) return execPolicy;
         const result = await runDelegatedExec({
           command: args.command,
           file: args.file,
@@ -5207,6 +6136,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
   /** `GET|POST /bridge/dialogue-library/list` */
   async function handleDialogueList(params) {
+    await ensureDialogueLibrary();
     if (!dialogueLibrary) return dialogueUnavailable('list');
     const request = dialoguePolicyOptions(params);
     putDialogueFilter(request, 'providers', dialogueList(params.providers));
@@ -5232,6 +6162,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
   /** `GET|POST /bridge/dialogue-library/search` */
   async function handleDialogueSearch(params) {
+    await ensureDialogueLibrary();
     if (!dialogueLibrary) return dialogueUnavailable('search');
     const request = dialoguePolicyOptions(params);
     putDialogueFilter(request, 'query', dialogueText(params.query));
@@ -5260,6 +6191,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
   /** `GET /bridge/dialogue-library/status` —— 库健康 + 调度器状态（+ 可选单 Job）。 */
   async function handleDialogueStatus(params) {
+    await ensureDialogueLibrary();
     if (!dialogueLibrary) return dialogueUnavailable('status');
     const jobId = dialogueText(params.jobId);
 
@@ -5294,6 +6226,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
    * 因此这里只白名单转发显式字段，`force` 一律丢弃（纵深防御，不依赖调度器再剥）。
    */
   async function handleDialogueSync(params) {
+    await ensureDialogueScheduler();
     if (!dialogueSyncScheduler) return dialogueUnavailable('sync');
     let envelope;
     try {
@@ -5380,6 +6313,36 @@ export async function startBridgeServer(ctx, store, config = {}) {
     };
   }
 
+  function buildBridgeHealthSnapshot(overrides = {}) {
+    const opts = overrides && typeof overrides === 'object' ? overrides : {};
+    // workspaceAuthorized 必须按「当前 cwd」经 WorkspacePolicy 判定，绝不因任意根非空即为 true。
+    const currentCwd =
+      trimStr(opts.cwd) || trimStr(opts.currentWorkspace) || trimStr(opts.workspaceRoot);
+    let workspaceAuthorized = false;
+    if (currentCwd !== '') {
+      workspaceAuthorized = authorizeWorkspacePolicy('read', {
+        targetPath: currentCwd,
+        cwd: currentCwd,
+      }).ok === true;
+    }
+    const snapshot = buildBridgeHealth({
+      registry: capabilityHealth,
+      reachable: true,
+      authenticated: opts.authenticated === true,
+      bootId: instanceId,
+      readonlyAvailable: true,
+      execAvailable: Boolean(getService(ctx, 'sessionController')),
+      workspaceAuthorized,
+      supportedTools: MCP_TOOLS.map((tool) => tool.name),
+      policyVersion: workspacePolicy.policyVersion,
+      now: Date.now(),
+    });
+    return {
+      ...snapshot,
+      service: 'dsh-agy-bridge',
+    };
+  }
+
   const server = http.createServer(async (req, res) => {
     try {
       if (!isLoopbackHostHeader(req.headers.host)) {
@@ -5394,8 +6357,10 @@ export async function startBridgeServer(ctx, store, config = {}) {
       // 安全域最小权限：health 只需任一有效密钥；其余按方法+路径查表，未匹配默认 exec。
       const isReadonlyRoute =
         url.pathname === '/bridge/readonly/read-batch' || url.pathname === '/bridge/readonly/search';
+      const isV1HealthRoute = url.pathname === '/v1/health' && req.method === 'GET';
+      const isIntentGrantRoute = url.pathname === '/v1/dialogue/intent-grant' && req.method === 'POST';
       const requiredDomain =
-        url.pathname === '/bridge/health' || isReadonlyRoute
+        url.pathname === '/bridge/health' || isReadonlyRoute || isV1HealthRoute || isIntentGrantRoute
           ? 'read'
           : resolveRequiredDomain(req.method, url.pathname);
       const domainAuth = verifyDomainSecret(
@@ -5405,10 +6370,27 @@ export async function startBridgeServer(ctx, store, config = {}) {
       );
       const authed = domainAuth.ok === true;
 
+      const healthCurrentCwd =
+        trimStr(url.searchParams.get('cwd')) ||
+        trimStr(url.searchParams.get('currentWorkspace')) ||
+        (typeof req.headers['x-dsh-current-workspace'] === 'string'
+          ? req.headers['x-dsh-current-workspace'].trim()
+          : '');
+
+      // 轻量无凭据健康快照：不含密钥、路径、原始错误等敏感信息。
+      if (isV1HealthRoute) {
+        return sendJson(
+          res,
+          200,
+          buildBridgeHealthSnapshot({ authenticated: authed, cwd: healthCurrentCwd }),
+        );
+      }
+
       if (url.pathname === '/bridge/health' && req.method === 'GET') {
         if (!authed) {
           return sendJson(res, 200, { ok: true, service: 'dsh-agy-bridge' });
         }
+        const snapshot = buildBridgeHealthSnapshot({ authenticated: true, cwd: healthCurrentCwd });
         return sendJson(res, 200, {
           ok: true,
           service: 'dsh-agy-bridge',
@@ -5416,6 +6398,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
           pid: process.pid,
           port: server.address()?.port ?? desiredPort,
           counts: store.snapshotCounts(),
+          health: snapshot,
+          capabilities: snapshot.capabilities,
         });
       }
 
@@ -5429,6 +6413,109 @@ export async function startBridgeServer(ctx, store, config = {}) {
           });
         }
         return sendJson(res, 401, { error: 'Unauthorized: missing or invalid bridge secret' });
+      }
+
+      // ── Wave P0-B2：D1 用户意图 Session ID 单会话只读免审登记 ─────────────
+      if (isIntentGrantRoute) {
+        // D1：只有通过本机 discovery 取得可信用户 Hook 通道凭据的 hook 进程可登记；
+        // 普通请求仅凭 read 密钥（甚至 exec 密钥）一律 403。
+        const providedHookSecret =
+          typeof req.headers['x-dsh-hook-secret'] === 'string'
+            ? req.headers['x-dsh-hook-secret'].trim()
+            : typeof req.headers['x-bridge-hook-secret'] === 'string'
+              ? req.headers['x-bridge-hook-secret'].trim()
+              : '';
+        if (!verifySecret(hookSecret, providedHookSecret)) {
+          return sendJson(
+            res,
+            403,
+            policyFailure({
+              code: WORKSPACE_POLICY_CODES.CHALLENGE_UNTRUSTED_CHANNEL,
+              error: 'intent-grant requires a verified trusted user hook channel credential',
+              recoverable: false,
+            }),
+          );
+        }
+        const body = await readJsonBody(req);
+        const input = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+        const callerSessionId =
+          trimStr(input.callerSessionId) || trimStr(input.conversationId) || trimStr(input.caller_session_id);
+        if (callerSessionId === '') {
+          return sendJson(
+            res,
+            403,
+            policyFailure({
+              code: WORKSPACE_POLICY_CODES.SESSION_ID_PREFIX_INVALID,
+              error: 'callerSessionId is required',
+              recoverable: true,
+            }),
+          );
+        }
+        const rawTargets = Array.isArray(input.targetSessionIds)
+          ? input.targetSessionIds
+          : Array.isArray(input.targetSessionIdsOrPrefixes)
+            ? input.targetSessionIdsOrPrefixes
+            : input.targetSessionId
+              ? [input.targetSessionId]
+              : [];
+        const targets = rawTargets
+          .map((item) => trimStr(item))
+          .filter((item) => item !== '');
+        if (targets.length === 0) {
+          return sendJson(
+            res,
+            403,
+            policyFailure({
+              code: WORKSPACE_POLICY_CODES.SESSION_ID_PREFIX_INVALID,
+              error: 'targetSessionIds must contain at least one session id or prefix',
+              recoverable: true,
+            }),
+          );
+        }
+        const candidates = [];
+        if (Array.isArray(input.candidates)) {
+          for (const item of input.candidates) {
+            const value = trimStr(item);
+            if (value !== '' && !candidates.includes(value)) candidates.push(value);
+          }
+        }
+        try {
+          const sessions = await listSessionsRaw({ includeSubagents: true });
+          for (const session of sessions) {
+            const value = trimStr(session?.sessionId);
+            if (value !== '' && !candidates.includes(value)) candidates.push(value);
+          }
+        } catch {
+          /* 候选集合只辅助前缀解析；解析失败时完整 UUID 仍可登记 */
+        }
+        const clientId = trimStr(input.clientId) || 'agy-plugin';
+        const issued = [];
+        for (const target of targets) {
+          const grant = workspacePolicy.issueUserIntentSessionGrant({
+            bootId: instanceId,
+            clientId,
+            callerSessionId,
+            requestedTarget: target,
+            candidates,
+            scope: WORKSPACE_POLICY_SCOPES.DIALOGUE_SESSION_ONLY,
+            ...(Number.isFinite(Number(input.ttlMs)) && Number(input.ttlMs) > 0
+              ? { ttlMs: Number(input.ttlMs) }
+              : {}),
+          });
+          if (!grant.ok) {
+            return sendJson(res, 403, policyFailure(grant));
+          }
+          issued.push(grant.grant);
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          httpStatus: 200,
+          scope: WORKSPACE_POLICY_SCOPES.DIALOGUE_SESSION_ONLY,
+          grants: issued,
+          grantIds: issued.map((grant) => grant.grantId),
+          source: trimStr(input.source) || 'intent-grant',
+          bootId: instanceId,
+        });
       }
 
       if (url.pathname === '/bridge/stats' && req.method === 'GET') {
@@ -5502,13 +6589,25 @@ export async function startBridgeServer(ctx, store, config = {}) {
       // ── 只读文件 I/O（单桥 secret 鉴权；Worker 隔离搜索；绝不写入）──────────
       if (url.pathname === '/bridge/readonly/read-batch' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        const out = readonlyReadBatch(body, { allowedRoots: currentReadonlyWorkspaceRoots() });
+        const caller = readonlyCallerFromRequest(req, body);
+        const defaultCwd = verifiedDefaultCwd(req, body, caller);
+        const out = readonlyReadBatch(body, {
+          allowedRoots: currentReadonlyWorkspaceRoots(caller),
+          execRoots: currentWorkspaceRoots(),
+          ...(defaultCwd !== '' ? { defaultCwd } : {}),
+        });
         return sendJson(res, out.status, out.body);
       }
 
       if (url.pathname === '/bridge/readonly/search' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        const out = await readonlySearch(body, { allowedRoots: currentReadonlyWorkspaceRoots() });
+        const caller = readonlyCallerFromRequest(req, body);
+        const defaultCwd = verifiedDefaultCwd(req, body, caller);
+        const out = await readonlySearch(body, {
+          allowedRoots: currentReadonlyWorkspaceRoots(caller),
+          execRoots: currentWorkspaceRoots(),
+          ...(defaultCwd !== '' ? { defaultCwd } : {}),
+        });
         return sendJson(res, out.status, out.body);
       }
 
@@ -5566,7 +6665,52 @@ export async function startBridgeServer(ctx, store, config = {}) {
       // 与 /bridge/context 同级读鉴权：能读 context 的调用方才有资格读引用切片。
       if (url.pathname === '/bridge/quote' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        const out = await handleQuoteRequest(body);
+        const input = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+        const callerSessionId =
+          trimStr(input.callerSessionId) ||
+          trimStr(input.conversationId) ||
+          trimStr(req.headers['x-dsh-caller-session-id']) ||
+          trimStr(req.headers['x-dsh-conversation-id']);
+        let quoteBody = body;
+        let dialogueGrant = null;
+        if (callerSessionId !== '' && trimStr(input.sessionId) !== '') {
+          const requestedView =
+            typeof input.view === 'string' && input.view.trim() ? input.view.trim() : 'dialogue';
+          if (requestedView === 'dialogue' || requestedView === 'evidence') {
+            const clientId = trimStr(input.clientId) || 'agy-plugin';
+            const grantVerdict = workspacePolicy.authorizeUserIntentSession({
+              bootId: instanceId,
+              clientId,
+              callerSessionId,
+              targetSessionId: trimStr(input.sessionId),
+              view: requestedView,
+            });
+            if (!grantVerdict.ok) {
+              return sendJson(res, 403, policyFailure(grantVerdict));
+            }
+            dialogueGrant = grantVerdict;
+            // D1 直通：只授权该单个 sessionId 的 dialogue/evidence 只读视图，
+            // 不传 allowedWorkspaces/workspaceRoot，也绝不写入 execRoots。
+            const sanitized = { ...input };
+            delete sanitized.allowedWorkspaces;
+            delete sanitized.workspaceRoot;
+            delete sanitized.callerSessionId;
+            delete sanitized.conversationId;
+            delete sanitized.clientId;
+            quoteBody = sanitized;
+          }
+        }
+        const out = await handleQuoteRequest(quoteBody);
+        if (dialogueGrant) {
+          out.dialogueGrant = {
+            grantId: dialogueGrant.grantId,
+            scope: dialogueGrant.scope,
+            view: dialogueGrant.view,
+            readonlyView: true,
+            canReadFiles: false,
+            canExec: false,
+          };
+        }
         const httpStatus = Number.isInteger(out?.httpStatus) ? out.httpStatus : out?.ok === false ? 400 : 200;
         return sendJson(res, httpStatus, out);
       }
@@ -5959,11 +7103,23 @@ export async function startBridgeServer(ctx, store, config = {}) {
         return sendJson(res, typeof out?.status === 'number' ? out.status : out?.ok === false ? 400 : 200, out);
       }
 
+      if (url.pathname === EXEC_STATUS_PATH && (req.method === 'POST' || req.method === 'GET')) {
+        let body = {};
+        if (req.method === 'GET') {
+          const queryObject = {};
+          for (const [key, value] of url.searchParams) queryObject[key] = value;
+          body = queryObject;
+        } else {
+          body = await readJsonBody(req);
+        }
+        const out = await handleExecStatus(req, body);
+        return sendJson(res, out.status, out.body);
+      }
+
       if (url.pathname === '/bridge/exec' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        const out = await executeBridgeTool('dsh_exec', body);
-        const clientError = EXEC_CLIENT_ERROR_CODES.has(out?.code);
-        return sendJson(res, clientError ? 400 : 200, out);
+        const out = await handleExecHttp(req, body);
+        return sendJson(res, out.status, out.body);
       }
 
       if (url.pathname === '/bridge/prompt-dsh' && req.method === 'POST') {
@@ -6119,7 +7275,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     port: actualPort,
     buildId: startupBuildId,
     secret,
-    secrets: { read: readSecret, exec: execSecret },
+    secrets: { read: readSecret, exec: execSecret, hook: hookSecret },
     startedAt: new Date().toISOString(),
     endpoints: {
       rest: `http://${host}:${actualPort}/bridge`,
@@ -6136,6 +7292,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     secret,
     readSecret,
     execSecret,
+    hookSecret,
     instanceId,
     discoveryFile,
     mcpTools: MCP_TOOLS,

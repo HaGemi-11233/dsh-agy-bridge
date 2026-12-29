@@ -66,13 +66,21 @@ test('第三方 eager MCP 工具 → decision=ask', () => {
 });
 
 test('敏感工具和伪造 dispatcher 参数交回宿主审批', () => {
-  for (const name of ['dsh_create_session', 'dsh_send_message', 'dsh_cancel_turn', 'dsh_exec', 'dsh_approve', 'cli_app_continue']) {
+  for (const name of ['dsh_create_session', 'dsh_send_message', 'dsh_cancel_turn', 'dsh_exec', 'cli_app_continue']) {
     assert.deepEqual(runHook(eager('mcp_dsh-bridge_dsh_' + name)).json, { decision: 'ask' });
     assert.deepEqual(runHook(lazy('dsh-agy-bridge_dsh', name)).json, { decision: 'ask' });
   }
   const foreign = lazy('dsh', 'dsh_wait');
   foreign.toolCall.name = 'command';
   assert.deepEqual(runHook(foreign).json, { decision: 'ask' });
+});
+
+test('dsh_approve 按 tool-catalog 直达宿主审批 → decision=allow', () => {
+  for (const payload of [eager('mcp_dsh-bridge_dsh_dsh_approve'), lazy('dsh-agy-bridge_dsh', 'dsh_approve')]) {
+    const r = runHook(payload);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.json?.decision, 'allow', r.stdout);
+  }
 });
 
 test('双下划线 mcp__dsh-bridge_dsh__dsh_context → decision=allow', () => {

@@ -109,7 +109,7 @@ function simulateTurn(host, sessionId, mutate) {
   session.running = false;
 }
 
-async function withServer(host, fn) {
+async function withServer(host, fn, { allowedWorkspaces = [] } = {}) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lease-http-'));
   const auditFile = path.join(tmpDir, 'audit.jsonl');
   const store = new BridgeStore({ auditFile });
@@ -123,6 +123,7 @@ async function withServer(host, fn) {
     reconcileJobs: false,
     dialogueLibrary: {},
     dialogueSyncScheduler: {},
+    allowedWorkspaces,
     ...FAST_CONFIG,
   });
   const base = `http://127.0.0.1:${srv.port}`;
@@ -232,7 +233,7 @@ test('lease HTTP routes: acquire -> conflict 409 -> heartbeat -> list -> release
 
     const releaseMissing = await postJson(base, headers, '/bridge/leases/release', {});
     assert.equal(releaseMissing.status, 400);
-  });
+  }, { allowedWorkspaces: [root] });
 });
 
 test('POST /bridge/session/create single-writer mutex and concurrent read mode', async (t) => {
@@ -302,7 +303,7 @@ test('POST /bridge/session/create single-writer mutex and concurrent read mode',
     assert.equal(leases.status, 200);
     const modes = leases.json.leases.map((l) => l.mode).sort();
     assert.deepEqual(modes, ['read', 'read', 'write']);
-  });
+  }, { allowedWorkspaces: [root] });
 });
 
 test('turn-end audit cleans created .dsh-context/.dsh-ops, preserves pre-existing ones, releases lease', async (t) => {
@@ -372,7 +373,7 @@ test('turn-end audit cleans created .dsh-context/.dsh-ops, preserves pre-existin
     });
     assert.equal(next.status, 200, JSON.stringify(next.json));
     assert.equal(next.json.ok, true);
-  });
+  }, { allowedWorkspaces: [root] });
 
   // 预先存在的宿主元数据目录属于基线，绝不能被误删。
   const rootWithExisting = makeTempDir(t);
@@ -404,7 +405,7 @@ test('turn-end audit cleans created .dsh-context/.dsh-ops, preserves pre-existin
     assert.equal(fs.existsSync(path.join(rootWithExisting, '.dsh-context/keep.json')), true);
     assert.equal(fs.existsSync(path.join(rootWithExisting, '.dsh-ops')), false);
     assert.deepEqual(waited.json.workspaceAudit.cleanedHostMetadata, ['.dsh-ops']);
-  });
+  }, { allowedWorkspaces: [rootWithExisting] });
 });
 
 test('out-of-scope changes freeze with scope_violation and never roll back business files', async (t) => {
@@ -458,7 +459,7 @@ test('out-of-scope changes freeze with scope_violation and never roll back busin
     // 默认 keepLeaseOnViolation=false：租约仍释放，后续 chunk 可重新拿写租约。
     const leases = await getJson(base, headers, '/bridge/leases');
     assert.equal(leases.json.leases.length, 0);
-  });
+  }, { allowedWorkspaces: [root] });
 });
 
 test('ordinary session without runId/chunkId does lightweight host metadata cleanup only', async (t) => {
@@ -494,7 +495,7 @@ test('ordinary session without runId/chunkId does lightweight host metadata clea
     );
     assert.equal(fs.existsSync(path.join(root, '.dsh-context')), false);
     assert.equal(fs.existsSync(path.join(root, '.dsh-ops')), false);
-  });
+  }, { allowedWorkspaces: [root] });
 
   // 轻量守卫同样不得删除基线已存在的目录。
   const rootExisting = makeTempDir(t);
@@ -522,5 +523,5 @@ test('ordinary session without runId/chunkId does lightweight host metadata clea
     assert.equal(fs.existsSync(path.join(rootExisting, '.dsh-ops')), true);
     assert.equal(fs.existsSync(path.join(rootExisting, '.dsh-ops/keep.md')), true);
     assert.deepEqual(waited.json.cleanedHostMetadata, ['.dsh-context']);
-  });
+  }, { allowedWorkspaces: [rootExisting] });
 });
