@@ -178,12 +178,21 @@ test('classifyTaskComplexity and selectModelForTask pick a fixed single model an
   assert.equal(pinned.pinned, true);
 });
 
-test('selectModelForTask 配额降档：lowestRemainingPct 低于阈值时 complex→medium（Phase 1 逻辑原样）', () => {
+test('selectModelForTask 配额降档：默认不自动降档，显式开启 autoQuotaDowngrade 后 complex→medium', () => {
   const lowQuota = { ok: true, lowestRemainingPct: 5 };
+  const preserved = selectModelForTask({
+    task: '做一次深度架构重构设计方案',
+    engine: 'cli',
+    quotaSnapshot: lowQuota,
+  });
+  assert.equal(preserved.model, MODEL_CATALOG.cli.complex);
+  assert.equal(preserved.quotaDowngraded, undefined);
+
   const downgraded = selectModelForTask({
     task: '做一次深度架构重构设计方案',
     engine: 'cli',
     quotaSnapshot: lowQuota,
+    autoQuotaDowngrade: true,
   });
   assert.equal(downgraded.model, MODEL_CATALOG.cli.medium);
   assert.equal(downgraded.quotaDowngraded, true);

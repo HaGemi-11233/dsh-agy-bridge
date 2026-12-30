@@ -2072,13 +2072,16 @@ export async function startBridgeServer(ctx, store, config = {}) {
         : null;
   // ── B4：共享 JobRuntime ────────────────────────────────────────────────────
   // 与 `dsh-tools.mjs` 的 agy_status / agy_wait / agy_cancel 必须是**同一实例**，
-  // 否则 bridge 侧看到的是另一个 Job 表。job-runtime 按 jobsRoot 做进程级缓存，
-  // 因此两边传同一个 root 即可；测试可注入 `config.jobRuntime` 完全替换。
+  // 否则 bridge 侧看到的是另一个 Job 表，甚至互相把对方的运行中任务判成孤儿。
+  // 同一 Host 内统一走 getSharedRuntime（按规范化 jobsRoot 做进程级缓存，不再新建
+  // 独立内存副本）；测试可注入 `config.jobRuntime` 完全替换。
+  const sharedJobsRoot = resolveJobsRoot(config.jobsRoot);
   const jobRuntime =
     config.jobRuntime && typeof config.jobRuntime === 'object'
       ? config.jobRuntime
-      : getSharedRuntime({ jobsRoot: resolveJobsRoot(config.jobsRoot) });
+      : getSharedRuntime({ jobsRoot: sharedJobsRoot });
   // 启动即收口上一个进程遗留的非终态 Job（判定 orphaned）。纯状态收口，不新增定时器；
+  // 只收口持有者已退出的 boot，仍存活的异构 boot 由 reconcileOrphanedJobs 跳过。
   // 失败不得阻断服务启动。`reconcileJobs === false` 可关闭（测试隔离用）。
   let jobReconcile = null;
   if (config.reconcileJobs !== false) {
@@ -2092,10 +2095,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
   // ── P1-A: exec job ownership ledger (client/session scoped, persisted) ────
   /** @type {Map<string, {clientId: string, callerSessionId: string, provider: string, action: string}>} */
   const bridgeJobOwners = new Map();
-  const jobOwnersFile = join(
-    jobRuntime.jobsRoot || resolveJobsRoot(config.jobsRoot),
-    'job-owners.json',
-  );
+  const jobOwnersFile = join(jobRuntime.jobsRoot || sharedJobsRoot, 'job-owners.json');
   try {
     const raw = JSON.parse(readFileSync(jobOwnersFile, 'utf8'));
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {

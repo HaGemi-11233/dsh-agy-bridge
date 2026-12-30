@@ -91,13 +91,22 @@ test('probeAgyUsage: 失败静默 + 15s 退避内不再拉起', async () => {
   assert.equal(calls, 1, '失败退避内不应重复拉起');
 });
 
-test('selectModelForTask: 5h/7d 分层降档（complex 与 audit）', () => {
+test('selectModelForTask: 5h/7d 分层降档（complex 与 audit，显式开启 autoQuotaDowngrade）', () => {
   const snapshot = (fiveHour, weekly) => ({
     ok: true,
     families: { gemini: { fiveHour: { remainingPct: fiveHour }, weekly: { remainingPct: weekly } } },
     lowestRemainingPct: Math.min(fiveHour, weekly),
   });
-  const base = { task: '做一次深度架构重构设计方案', engine: 'cli' };
+  const base = { task: '做一次深度架构重构设计方案', engine: 'cli', autoQuotaDowngrade: true };
+
+  // 默认关闭自动降档时，即使低配额也保持原模型
+  const defaultPreserved = selectModelForTask({
+    task: base.task,
+    engine: 'cli',
+    quotaSnapshot: snapshot(30, 80),
+  });
+  assert.equal(defaultPreserved.model, 'gemini-4-neon-medium');
+  assert.equal(defaultPreserved.quotaDowngraded, undefined);
 
   const by5h = selectModelForTask({ ...base, quotaSnapshot: snapshot(30, 80) });
   assert.equal(by5h.model, 'gemini-4-hydrogen-medium');
@@ -127,10 +136,15 @@ test('selectModelForTask: 5h/7d 分层降档（complex 与 audit）', () => {
   assert.equal(DEFAULT_WEEKLY_QUOTA_THRESHOLD, 20);
 });
 
-test('selectModelForTask: auto+complex 在低配额下降档，显式 model/flagship 不降档', () => {
+test('selectModelForTask: auto+complex 在显式开启低配额降档时降档，显式 model/flagship 不降档', () => {
   const lowQuota = { ok: true, lowestRemainingPct: 15 };
   const normalQuota = { ok: true, lowestRemainingPct: 76 };
-  const base = { task: '对这份规格做深度架构评审与重构方案设计', complexity: 'complex', engine: 'cli' };
+  const base = {
+    task: '对这份规格做深度架构评审与重构方案设计',
+    complexity: 'complex',
+    engine: 'cli',
+    autoQuotaDowngrade: true,
+  };
 
   const downgraded = selectModelForTask({ ...base, quotaSnapshot: lowQuota });
   assert.equal(downgraded.complexity, 'complex');

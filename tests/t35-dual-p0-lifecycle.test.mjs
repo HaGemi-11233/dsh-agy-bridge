@@ -1165,7 +1165,31 @@ test('agy_run(async): 立即回 jobId、requestId 幂等复用、短 wait 不取
       return status.data.taskStatus === 'running' ? status : null;
     });
 
-    const restartedRuntime = createJobRuntime({ jobsRoot: path.join(sandbox, 'jobs') });
+    const activePeerRuntime = createJobRuntime({ jobsRoot: path.join(sandbox, 'jobs') });
+    const aliveReconcile = activePeerRuntime.reconcileOrphanedJobs();
+    assert.equal(aliveReconcile.ok, true);
+    assert.equal(
+      aliveReconcile.orphanedIds.includes(leftover.data.jobId),
+      false,
+      '原宿主仍在运行且租约存活时，另一实例不得把活任务误判为孤儿',
+    );
+    activePeerRuntime.shutdownAll();
+
+    // 模拟原宿主真实崩溃退出（PID 不存活且租约已过期），新运行时重启对账才会把遗留运行态收口为 orphaned。
+    const ownersDir = path.join(sandbox, 'jobs', '.owners');
+    if (fs.existsSync(ownersDir)) {
+      for (const file of fs.readdirSync(ownersDir)) {
+        const full = path.join(ownersDir, file);
+        const lease = JSON.parse(fs.readFileSync(full, 'utf8'));
+        lease.heartbeatAt = Date.now() - 600_000;
+        lease.released = true;
+        fs.writeFileSync(full, JSON.stringify(lease), 'utf8');
+      }
+    }
+    const restartedRuntime = createJobRuntime({
+      jobsRoot: path.join(sandbox, 'jobs'),
+      isPidAlive: () => false,
+    });
     const reconcile = restartedRuntime.reconcileOrphanedJobs();
     assert.equal(reconcile.ok, true);
     assert.ok(

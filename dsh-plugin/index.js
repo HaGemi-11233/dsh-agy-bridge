@@ -25,9 +25,112 @@ import {
   resolveProgressRulesConfig,
   shouldMountProgressRules,
 } from './lib/progress-rules/index.mjs';
+import {
+  patchSharedSettings,
+  readEffectiveTokenUsageMode,
+  readSharedSettings,
+  rebuildEffectiveSnapshot,
+  resolveSettingsPaths,
+  updateSharedSettings,
+} from './lib/plugin-settings.mjs';
 
 export const name = '@local/dsh-agy-bridge';
 export const inject = [];
+
+/**
+ * Optional Schemastery loader: hosts without `@deepseek-ai/schemastery` must
+ * still activate the plugin. A missing package only disables Config
+ * validation; `apply` remains fully functional.
+ */
+async function loadOptionalSchemastery() {
+  try {
+    const mod = await import('@deepseek-ai/schemastery');
+    const candidate = mod?.default ?? mod?.Schema ?? mod;
+    return typeof candidate === 'function' && typeof candidate.object === 'function'
+      ? candidate
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function schemaWithDefault(schema, value) {
+  try {
+    if (schema && typeof schema.default === 'function') return schema.default(value);
+  } catch {
+    /* optional metadata */
+  }
+  return schema;
+}
+
+function schemaWithDescription(schema, text) {
+  try {
+    if (schema && typeof schema.description === 'function') return schema.description(text);
+  } catch {
+    /* optional metadata */
+  }
+  return schema;
+}
+
+/**
+ * Build the Host config schema. `Schema.object` is non-strict, so all existing
+ * and future plugin fields pass through untouched; `progressRules` keeps its
+ * boolean-or-object shape instead of being flattened into scalar switches.
+ */
+export function createPluginConfigSchema(Schema) {
+  if (!Schema || typeof Schema.object !== 'function') return undefined;
+  try {
+    const tokenUsageMode = schemaWithDescription(
+      schemaWithDefault(Schema.union(['both', 'turn', 'step', 'off']), 'both'),
+      'Token usage display: both, turn, step, or off (default both).',
+    );
+    const progressRules = schemaWithDescription(
+      Schema.union([Schema.boolean(), Schema.object({})]),
+      'Progress rules: boolean or a configuration object (preserved as-is).',
+    );
+    return Schema.object({ tokenUsageMode, progressRules });
+  } catch {
+    return undefined;
+  }
+}
+
+// Top-level await is intentional: the import is optional and failure falls
+// back to `Config = undefined` (no validation, no throw).
+const OptionalSchema = await loadOptionalSchemastery();
+export const Config = createPluginConfigSchema(OptionalSchema);
+
+/**
+ * Explicit settings entry bound to the same path/env resolution as the
+ * startup read. `read` never writes; `update` diffs against the current file
+ * and submits only changed leaf fields.
+ */
+export function createSharedSettingsEntry(defaults = {}) {
+  const base = defaults && typeof defaults === 'object' ? { ...defaults } : {};
+  const merge = (opts) => ({ ...base, ...(opts && typeof opts === 'object' ? opts : {}) });
+  let settingsFile = '';
+  try {
+    settingsFile = resolveSettingsPaths(base).settingsFile;
+  } catch {
+    settingsFile = '';
+  }
+  return {
+    settingsFile,
+    read: (opts = {}) => readSharedSettings(merge(opts)),
+    update: (patch, opts = {}) => updateSharedSettings(patch, merge(opts)),
+    patch: (patch, opts = {}) => updateSharedSettings(patch, merge(opts)),
+    patchSharedSettings: (patch, opts = {}) => updateSharedSettings(patch, merge(opts)),
+    readEffectiveTokenUsageMode: (opts = {}) => readEffectiveTokenUsageMode(merge(opts)),
+    rebuildEffectiveSnapshot: (opts = {}) => rebuildEffectiveSnapshot(merge(opts)),
+  };
+}
+
+export {
+  patchSharedSettings,
+  readEffectiveTokenUsageMode,
+  readSharedSettings,
+  rebuildEffectiveSnapshot,
+  updateSharedSettings,
+};
 
 function sessionIdOf(context) {
   if (typeof context !== 'object' || context === null) return '';
@@ -68,6 +171,20 @@ export function apply(ctx, rawConfig = {}) {
       /* ignore */
     }
   };
+
+  // 共享偏好只在启动时只读加载；默认值绝不回写，只有显式 updateSettings
+  // （或导出的 updateSharedSettings / patchSharedSettings）才会落盘。
+  const sharedSettingsOptions =
+    typeof config.settingsFile === 'string' && config.settingsFile.trim()
+      ? { settingsFile: config.settingsFile.trim() }
+      : {};
+  let initialSharedSettings = { settings: {}, revision: 0, source: 'default' };
+  try {
+    initialSharedSettings = readSharedSettings(sharedSettingsOptions);
+  } catch (err) {
+    logWarn(`shared settings read failed: ${err?.message || err}`);
+  }
+  const settingsEntry = createSharedSettingsEntry(sharedSettingsOptions);
 
   // ── W3-C：SQLite Delta 账本（双端 agy / dsh 用量账本）──────────────────────
   // 构造失败（原生 sqlite 缺失 / 路径不可写）只静默降级为 null，绝不阻塞插件启动；
@@ -235,12 +352,17 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   // 内置 progress-rules：默认开启（config.progressRules !== false），支持 true / false / 配置对象。
+  // 插件配置优先；未配置时沿用共享偏好里保存的对象（不拍平、不改写）。
   // 挂载前先做自动避让，避免与独立安装的 @local/dsh-progress-rules 双重注入。
-  const progressRulesConfig = resolveProgressRulesConfig(config.progressRules);
+  const effectiveProgressRules =
+    config.progressRules !== undefined
+      ? config.progressRules
+      : initialSharedSettings?.settings?.progressRules;
+  const progressRulesConfig = resolveProgressRulesConfig(effectiveProgressRules);
   if (progressRulesConfig !== null) {
     const mountProgressRules = (target) => {
       try {
-        if (!shouldMountProgressRules(target, config.progressRules)) {
+        if (!shouldMountProgressRules(target, effectiveProgressRules)) {
           try {
             ctx.logger?.info?.('[dsh-agy-bridge] standalone progress-rules detected, skipping built-in registration');
           } catch {
@@ -264,5 +386,11 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  return { store, serverReady };
+  return {
+    store,
+    serverReady,
+    settings: settingsEntry,
+    sharedSettings: initialSharedSettings,
+    updateSettings: (patch, opts) => settingsEntry.update(patch, opts),
+  };
 }

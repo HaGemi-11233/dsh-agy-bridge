@@ -3,8 +3,14 @@
  * AGY PostInvocation hook: surface per-step / per-turn token usage inside the
  * native AGY session UI via `injectSteps[].systemMessage.metadata.user_markdown`.
  *
- * Mode is controlled by `DSH_BRIDGE_TOKEN_USAGE_MODE` (default `both`,
- * also `turn` / `step` / `off`).
+ * Mode priority:
+ *   1. Non-empty `DSH_BRIDGE_TOKEN_USAGE_MODE` environment override.
+ *   2. Shared effective snapshot (`dsh-bridge-settings.snapshot.json`) or the
+ *      authoritative `dsh-bridge-settings.json` under
+ *      `$DSH_BRIDGE_SETTINGS_FILE` / `$DSH_BRIDGE_DSH_HOME` / `~/.dsh`.
+ *   3. Default `both`.
+ * Supported values: `both` / `turn` / `step` / `off` (0/false/no/disabled
+ * normalize to `off`). Environment overrides are never persisted.
  *
  * Incremental byte-offset cursor:
  *   - Cache: `${DSH_BRIDGE_POST_INVOCATION_CURSOR_DIR || tmpdir()/dsh-bridge/
@@ -29,8 +35,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   buildPostInvocationMarkdown,
@@ -41,6 +47,100 @@ import {
 
 const CURSOR_VERSION = 1;
 const DISABLED_VALUES = new Set(['off', '0', 'false', 'no', 'disabled']);
+const SHARED_SETTINGS_FILE = 'dsh-bridge-settings.json';
+const SHARED_SNAPSHOT_FILE = 'dsh-bridge-settings.snapshot.json';
+const SHARED_SNAPSHOT_SCOPE = 'dsh-agy-bridge';
+
+function resolveSharedSettingsPaths(env) {
+  const envSource = env && typeof env === 'object' ? env : {};
+  const explicit =
+    typeof envSource.DSH_BRIDGE_SETTINGS_FILE === 'string'
+      ? envSource.DSH_BRIDGE_SETTINGS_FILE.trim()
+      : '';
+  let settingsFile;
+  if (explicit !== '') {
+    settingsFile = resolve(explicit);
+  } else {
+    const dshHome =
+      typeof envSource.DSH_BRIDGE_DSH_HOME === 'string'
+        ? envSource.DSH_BRIDGE_DSH_HOME.trim()
+        : '';
+    settingsFile =
+      dshHome !== ''
+        ? join(resolve(dshHome), SHARED_SETTINGS_FILE)
+        : join(homedir(), '.dsh', SHARED_SETTINGS_FILE);
+  }
+  return {
+    settingsFile,
+    snapshotFile: join(dirname(settingsFile), SHARED_SNAPSHOT_FILE),
+  };
+}
+
+function readJsonObjectFile(file) {
+  try {
+    const raw = readFileSync(file, 'utf8');
+    const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read saved token usage mode. The snapshot is trusted only when its revision
+ * matches the authoritative settings file; otherwise the settings file wins.
+ * Missing/corrupt files fall back to `both`.
+ */
+function readSharedTokenUsageMode(env) {
+  try {
+    const { settingsFile, snapshotFile } = resolveSharedSettingsPaths(env);
+    const settings = readJsonObjectFile(settingsFile);
+    const snapshot = readJsonObjectFile(snapshotFile);
+    let snapshotMode;
+    let snapshotRevision;
+    if (
+      snapshot &&
+      snapshot.scope === SHARED_SNAPSHOT_SCOPE &&
+      Number.isInteger(snapshot.revision) &&
+      snapshot.revision >= 0 &&
+      snapshot.values &&
+      typeof snapshot.values === 'object' &&
+      !Array.isArray(snapshot.values) &&
+      snapshot.values.tokenUsageMode !== undefined
+    ) {
+      snapshotMode = snapshot.values.tokenUsageMode;
+      snapshotRevision = snapshot.revision;
+    }
+    if (settings) {
+      const settingsRevision =
+        Number.isInteger(settings.revision) && settings.revision >= 0
+          ? settings.revision
+          : 0;
+      if (snapshotMode !== undefined && snapshotRevision === settingsRevision) {
+        return normalizeTokenMode(snapshotMode);
+      }
+      if (settings.tokenUsageMode !== undefined) {
+        return normalizeTokenMode(settings.tokenUsageMode);
+      }
+      return 'both';
+    }
+    if (snapshotMode !== undefined) return normalizeTokenMode(snapshotMode);
+    return 'both';
+  } catch {
+    return 'both';
+  }
+}
+
+function resolveTokenUsageMode(envSource) {
+  const env =
+    envSource && typeof envSource === 'object' ? envSource : {};
+  const raw = env.DSH_BRIDGE_TOKEN_USAGE_MODE;
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+    return normalizeTokenMode(raw);
+  }
+  return readSharedTokenUsageMode(env);
+}
 
 function normalizeFlag(value) {
   return value == null ? '' : String(value).trim().toLowerCase();
@@ -323,7 +423,7 @@ function tryBuildWithCursor(transcriptPath, payload, mode, env) {
 export function processPostInvocation(input = {}, env = process.env) {
   try {
     const envSource = env && typeof env === 'object' ? env : {};
-    const mode = normalizeTokenMode(envSource.DSH_BRIDGE_TOKEN_USAGE_MODE ?? 'both');
+    const mode = resolveTokenUsageMode(envSource);
     if (mode === 'off') return {};
 
     const payload = input && typeof input === 'object' && !Array.isArray(input)

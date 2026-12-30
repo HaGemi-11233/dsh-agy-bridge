@@ -71,6 +71,12 @@ const EVENTS_FILE_VERSION = 1;
 const MAX_PERSISTED_EVENTS = 1000;
 const JOB_FILE_NAMES = Object.freeze({ task: 'task.md', result: 'result.md', meta: 'meta.json' });
 
+/** 实例持有者租约：`<jobsRoot>/.owners/<bootId>.json`，一个运行时一条。 */
+const OWNER_LEASE_DIR_NAME = '.owners';
+const OWNER_LEASE_VERSION = 1;
+const DEFAULT_OWNER_LEASE_TTL_MS = 30_000;
+const DEFAULT_OWNER_LEASE_HEARTBEAT_MS = 10_000;
+
 const MAX_JOB_ID_LENGTH = 120;
 const SAFE_JOB_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
@@ -248,6 +254,55 @@ function readJsonFile(filePath) {
     return JSON.parse(fs.readFileSync(filePath, 'utf8'));
   } catch {
     return null;
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * 实例持有者租约（跨实例孤儿判定）
+ * ------------------------------------------------------------------ */
+
+function positiveDurationMs(value, fallback) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? Math.floor(number) : fallback;
+}
+
+function nonNegativeDurationMs(value, fallback) {
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? Math.floor(number) : fallback;
+}
+
+/** bootId → 单层安全文件名；不安全时退化为内容哈希，避免路径穿越与超长名。 */
+function ownerLeaseFileName(bootId) {
+  const raw = trimString(bootId);
+  if (raw && raw.length <= 96 && SAFE_JOB_ID_RE.test(raw) && !WINDOWS_RESERVED_NAME_RE.test(raw)) {
+    return `${raw}.json`;
+  }
+  return `boot-${sha256(raw)}.json`;
+}
+
+/**
+ * 实例持有者租约文件路径：`<jobsRoot>/.owners/<bootId>.json`。
+ * 目录名以 `.` 开头，因此不会被 `#scanMeta` 当作 Job 目录扫描。
+ * @param {string} [jobsRoot]
+ * @param {string} bootId
+ */
+export function resolveOwnerLeasePath(jobsRoot, bootId) {
+  return path.join(resolveJobsRoot(jobsRoot), OWNER_LEASE_DIR_NAME, ownerLeaseFileName(bootId));
+}
+
+/**
+ * 默认 PID 存活检测：`process.kill(pid, 0)`。
+ * EPERM 表示进程存在但当前用户无权发信号，同样视为存活。
+ * @param {number} pid
+ */
+export function defaultIsPidAlive(pid) {
+  const value = Number(pid);
+  if (!Number.isInteger(value) || value <= 0) return false;
+  try {
+    process.kill(value, 0);
+    return true;
+  } catch (error) {
+    return Boolean(error && error.code === 'EPERM');
   }
 }
 
@@ -574,6 +629,26 @@ export class JobRuntime {
     this.killPid = typeof options.killPid === 'function' ? options.killPid : defaultKillPid;
     this.now = typeof options.now === 'function' ? options.now : Date.now;
     this.logger = options.logger && typeof options.logger === 'object' ? options.logger : null;
+    // 实例持有者身份：租约按 bootId 落盘，PID 存活检测可被测试注入。
+    this.isPidAlive = typeof options.isPidAlive === 'function' ? options.isPidAlive : defaultIsPidAlive;
+    const optionPid = Number(options.pid);
+    this.ownerPid = Number.isInteger(optionPid) && optionPid > 0 ? optionPid : process.pid;
+    this.instanceTag =
+      trimString(options.instanceTag) || `${os.hostname()}:${this.ownerPid}:${this.bootId.slice(0, 8)}`;
+    this.ownerLeaseTtlMs = positiveDurationMs(
+      options.ownerLeaseTtlMs ?? options.leaseTtlMs,
+      DEFAULT_OWNER_LEASE_TTL_MS,
+    );
+    this.ownerLeaseHeartbeatMs = nonNegativeDurationMs(
+      options.ownerLeaseHeartbeatMs ?? options.leaseHeartbeatMs,
+      Math.max(10, Math.min(DEFAULT_OWNER_LEASE_HEARTBEAT_MS, Math.floor(this.ownerLeaseTtlMs / 3))),
+    );
+    this.ownerLeasePath = resolveOwnerLeasePath(this.jobsRoot, this.bootId);
+    this.ownerLeaseStartedAt = this.now();
+    this.ownerLeaseAcquired = false;
+    this.ownerLeaseReleased = false;
+    this.ownerLeaseHeartbeatTimer = null;
+    this.ownerLeaseLastHeartbeatAt = null;
 
     this.jobs = new Map(); // jobId -> record
     this.activeJobs = new Set(); // 非终态 jobId
@@ -600,9 +675,14 @@ export class JobRuntime {
       'ackEvent',
       'getPendingEvents',
       'shutdownAll',
+      'releaseOwnerLease',
     ]) {
       this[method] = this[method].bind(this);
     }
+
+    // 实例一启动就亮出持有者租约：即使尚未提交任务，其它实例的对账也能据此判断
+    // 本实例存活（写失败只记日志，不会阻断运行时创建）。
+    this.#ensureOwnerLease();
   }
 
   /* ---------------- 提交 ---------------- */
@@ -707,6 +787,10 @@ export class JobRuntime {
       return { ok: false, code: 'SUBMIT_FAILED', detail: String(error && error.message), cause: error && error.code };
     }
 
+    // 先把本实例的持有者租约落盘，再让 Job 出现在共享任务目录：另一实例对账时
+    // 能看到「owner 活着」，不会把本次提交的运行中 Job 误判为孤儿。
+    this.#ensureOwnerLease();
+
     const now = this.now();
     const directory = path.join(this.jobsRoot, jobId);
     const controller = new AbortController();
@@ -774,6 +858,7 @@ export class JobRuntime {
   }
 
   #startRun(record) {
+    this.#armOwnerLeaseHeartbeat();
     const now = this.now();
     record.startedAt = now;
     record.updatedAt = now;
@@ -1154,15 +1239,220 @@ export class JobRuntime {
     return killed;
   }
 
+  /* ---------------- 实例持有者租约 ---------------- */
+
+  #ownerLeasePayload(now, extra = {}) {
+    return {
+      version: OWNER_LEASE_VERSION,
+      bootId: this.bootId,
+      pid: this.ownerPid,
+      startedAt: this.ownerLeaseStartedAt,
+      heartbeatAt: now,
+      instanceTag: this.instanceTag,
+      hostname: os.hostname(),
+      ttlMs: this.ownerLeaseTtlMs,
+      released: false,
+      ...extra,
+    };
+  }
+
+  /**
+   * 写入/刷新本实例租约并确保心跳已启动。
+   * 写失败只记日志，绝不阻断 Job 提交（租约是跨实例安全增强，不是提交前置条件）。
+   */
+  #ensureOwnerLease() {
+    const now = this.now();
+    this.ownerLeaseReleased = false;
+    if (!Number.isFinite(this.ownerLeaseStartedAt)) this.ownerLeaseStartedAt = now;
+    try {
+      fs.mkdirSync(path.dirname(this.ownerLeasePath), { recursive: true });
+      atomicWriteJsonSync(this.ownerLeasePath, this.#ownerLeasePayload(now));
+      this.ownerLeaseAcquired = true;
+      this.ownerLeaseLastHeartbeatAt = now;
+    } catch (error) {
+      this.#log('warn', 'owner_lease_write_failed', {
+        bootId: this.bootId,
+        leasePath: this.ownerLeasePath,
+        message: error && error.message,
+      });
+    }
+    this.#armOwnerLeaseHeartbeat();
+    return this.ownerLeasePath;
+  }
+
+  #armOwnerLeaseHeartbeat() {
+    if (!(this.ownerLeaseHeartbeatMs > 0)) return;
+    if (this.ownerLeaseHeartbeatTimer) return;
+    // 空闲实例不跑心跳：没有活跃 Job 需要跨实例保护，提交任务后再由 #startRun 启动。
+    if (this.activeJobs.size === 0) return;
+    this.ownerLeaseHeartbeatTimer = setInterval(() => {
+      if (this.ownerLeaseReleased) return;
+      if (this.activeJobs.size === 0) {
+        this.#stopOwnerLeaseHeartbeat();
+        return;
+      }
+      this.#heartbeatOwnerLease();
+    }, this.ownerLeaseHeartbeatMs);
+    this.ownerLeaseHeartbeatTimer.unref?.();
+  }
+
+  #stopOwnerLeaseHeartbeat() {
+    if (!this.ownerLeaseHeartbeatTimer) return;
+    clearInterval(this.ownerLeaseHeartbeatTimer);
+    this.ownerLeaseHeartbeatTimer = null;
+  }
+
+  #heartbeatOwnerLease() {
+    if (this.ownerLeaseReleased) return;
+    const now = this.now();
+    try {
+      fs.mkdirSync(path.dirname(this.ownerLeasePath), { recursive: true });
+      atomicWriteJsonSync(this.ownerLeasePath, this.#ownerLeasePayload(now));
+      this.ownerLeaseAcquired = true;
+      this.ownerLeaseLastHeartbeatAt = now;
+    } catch (error) {
+      this.#log('warn', 'owner_lease_heartbeat_failed', {
+        bootId: this.bootId,
+        leasePath: this.ownerLeasePath,
+        message: error && error.message,
+      });
+    }
+  }
+
+  /**
+   * 主动释放本实例租约（优雅退出）：写 `released: true` 并停掉心跳。
+   * 其它实例对账时会立即把本实例遗留的非终态 Job 视为可收口。
+   */
+  releaseOwnerLease(options = {}) {
+    this.ownerLeaseReleased = true;
+    this.#stopOwnerLeaseHeartbeat();
+    const now = this.now();
+    if (!this.ownerLeaseAcquired) {
+      return {
+        ok: true,
+        released: false,
+        bootId: this.bootId,
+        pid: this.ownerPid,
+        instanceTag: this.instanceTag,
+        leasePath: this.ownerLeasePath,
+        releasedAt: null,
+      };
+    }
+    const reason = trimString(options.reason);
+    const payload = this.#ownerLeasePayload(now, {
+      heartbeatAt: this.ownerLeaseLastHeartbeatAt ?? now,
+      released: true,
+      releasedAt: now,
+      ...(reason ? { releaseReason: reason } : {}),
+    });
+    try {
+      fs.mkdirSync(path.dirname(this.ownerLeasePath), { recursive: true });
+      atomicWriteJsonSync(this.ownerLeasePath, payload);
+    } catch (error) {
+      this.#log('warn', 'owner_lease_release_failed', {
+        bootId: this.bootId,
+        leasePath: this.ownerLeasePath,
+        message: error && error.message,
+      });
+      return {
+        ok: false,
+        code: 'OWNER_LEASE_RELEASE_FAILED',
+        released: true,
+        bootId: this.bootId,
+        pid: this.ownerPid,
+        instanceTag: this.instanceTag,
+        leasePath: this.ownerLeasePath,
+        releasedAt: now,
+      };
+    }
+    return {
+      ok: true,
+      released: true,
+      bootId: this.bootId,
+      pid: this.ownerPid,
+      instanceTag: this.instanceTag,
+      leasePath: this.ownerLeasePath,
+      releasedAt: now,
+    };
+  }
+
+  /**
+   * 判断某个 bootId 的持有者是否仍存活。
+   * alive = 未释放 且（PID 存活 或 租约未过期）；租约缺失视为持有者已退出（兼容旧数据）。
+   */
+  #inspectOwnerLease(bootId) {
+    const ownerBootId = trimString(bootId);
+    const leasePath = ownerBootId ? resolveOwnerLeasePath(this.jobsRoot, ownerBootId) : null;
+    const unknown = {
+      bootId: ownerBootId || null,
+      leasePath,
+      exists: false,
+      pid: null,
+      pidAlive: false,
+      leaseFresh: false,
+      released: false,
+      alive: false,
+      heartbeatAt: null,
+      instanceTag: null,
+      lease: null,
+    };
+    if (!ownerBootId) return unknown;
+    const lease = readJsonFile(leasePath);
+    if (
+      !lease ||
+      typeof lease !== 'object' ||
+      Array.isArray(lease) ||
+      trimString(lease.bootId) !== ownerBootId
+    ) {
+      return unknown;
+    }
+    const released = lease.released === true;
+    const pid = Number(lease.pid);
+    let pidAlive = false;
+    if (Number.isInteger(pid) && pid > 0) {
+      try {
+        pidAlive = Boolean(this.isPidAlive(pid));
+      } catch (error) {
+        pidAlive = false;
+        this.#log('warn', 'owner_lease_pid_check_failed', {
+          bootId: ownerBootId,
+          pid,
+          message: error && error.message,
+        });
+      }
+    }
+    const heartbeatAt = Number(lease.heartbeatAt);
+    const ttlMs = positiveDurationMs(lease.ttlMs, this.ownerLeaseTtlMs);
+    const leaseFresh = !released && Number.isFinite(heartbeatAt) && this.now() - heartbeatAt <= ttlMs;
+    return {
+      bootId: ownerBootId,
+      leasePath,
+      exists: true,
+      pid: Number.isInteger(pid) ? pid : null,
+      pidAlive,
+      leaseFresh,
+      released,
+      alive: !released && (pidAlive || leaseFresh),
+      heartbeatAt: Number.isFinite(heartbeatAt) ? heartbeatAt : null,
+      instanceTag: typeof lease.instanceTag === 'string' ? lease.instanceTag : null,
+      lease,
+    };
+  }
+
   /* ---------------- 重启对账 ---------------- */
 
   /**
-   * 扫描 `<jobsRoot>/* /meta.json`，把「非当前 bootId 且仍非终态」的 Job 收口为 `orphaned`。
+   * 扫描 `<jobsRoot>/* /meta.json`，把「非当前 bootId、仍非终态、且持有者确实已退出」
+   * 的 Job 收口为 `orphaned`。
+   *
+   * 跨实例保护：另一个存活实例（异构 bootId）的运行中 Job 绝不收口。
+   * 只有该 bootId 的 PID 不存活 **且** 租约已过期/已释放（或租约缺失）时才判孤儿。
    * @param {{bootId?: string}} [options]
    */
   reconcileOrphanedJobs(options = {}) {
     const bootId = trimString(options.bootId) || this.bootId;
     const orphanedIds = [];
+    const ownerAliveIds = [];
     const scanned = [];
     const skipped = [];
 
@@ -1180,6 +1470,23 @@ export class JobRuntime {
       }
       if (this.jobs.has(jobId)) {
         skipped.push({ jobId, reason: 'live_in_memory', status });
+        continue;
+      }
+      const owner = this.#inspectOwnerLease(meta.bootId);
+      if (owner.alive) {
+        // 持有者仍存活：跳过接管，保持磁盘上的原任务状态不动。
+        ownerAliveIds.push(jobId);
+        skipped.push({
+          jobId,
+          reason: 'owner_alive',
+          status,
+          bootId: owner.bootId,
+          ownerPid: owner.pid,
+          ownerPidAlive: owner.pidAlive,
+          ownerLeaseFresh: owner.leaseFresh,
+          ownerReleased: owner.released,
+          ownerInstanceTag: owner.instanceTag,
+        });
         continue;
       }
       const record = this.#rehydrateRecord(meta);
@@ -1205,6 +1512,8 @@ export class JobRuntime {
       bootId,
       orphanedIds,
       orphanedCount: orphanedIds.length,
+      ownerAliveIds,
+      ownerAliveCount: ownerAliveIds.length,
       scannedCount: scanned.length,
       scanned,
       skipped,
@@ -1385,6 +1694,8 @@ export class JobRuntime {
       }
     }
     for (const record of this.jobs.values()) this.#clearTimers(record);
+    // 优雅退出：释放本实例租约，其它实例无需等待 TTL 过期即可收口本实例遗留状态。
+    this.releaseOwnerLease({ reason });
     return { ok: true, reason, cancelledIds, count: cancelledIds.length, failed };
   }
 
@@ -1453,6 +1764,8 @@ export class JobRuntime {
 
     if (warnings.length > 0) record.barrierWarnings = warnings;
     this.activeJobs.delete(record.jobId);
+    // 本实例没有活跃 Job 时停掉租约心跳；租约文件仍保留（PID 存活保护继续生效）。
+    if (this.activeJobs.size === 0) this.#stopOwnerLeaseHeartbeat();
 
     // 6) 唤醒等待者：此时 result.md 与 meta.json 都已落盘
     this.#wakeWaiters(record);
@@ -1678,10 +1991,29 @@ export class JobRuntime {
 
 const sharedRuntimes = new Map();
 
+/**
+ * 共享单例的缓存键：真实路径 + 正斜杠 + Windows 折叠大小写。
+ * 同一任务目录的不同写法（相对/绝对、大小写、尾分隔符、symlink）必须命中同一实例，
+ * 否则同一 Host 内会各自手握一份独立内存 Job 表并互相误判孤儿。
+ */
+function canonicalJobsRootKey(jobsRoot) {
+  const resolved = resolveJobsRoot(jobsRoot);
+  let actual = resolved;
+  try {
+    actual =
+      typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
+  } catch {
+    /* 目录可能尚未创建：退回 path.resolve 结果 */
+  }
+  const normalized = actual.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
 /** 取得（或创建）某个 jobsRoot 的进程级共享运行时；需要注入 `killPid` 时用 `createJobRuntime`。 */
 export function getSharedRuntime(options = {}) {
   const jobsRoot = resolveJobsRoot(options.jobsRoot);
-  let runtime = sharedRuntimes.get(jobsRoot);
+  const key = canonicalJobsRootKey(jobsRoot);
+  let runtime = sharedRuntimes.get(key);
   if (!runtime) {
     runtime = new JobRuntime({
       jobsRoot,
@@ -1690,7 +2022,7 @@ export function getSharedRuntime(options = {}) {
       now: options.now,
       logger: options.logger,
     });
-    sharedRuntimes.set(jobsRoot, runtime);
+    sharedRuntimes.set(key, runtime);
   }
   return runtime;
 }
