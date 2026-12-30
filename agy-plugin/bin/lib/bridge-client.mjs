@@ -21,6 +21,33 @@ function resolveCallerSessionId() {
   return PROCESS_CALLER_SESSION_ID;
 }
 
+function usableAbortSignal(value) {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    typeof value.aborted === 'boolean' &&
+    typeof value.addEventListener === 'function' &&
+    typeof value.removeEventListener === 'function'
+  );
+}
+
+/** Explicit cancellation error: never collapsed into DSH_BRIDGE_OFFLINE. */
+export function createBridgeAbortError() {
+  const error = new Error('BRIDGE_REQUEST_CANCELLED: request aborted by caller');
+  error.name = 'AbortError';
+  error.code = 'BRIDGE_REQUEST_CANCELLED';
+  error.aborted = true;
+  return error;
+}
+
+function isBridgeAbortError(error) {
+  return Boolean(
+    error &&
+      typeof error === 'object' &&
+      (error.code === 'BRIDGE_REQUEST_CANCELLED' || error.name === 'AbortError'),
+  );
+}
+
 export function resolveDiscoveryFile() {
   const fromEnv = process.env.DSH_AGY_BRIDGE_FILE;
   if (typeof fromEnv === 'string' && fromEnv.trim() !== '') {
@@ -221,10 +248,53 @@ export function resetBridgeClientStateForTests() {
   LAST_RECONNECT = null;
 }
 
-function httpRequestOnce({ host, port, path, method, headers, bodyText, timeoutMs }) {
+function httpRequestOnce({ host, port, path, method, headers, bodyText, timeoutMs, signal }) {
   return new Promise((resolvePromise, rejectPromise) => {
+    const abortSignal = usableAbortSignal(signal) ? signal : null;
+    if (abortSignal && abortSignal.aborted) {
+      rejectPromise(createBridgeAbortError());
+      return;
+    }
+
     let settled = false;
     let timedOut = false;
+    let timer = null;
+    let req = null;
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (abortSignal) {
+        try {
+          abortSignal.removeEventListener('abort', onAbort);
+        } catch {
+          /* listener already detached */
+        }
+      }
+    };
+    const settleResolve = (value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolvePromise(value);
+    };
+    const settleReject = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectPromise(error);
+    };
+    const onAbort = () => {
+      const error = createBridgeAbortError();
+      settleReject(error);
+      try {
+        req?.destroy(error);
+      } catch {
+        /* socket may already be gone */
+      }
+    };
+
     const reqHeaders = { ...headers, connection: 'close' };
     let bodyBuf = null;
     if (bodyText !== undefined) {
@@ -232,7 +302,7 @@ function httpRequestOnce({ host, port, path, method, headers, bodyText, timeoutM
       reqHeaders['content-length'] = String(bodyBuf.length);
     }
 
-    const req = http.request(
+    req = http.request(
       {
         hostname: String(host).replace(/^\[|\]$/g, ''),
         port,
@@ -245,57 +315,54 @@ function httpRequestOnce({ host, port, path, method, headers, bodyText, timeoutM
         const status = Number(res.statusCode) || 0;
         if (status >= 300 && status < 400) {
           res.resume();
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
           const redirectErr = new Error(`unexpected redirect HTTP ${status}`);
           redirectErr.code = 'DSH_BRIDGE_REDIRECT';
-          rejectPromise(redirectErr);
+          settleReject(redirectErr);
           return;
         }
         const chunks = [];
         res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
         res.on('end', () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolvePromise({
+          settleResolve({
             ok: status >= 200 && status < 300,
             status,
             text: Buffer.concat(chunks).toString('utf8'),
           });
         });
         res.on('error', (err) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          rejectPromise(err);
+          settleReject(abortSignal && abortSignal.aborted ? createBridgeAbortError() : err);
         });
       },
     );
 
     req.setTimeout(0);
 
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       if (settled) return;
       timedOut = true;
       const err = new Error(`request timed out after ${timeoutMs}ms`);
       err.name = 'TimeoutError';
       err.code = 'BRIDGE_TIMEOUT';
+      settleReject(err);
       req.destroy(err);
     }, timeoutMs);
     if (typeof timer.unref === 'function') timer.unref();
 
     req.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
       if (timedOut && err && !err.code) {
         err.name = 'TimeoutError';
         err.code = 'BRIDGE_TIMEOUT';
       }
-      rejectPromise(err);
+      settleReject(abortSignal && abortSignal.aborted ? createBridgeAbortError() : err);
     });
+
+    if (abortSignal) {
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+      if (abortSignal.aborted) {
+        onAbort();
+        return;
+      }
+    }
 
     if (bodyBuf !== null) req.write(bodyBuf);
     req.end();
@@ -415,7 +482,9 @@ function buildBridgeHeaders(discovery, clientDomain, hook) {
   return headers;
 }
 
-async function sendDiscoveryRequest({ discovery, path, method, clientDomain, body, timeoutMs, hook }) {
+async function sendDiscoveryRequest({ discovery, path, method, clientDomain, body, timeoutMs, hook, signal }) {
+  const abortSignal = usableAbortSignal(signal) ? signal : null;
+  if (abortSignal && abortSignal.aborted) throw createBridgeAbortError();
   const url = `http://${discovery.host}:${discovery.port}${path}`;
   const headers = buildBridgeHeaders(discovery, clientDomain, hook);
   let bodyText;
@@ -434,8 +503,12 @@ async function sendDiscoveryRequest({ discovery, path, method, clientDomain, bod
       headers,
       bodyText,
       timeoutMs,
+      signal: abortSignal,
     });
   } catch (e) {
+    if ((abortSignal && abortSignal.aborted) || isBridgeAbortError(e)) {
+      throw isBridgeAbortError(e) ? e : createBridgeAbortError();
+    }
     const causeCode = e?.cause?.code;
     const isTimeout =
       e?.name === 'TimeoutError' ||
@@ -469,7 +542,9 @@ async function sendDiscoveryRequest({ discovery, path, method, clientDomain, bod
   return parsed;
 }
 
-async function performBridgeRequest({ routePath, method, body, timeoutMs, hook, requestId }) {
+async function performBridgeRequest({ routePath, method, body, timeoutMs, hook, requestId, signal }) {
+  const abortSignal = usableAbortSignal(signal) ? signal : null;
+  if (abortSignal && abortSignal.aborted) throw createBridgeAbortError();
   const pathnameOnly = String(routePath).split('?')[0];
   const clientDomain = resolveClientDomainForPath(method, pathnameOnly);
   const idempotent = isIdempotentBridgeRequest({ method, clientDomain, path: routePath, requestId });
@@ -489,12 +564,18 @@ async function performBridgeRequest({ routePath, method, body, timeoutMs, hook, 
       body,
       timeoutMs,
       hook,
+      signal: abortSignal,
     });
   } catch (error) {
+    if ((abortSignal && abortSignal.aborted) || isBridgeAbortError(error)) {
+      throw isBridgeAbortError(error) ? error : createBridgeAbortError();
+    }
     const shouldRediscover = error?.status === 401 || isReconnectNetworkFailure(error);
     if (!shouldRediscover) throw error;
 
+    if (abortSignal && abortSignal.aborted) throw createBridgeAbortError();
     const fresh = forceRediscover(discovery);
+    if (abortSignal && abortSignal.aborted) throw createBridgeAbortError();
     if (!fresh.ok) throw error;
     if (!topologyChanged(discovery, fresh)) throw error;
 
@@ -508,6 +589,7 @@ async function performBridgeRequest({ routePath, method, body, timeoutMs, hook, 
       throw buildUnsafeRetryError({ previous: discovery, current: fresh, routePath, original: error });
     }
 
+    if (abortSignal && abortSignal.aborted) throw createBridgeAbortError();
     try {
       const retried = await sendDiscoveryRequest({
         discovery: fresh,
@@ -517,9 +599,13 @@ async function performBridgeRequest({ routePath, method, body, timeoutMs, hook, 
         body,
         timeoutMs,
         hook,
+        signal: abortSignal,
       });
       return attachReconnectMetadata(retried, info);
     } catch (retryError) {
+      if ((abortSignal && abortSignal.aborted) || isBridgeAbortError(retryError)) {
+        throw isBridgeAbortError(retryError) ? retryError : createBridgeAbortError();
+      }
       if (retryError && typeof retryError === 'object') {
         retryError.reconnected = true;
         retryError.previousBootId = info.previousBootId;
@@ -530,7 +616,9 @@ async function performBridgeRequest({ routePath, method, body, timeoutMs, hook, 
   }
 }
 
-export async function callBridge(path, { method = 'GET', body, timeoutMs = 15_000, hook = false, requestId } = {}) {
+export async function callBridge(path, { method = 'GET', body, timeoutMs = 15_000, hook = false, requestId, signal } = {}) {
+  const abortSignal = usableAbortSignal(signal) ? signal : null;
+  if (abortSignal && abortSignal.aborted) throw createBridgeAbortError();
   const normalizedMethod = String(method || 'GET').toUpperCase();
   const normalizedTimeoutMs = Number.isFinite(Number(timeoutMs))
     ? Math.max(1, Number(timeoutMs))
@@ -547,10 +635,13 @@ export async function callBridge(path, { method = 'GET', body, timeoutMs = 15_00
   const file = resolveDiscoveryFile();
   const digest = bodyDigest(normalizedMethod, body);
 
+  // A caller-owned cancellation domain must never join — or be joined by — a
+  // shared inflight/completed entry: aborting it would disturb siblings.
+  const skipDedupe = abortSignal !== null;
   let dedupeKey = '';
-  if (requestKeyId !== '') {
+  if (!skipDedupe && requestKeyId !== '') {
     dedupeKey = `rid|${file}|${requestKeyId}|${normalizedMethod}|${path}|${digest}`;
-  } else if (idempotent) {
+  } else if (!skipDedupe && idempotent) {
     dedupeKey = `safe|${file}|${normalizedMethod}|${path}|${digest}`;
   }
 
@@ -573,6 +664,7 @@ export async function callBridge(path, { method = 'GET', body, timeoutMs = 15_00
     timeoutMs: normalizedTimeoutMs,
     hook,
     requestId: requestKeyId,
+    signal: abortSignal,
   });
 
   if (dedupeKey !== '') {

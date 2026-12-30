@@ -2,7 +2,8 @@
  * P1-0: 双端工具目录契约测试。
  *
  * 验证：
- *   - 双端 MCP 全部工具名均在册，且包含待拆出的 dsh_exec_status；
+ *   - 双端 MCP 全部 24 个工具名均在册，且包含 dsh_exec_status 与 Batch C/D
+ *     工具 dsh_settings / dsh_session_manage / dsh_handoff_draft / dsh_pilots；
  *   - 11 类副作用分级与 5 级副作用取值完整合法；
  *   - dsh_exec 不在 auto-allow，dsh_exec_status 为只读 auto-allow；
  *   - 无双端之外的对端专属工具、字段或字符串残留；
@@ -39,9 +40,9 @@ function extractToolNames(filePath) {
   return [...block.matchAll(/\bname:\s*'([a-z][a-z0-9_]*)'/g)].map((match) => match[1]);
 }
 
-test('双端 MCP 全部工具名均在册，且包含待拆出的 dsh_exec_status', () => {
+test('双端 MCP 全部 24 个工具名均在册，且包含 Batch C/D 工具', () => {
   const discovered = extractToolNames(DUAL_MCP);
-  assert.equal(discovered.length, 20, 'dual MCP should expose 20 tools (including dsh_exec_status)');
+  assert.equal(discovered.length, 24, 'dual MCP should expose 24 tools (including dsh_exec_status and Batch C/D)');
   assert.equal(new Set(discovered).size, discovered.length);
 
   const catalogNames = catalog.listAllToolNames();
@@ -49,8 +50,17 @@ test('双端 MCP 全部工具名均在册，且包含待拆出的 dsh_exec_statu
   for (const name of discovered) {
     assert.ok(catalogNames.includes(name), `${name} is missing from dual tool catalog`);
   }
-  assert.ok(catalogNames.includes('dsh_exec_status'), 'dsh_exec_status must be in catalog');
-  assert.equal(catalogNames.length, 20, 'dual projection should keep 20 tools');
+  for (const name of [
+    'dsh_exec_status',
+    'dsh_settings',
+    'dsh_session_manage',
+    'dsh_handoff_draft',
+    'dsh_pilots',
+  ]) {
+    assert.ok(discovered.includes(name), `${name} must be exposed by the dual MCP`);
+    assert.ok(catalogNames.includes(name), `${name} must be in the dual tool catalog`);
+  }
+  assert.equal(catalogNames.length, 24, 'dual projection should keep 24 tools');
 });
 
 test('11 类分级与字段投影合法：无对端专属工具/字段', () => {
@@ -59,7 +69,7 @@ test('11 类分级与字段投影合法：无对端专属工具/字段', () => {
   assert.ok(Object.isFrozen(catalog.TOOL_CATEGORIES));
 
   const specs = catalog.TOOL_CATALOG;
-  assert.equal(specs.length, 20);
+  assert.equal(specs.length, 24);
   const expectedKeys = ['agyAutoAllow', 'annotations', 'category', 'name', 'scope', 'sideEffect'];
   const annotationKeys = ['destructiveHint', 'idempotentHint', 'openWorldHint', 'readOnlyHint'];
   const forbiddenField = PEER_WORD + 'AutoAllow';

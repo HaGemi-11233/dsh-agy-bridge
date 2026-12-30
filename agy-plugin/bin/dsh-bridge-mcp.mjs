@@ -16,11 +16,19 @@ import {
 import { startMcpStdioServer } from './lib/mcp-stdio.mjs';
 import { getResidentTools } from './lib/capability-manifest.mjs';
 import { getMcpAnnotations } from './lib/tool-catalog.mjs';
+import {
+  archiveConversation,
+  createEmptyHandoffConversation,
+  reconcileUncertainConversation,
+  unarchiveConversation,
+} from './lib/conversation-service.mjs';
 import { performance } from 'node:perf_hooks';
 import { randomUUID } from 'node:crypto';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const APP_URI = 'ui://dsh-agy-bridge/cli-sessions.html';
+/** Last conversation archived by track A: makes `undo` a true one-click restore. */
+let lastArchivedTrackAConversationId = '';
 const DEFAULT_APP_HTML_PATH = resolve(__dirname, '..', 'ui', 'cli-sessions.html');
 
 // B 组负责在 cli-sessions.mjs 导出 CLI_MODEL_OPTIONS；暂缺时按契约 §5.3 的权威列表回退。
@@ -239,6 +247,21 @@ const TOOLS = [
           type: 'string',
           enum: ['ask', 'never', 'inherit'],
           description: "Default ask. 'never' explicitly disables prompts.",
+        },
+        waitTimeoutSec: {
+          type: 'number',
+          description:
+            'Optional merged first wait after dispatch (0 disables, capped at 240). Exec-first; any wait failure keeps handles.',
+        },
+        returnWhen: {
+          type: 'string',
+          enum: ['all', 'any', 'all_or_urgent'],
+          description: 'First-wait batch wake policy (default all_or_urgent).',
+        },
+        waitMode: {
+          type: 'string',
+          enum: ['legacy', 'turn_end'],
+          description: 'First-wait turn mode (default turn_end).',
         },
       },
       additionalProperties: false,
@@ -496,6 +519,125 @@ const TOOLS = [
           type: 'string',
           description: 'Optional reason recorded in the audit trail and forwarded to the host cancel call.',
         },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_settings',
+    description:
+      'Read, preview, or update shared bridge settings (presets, sparse overrides, pinned keys). get/preview use read scope; patch uses exec. Pinning or restoring a preset-controlled value is atomic and revision-checked.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['get', 'preview', 'patch'], description: 'get / preview / patch.' },
+        expectedRevision: { type: 'number', description: 'Optimistic concurrency revision for writes.' },
+        patch: { type: 'object', description: 'Leaf patch for action=patch (e.g. { overrides, pinnedKeys, basePreset }).' },
+        preset: {
+          type: 'string',
+          enum: ['economy', 'balanced', 'turbo'],
+          description: 'For action=patch: switch the base preset atomically.',
+        },
+        key: {
+          type: 'string',
+          description: 'For action=patch: pin key with value, or restore inheritance when value is omitted.',
+        },
+        value: { description: 'For action=patch with key: value to pin (omit to restore inheritance).' },
+        nextPreset: {
+          type: 'string',
+          enum: ['economy', 'balanced', 'turbo'],
+          description: 'For action=preview: preset to preview.',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_session_manage',
+    description:
+      'List bridge workspace groups, sessions and dispatch history, set a session display preference (pin/unpin/autoFold/hostArchive/manualTakeover), or run AGY track-A actions (createEmpty/reconcile/archive/unarchive/undo).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: [
+            'list',
+            'pin',
+            'unpin',
+            'autoFold',
+            'hostArchive',
+            'manualTakeover',
+            'createEmpty',
+            'reconcile',
+            'archive',
+            'unarchive',
+            'undo',
+          ],
+        },
+        sessionId: { type: 'string', description: 'Bridge-derived session id for preference actions.' },
+        value: {
+          type: 'boolean',
+          description: 'For autoFold/hostArchive/manualTakeover: false undoes the action (default true).',
+        },
+        sourceConversationId: { type: 'string', description: 'Track A: AGY source conversation to hand off.' },
+        conversationId: { type: 'string', description: 'Track A: AGY conversation id to archive/unarchive.' },
+        projectId: { type: 'string', description: 'Track A reconcile: project id.' },
+        environmentId: { type: 'string', description: 'Track A reconcile: environment id.' },
+        title: { type: 'string', description: 'Track A: new/reconciled conversation title.' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Track A empty-create tags.' },
+        expectedProjectId: { type: 'string', description: 'Track A empty-create project guard.' },
+        startedAt: { type: 'number', description: 'Track A reconcile: create start epoch ms.' },
+        windowMs: { type: 'number', description: 'Track A reconcile: search window.' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_handoff_draft',
+    description:
+      'Prepare, continue, send, or reassign a manual new-session handoff draft. Workspace metadata stays local-only when it cannot be verified or no host conversation service is available.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['prepare', 'continue', 'send', 'reassign'] },
+        sourceSessionId: { type: 'string', description: 'Old session id to continue from.' },
+        handoffKey: { type: 'string', description: 'Stable idempotency key for this handoff.' },
+        sourceSession: { type: 'object', description: 'Optional source-session snapshot (workspaceRoots, decisions, ...).' },
+        workspaceRoot: { type: 'string' },
+        workspaceRoots: { type: 'array', items: { type: 'string' } },
+        workspaceMetadata: { type: 'object' },
+        workspaceRootsComplete: { type: 'boolean' },
+        decisions: { type: 'array' },
+        openItems: { type: 'array' },
+        fileAnchors: { type: 'array' },
+        inFlightJobRefs: { type: 'array' },
+        inFlightJobs: { type: 'array' },
+        jobId: { type: 'string', description: 'For action=reassign: in-flight job id.' },
+        targetSessionId: { type: 'string' },
+        reason: { type: 'string' },
+        archiveOldSession: { type: 'boolean' },
+      },
+      required: ['action', 'sourceSessionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_pilots',
+    description:
+      'Report gray-release pilot switches and wait-capability verification state. Status is read-only; calibration actions fail closed when no verified host-budget prover is available.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'calibrate_host_budget', 'confirm_host_budget', 'invalidate_host_budget'],
+        },
+        tierSec: { type: 'number' },
+        probeId: { type: 'string' },
+        challenge: { type: 'string' },
       },
       additionalProperties: false,
     },
@@ -1023,7 +1165,7 @@ export function bridgeToolFailure(error) {
   };
 }
 
-async function handleToolCall(name, args) {
+export async function handleToolCall(name, args) {
     const requested = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
     // `verbose` 是纯客户端开关：它只决定回包要不要稀疏，绝不作为业务字段下发给桥
     // （各路由的 body 都带 additionalProperties 校验，透传会被判成非法字段）。
@@ -1179,6 +1321,36 @@ async function handleToolCall(name, args) {
         return shape(mergeMcpTiming(res, { startedMonoMs, returnedMonoMs: monoNow() }));
       }
       case 'dsh_dispatch_chunks': {
+        const rawWaitTimeout = payload.waitTimeoutSec;
+        const waitTimeoutRaw =
+          rawWaitTimeout === undefined || rawWaitTimeout === null || rawWaitTimeout === ''
+            ? 0
+            : Number(rawWaitTimeout);
+        if (
+          rawWaitTimeout !== undefined &&
+          rawWaitTimeout !== null &&
+          rawWaitTimeout !== '' &&
+          (!Number.isFinite(waitTimeoutRaw) || waitTimeoutRaw < 0)
+        ) {
+          throw Object.assign(new Error('waitTimeoutSec must be a non-negative number'), {
+            code: 'INVALID_WAIT_TIMEOUT_SEC',
+          });
+        }
+        const waitSec =
+          Number.isFinite(waitTimeoutRaw) && waitTimeoutRaw > 0
+            ? Math.min(240, waitTimeoutRaw)
+            : 0;
+        const returnWhen =
+          payload.returnWhen === 'all' || payload.returnWhen === 'any' || payload.returnWhen === 'all_or_urgent'
+            ? payload.returnWhen
+            : 'all_or_urgent';
+        const waitMode =
+          payload.waitMode === 'legacy' || payload.waitMode === 'turn_end'
+            ? payload.waitMode
+            : 'turn_end';
+        delete payload.waitTimeoutSec;
+        delete payload.returnWhen;
+        delete payload.waitMode;
         let res;
         try {
           res = await callBridge('/bridge/chunks/dispatch', {
@@ -1192,7 +1364,71 @@ async function handleToolCall(name, args) {
           if (!body || typeof body !== 'object') throw e;
           res = body;
         }
-        return shape(res);
+        const dispatchTargets = (Array.isArray(res?.targets) ? res.targets : []).filter(
+          (target) =>
+            target &&
+            typeof target === 'object' &&
+            !Array.isArray(target) &&
+            typeof target.sessionId === 'string' &&
+            target.sessionId.trim() !== '',
+        );
+        if (waitSec <= 0 || dispatchTargets.length === 0) {
+          return shape({ ...res, targets: dispatchTargets });
+        }
+        const waitTargets = dispatchTargets.map((target) => {
+          const seq = Number(target.sinceSeq);
+          return {
+            ...(typeof target.chunkId === 'string' && target.chunkId !== ''
+              ? { chunkId: target.chunkId }
+              : {}),
+            sessionId: target.sessionId.trim(),
+            sinceSeq: Number.isFinite(seq) ? Math.max(0, Math.floor(seq)) : 0,
+            ...(typeof target.completionMarker === 'string' && target.completionMarker !== ''
+              ? { completionMarker: target.completionMarker }
+              : {}),
+          };
+        });
+        const firstWait = { waitTimeoutSec: waitSec, returnWhen, waitMode, merged: true };
+        const base = {
+          ...res,
+          targets: dispatchTargets,
+          ...(Array.isArray(res?.dispatched) ? { dispatched: res.dispatched } : {}),
+        };
+        let waitRes;
+        try {
+          waitRes = await callBridge('/bridge/wait-batch', {
+            method: 'POST',
+            body: {
+              targets: waitTargets,
+              mode: 'all',
+              returnWhen,
+              waitMode,
+              timeoutSec: waitSec,
+              messagesMode: 'final_only',
+            },
+            timeoutMs: Math.min(315_000, Math.ceil(waitSec * 1000) + 15_000),
+          });
+        } catch (e) {
+          return shape({
+            ...base,
+            firstWait: { ...firstWait, status: 'failed' },
+            waitStatus: 'wait_failed',
+            waitErrorCode: e?.code || 'WAIT_FAILED',
+            waitError: e?.message || String(e),
+          });
+        }
+        return shape({
+          ...base,
+          ...(waitRes && typeof waitRes === 'object' && !Array.isArray(waitRes) ? waitRes : {}),
+          targets: dispatchTargets,
+          firstWait: {
+            ...firstWait,
+            status:
+              typeof waitRes?.waitStatus === 'string' && waitRes.waitStatus !== ''
+                ? waitRes.waitStatus
+                : 'ok',
+          },
+        });
       }
       case 'dsh_exec_status': {
         const waitMs = Number(payload.waitTimeoutMs);
@@ -1223,6 +1459,258 @@ async function handleToolCall(name, args) {
       }
       case 'dsh_cancel_turn':
         return shape(await callBridge('/bridge/cancel-turn', { method: 'POST', body: payload, timeoutMs: 15_000 }));
+      case 'dsh_settings': {
+        const action =
+          typeof payload.action === 'string' && payload.action.trim() !== ''
+            ? payload.action.trim().toLowerCase()
+            : 'get';
+        delete payload.action;
+        delete payload.conversationId;
+        if (action === 'get') {
+          return shape(
+            await callBridge('/bridge/settings', { method: 'GET', timeoutMs: 15_000 }),
+          );
+        }
+        if (action === 'preview') {
+          const nextPreset =
+            typeof payload.nextPreset === 'string' && payload.nextPreset.trim() !== ''
+              ? payload.nextPreset.trim()
+              : typeof payload.preset === 'string' && payload.preset.trim() !== ''
+                ? payload.preset.trim()
+                : '';
+          if (nextPreset === '') {
+            throw Object.assign(new Error('action="preview" requires nextPreset'), {
+              code: 'NEXT_PRESET_REQUIRED',
+            });
+          }
+          return shape(
+            await callBridge('/bridge/settings/preview', {
+              method: 'POST',
+              body: { nextPreset },
+              timeoutMs: 15_000,
+            }),
+          );
+        }
+        if (action === 'patch') {
+          const expected = payload.expectedRevision;
+          const revision = expected === undefined ? {} : { expectedRevision: expected };
+          let backendAction = 'patch';
+          let body;
+          if (payload.preset !== undefined) {
+            backendAction = 'switchPreset';
+            body = { ...revision, preset: payload.preset };
+          } else if (payload.key !== undefined) {
+            const key = typeof payload.key === 'string' ? payload.key.trim() : '';
+            if (key === '') {
+              throw Object.assign(new Error('key must be a non-empty string'), { code: 'KEY_REQUIRED' });
+            }
+            if (payload.value !== undefined) {
+              backendAction = 'pin';
+              body = { ...revision, key, value: payload.value };
+            } else {
+              backendAction = 'restore';
+              body = { ...revision, key };
+            }
+          } else {
+            if (!payload.patch || typeof payload.patch !== 'object' || Array.isArray(payload.patch)) {
+              throw Object.assign(new Error('action="patch" requires patch, preset, or key'), {
+                code: 'PATCH_REQUIRED',
+              });
+            }
+            body = { ...revision, patch: payload.patch };
+          }
+          body.action = backendAction;
+          return shape(
+            await callBridge('/bridge/settings', { method: 'POST', body, timeoutMs: 20_000 }),
+          );
+        }
+        throw Object.assign(new Error(`unsupported dsh_settings action: ${action}`), {
+          code: 'INVALID_ACTION',
+        });
+      }
+      case 'dsh_session_manage': {
+        const action =
+          typeof payload.action === 'string' && payload.action.trim() !== ''
+            ? payload.action.trim()
+            : 'list';
+        const TRACK_A_ACTIONS = Object.freeze({
+          createEmpty: 'createEmpty',
+          emptyCreate: 'createEmpty',
+          create_empty: 'createEmpty',
+          reconcile: 'reconcile',
+          reconcileUncertain: 'reconcile',
+          reconcile_uncertain: 'reconcile',
+          archive: 'archive',
+          archiveConversation: 'archive',
+          archive_conversation: 'archive',
+          unarchive: 'unarchive',
+          unarchiveConversation: 'unarchive',
+          unarchive_conversation: 'unarchive',
+          undo: 'unarchive',
+          undoArchive: 'unarchive',
+          restore: 'unarchive',
+        });
+        const trackAAction = TRACK_A_ACTIONS[action] || TRACK_A_ACTIONS[action.toLowerCase()] || '';
+        if (
+          trackAAction === '' &&
+          !['list', 'pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover'].includes(action)
+        ) {
+          throw Object.assign(new Error(`unsupported dsh_session_manage action: ${action}`), {
+            code: 'INVALID_ACTION',
+          });
+        }
+        if (trackAAction !== '') {
+          const text = (value) => (typeof value === 'string' ? value.trim() : '');
+          const isUndoAction = action.toLowerCase() === 'undo' || action.toLowerCase() === 'undoarchive';
+          let operatedConversationId = '';
+          let result;
+          if (trackAAction === 'createEmpty') {
+            const sourceConversationId =
+              text(payload.sourceConversationId) || text(payload.sourceSessionId);
+            if (sourceConversationId === '') {
+              throw Object.assign(
+                new Error('action="createEmpty" requires sourceConversationId'),
+                { code: 'SOURCE_CONVERSATION_ID_REQUIRED' },
+              );
+            }
+            const input = { sourceConversationId };
+            if (payload.expectedProjectId !== undefined) input.expectedProjectId = payload.expectedProjectId;
+            if (payload.title !== undefined) input.title = payload.title;
+            if (payload.tags !== undefined) input.tags = payload.tags;
+            result = await createEmptyHandoffConversation(input);
+          } else if (trackAAction === 'reconcile') {
+            result = await reconcileUncertainConversation({
+              projectId: payload.projectId,
+              environmentId: payload.environmentId,
+              title: payload.title !== undefined ? payload.title : '',
+              startedAt: payload.startedAt,
+              windowMs: payload.windowMs,
+            });
+          } else {
+            const conversationId =
+              text(requested.conversationId) ||
+              text(payload.sessionId) ||
+              (isUndoAction ? lastArchivedTrackAConversationId : '');
+            if (conversationId === '') {
+              throw Object.assign(new Error(`action="${action}" requires conversationId`), {
+                code: 'CONVERSATION_ID_REQUIRED',
+              });
+            }
+            operatedConversationId = conversationId;
+            result =
+              trackAAction === 'archive'
+                ? await archiveConversation({ conversationId })
+                : await unarchiveConversation({ conversationId });
+          }
+          const payloadOut = {
+            ...(result && typeof result === 'object' && !Array.isArray(result)
+              ? result
+              : { ok: false, value: result }),
+            trackA: 'conversation_service',
+            action,
+          };
+          if (payloadOut.ok !== false) {
+            if (trackAAction === 'archive' && operatedConversationId !== '') {
+              lastArchivedTrackAConversationId = operatedConversationId;
+            } else if (
+              trackAAction === 'unarchive' &&
+              operatedConversationId !== '' &&
+              operatedConversationId === lastArchivedTrackAConversationId
+            ) {
+              lastArchivedTrackAConversationId = '';
+            }
+          }
+          return shape(payloadOut);
+        }
+        if (action === 'list') {
+          return shape(await callBridge('/bridge/sessions/manage', { method: 'GET', timeoutMs: 30_000 }));
+        }
+        const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
+        if (sessionId === '') {
+          throw Object.assign(new Error(`action="${action}" requires sessionId`), {
+            code: 'SESSION_ID_REQUIRED',
+          });
+        }
+        const body = { action, sessionId };
+        if (payload.value !== undefined) body.value = payload.value;
+        return shape(
+          await callBridge('/bridge/sessions/manage', { method: 'POST', body, timeoutMs: 20_000 }),
+        );
+      }
+      case 'dsh_handoff_draft': {
+        const action =
+          typeof payload.action === 'string' && payload.action.trim() !== ''
+            ? payload.action.trim()
+            : 'prepare';
+        if (!['prepare', 'continue', 'send', 'reassign'].includes(action)) {
+          throw Object.assign(new Error(`unsupported dsh_handoff_draft action: ${action}`), {
+            code: 'INVALID_ACTION',
+          });
+        }
+        const sourceSessionId =
+          typeof payload.sourceSessionId === 'string' ? payload.sourceSessionId.trim() : '';
+        if (sourceSessionId === '') {
+          throw Object.assign(new Error('sourceSessionId is required'), {
+            code: 'SOURCE_SESSION_ID_REQUIRED',
+          });
+        }
+        return shape(
+          await callBridge('/bridge/handoff/draft', {
+            method: 'POST',
+            body: { ...payload, action, sourceSessionId },
+            timeoutMs: 30_000,
+          }),
+        );
+      }
+      case 'dsh_pilots': {
+        const action =
+          typeof payload.action === 'string' && payload.action.trim() !== ''
+            ? payload.action.trim().toLowerCase()
+            : 'status';
+        if (action !== 'status') {
+          throw Object.assign(
+            new Error('host budget calibration is fail-closed: no verified prover is available'),
+            { code: 'HOST_BUDGET_PROVE_UNAVAILABLE' },
+          );
+        }
+        let settings = null;
+        let bridgeError = null;
+        try {
+          settings = await callBridge('/bridge/settings', { method: 'GET', timeoutMs: 15_000 });
+        } catch (error) {
+          bridgeError = { code: error?.code || 'BRIDGE_ERROR', error: error?.message || String(error) };
+        }
+        const pilots =
+          settings?.view && typeof settings.view.pilots === 'object' && settings.view.pilots
+            ? settings.view.pilots
+            : settings?.settings && typeof settings.settings.pilots === 'object' && settings.settings.pilots
+              ? settings.settings.pilots
+              : {};
+        const pilot = {};
+        for (const [key, value] of Object.entries(pilots)) {
+          pilot[key] =
+            value === true ||
+            (value && typeof value === 'object' &&
+              (value.effectiveActive === true || value.effectiveEnabled === true));
+        }
+        return shape({
+          ok: true,
+          action: 'status',
+          product: 'dual',
+          bridgeAvailable: Boolean(settings),
+          revision: Number.isInteger(settings?.revision) ? settings.revision : 0,
+          pilots,
+          pilot,
+          waitSteerProbe: {
+            capabilityState: 'unverified',
+            verified: false,
+            effectiveActive: false,
+            failClosed: true,
+            reasonCode: 'STEER_PROBE_UNVERIFIED',
+          },
+          ...(bridgeError ? { bridgeError } : {}),
+        });
+      }
       case 'dsh_quote_session': {
         const req = normalizeQuoteRequest(payload);
         if (!req.sessionId) throw new Error('dsh_quote_session 需要非空 sessionId');
@@ -1247,6 +1735,16 @@ async function handleToolCall(name, args) {
         // P0-A：MCP 侧起始时间戳在发请求前采样，随 body 透传给桥，
         // 响应 `_timing` 就能把「MCP 排队 → 桥接收 → 等待循环 → 返回」串成一条单调链路。
         const startedMonoMs = monoNow();
+        if (
+          Object.prototype.hasOwnProperty.call(payload, 'timeoutSec') &&
+          Number.isFinite(Number(payload.timeoutSec)) &&
+          Number(payload.timeoutSec) < 0
+        ) {
+          throw Object.assign(
+            new Error('timeoutSec must be >= 0 (negative values are rejected, not defaulted)'),
+            { code: 'INVALID_TIMEOUT_SEC' },
+          );
+        }
         const rawSec = Number(payload.timeoutSec);
         // V2.1 Bridge Watch：客户端单次阻塞上限放宽到 240s（服务端 300s 单路上限之内），
         // 让一次推理就能覆盖 210s 阻塞式 dsh_wait，避免中途被 MCP 超时切断。

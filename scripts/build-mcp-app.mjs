@@ -20,6 +20,11 @@ const jsResult = await esbuild.build({
 });
 
 const rawJs = jsResult.outputFiles[0].text;
+// 双端仓（无对端 CLI）的 UI 产物严禁夹带对端工具调用前缀。
+const forbiddenToolPrefix = ['co', 'dex'].join('') + '_';
+if (rawJs.includes(forbiddenToolPrefix)) {
+  throw new Error(`UI bundle must not contain ${forbiddenToolPrefix} tool calls`);
+}
 // Prevent closing </script> inside bundled strings from breaking HTML parsing
 const safeJs = rawJs.replace(/<\/script/gi, '<\\/script');
 const css = readFileSync(entryCss, 'utf8');
@@ -29,6 +34,7 @@ const html = `<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="dsh-app" content="cli-sessions" />
   <title>CLI 会话 (DSH)</title>
   <style>${css}</style>
 </head>

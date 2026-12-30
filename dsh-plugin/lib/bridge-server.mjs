@@ -43,6 +43,27 @@ import {
   withTimeoutProbe,
 } from './capability-health.mjs';
 import { detectZstdCapability } from './zstd-decoder.mjs';
+// Batch D：共享设置 / 手工交接草稿 / 试点能力视图（双端服务端收口）。
+import {
+  applyPresetSwitch,
+  normalizeEndpointStates,
+  patchSharedSettings,
+  pinSettingValue,
+  previewPresetSwitch,
+  readSharedSettings,
+  resolveSettingsPaths,
+  resolveSettingsView,
+  restoreSettingsInheritance,
+} from './plugin-settings.mjs';
+import { HandoffDraftManager } from './handoff-draft.mjs';
+import {
+  CAPABILITY_STATES,
+  PILOT_DEFINITIONS,
+  invalidatePilotEvidence,
+  readPilotEvidence,
+  resolvePilotsState,
+  writePilotEvidence,
+} from './pilot-policy.mjs';
 
 /** 插件根目录（本文件位于 `<root>/lib/bridge-server.mjs`），供 P-03 代码新鲜度扫描。 */
 const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -460,6 +481,8 @@ export function kickQuotaRefreshIfCold(snapshot, options = {}) {
 }
 
 function sendJson(res, status, body, extraHeaders = {}) {
+  // Never write to a socket that is already gone (client disconnect cleanup).
+  if (!res || res.destroyed === true || res.writableEnded === true) return;
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -2070,6 +2093,27 @@ export async function startBridgeServer(ctx, store, config = {}) {
       : config.sqliteLedger && typeof config.sqliteLedger === 'object'
         ? config.sqliteLedger
         : null;
+  // ── Batch D：共享设置 / 会话管理 / 手工交接草稿 / 试点能力视图 ─────────────
+  const configuredSettingsPath =
+    trimStr(config.settingsPath) || trimStr(config.deps?.settingsPath);
+  const settingsFilePath =
+    configuredSettingsPath !== ''
+      ? resolve(configuredSettingsPath)
+      : resolveSettingsPaths({ env: process.env }).settingsFile;
+  const settingsIoOptions = { settingsFile: settingsFilePath };
+  const pilotRuntimeDirInput = trimStr(config.pilotRuntimeDir);
+  const pilotRuntimeDir =
+    pilotRuntimeDirInput !== '' ? resolve(pilotRuntimeDirInput) : resolveBridgeStateDir(config);
+  const pilotProductScope = 'dsh-agy-bridge';
+  const handoffDraftManager =
+    config.handoffDraftManager && typeof config.handoffDraftManager === 'object'
+      ? config.handoffDraftManager
+      : typeof config.deps?.handoffDraftManager === 'object' && config.deps.handoffDraftManager !== null
+        ? config.deps.handoffDraftManager
+        : new HandoffDraftManager({ stateDir: join(pilotRuntimeDir, 'handoff-drafts') });
+  /** In-memory session display preferences (pin/autoFold/hostArchive/takeover). */
+  const bridgeSessionPreferences = new Map();
+
   // ── B4：共享 JobRuntime ────────────────────────────────────────────────────
   // 与 `dsh-tools.mjs` 的 agy_status / agy_wait / agy_cancel 必须是**同一实例**，
   // 否则 bridge 侧看到的是另一个 Job 表，甚至互相把对方的运行中任务判成孤儿。
@@ -3217,6 +3261,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     }
 
     let selectedSessionId = '';
+    let dispatchBaselineSeq = 0;
     let dispatchedChunk = null;
     const releaseFailedLease = () => {
       if (selectedSessionId) {
@@ -3249,6 +3294,18 @@ export async function startBridgeServer(ctx, store, config = {}) {
         waitForTurn,
         onSessionSelected: async ({ sessionId: selectedId, reused: selectedReused }) => {
           selectedSessionId = selectedId;
+          // Baseline cursor BEFORE the prompt is dispatched: a fresh empty
+          // session starts at 0, a reused session at its last known seq.
+          try {
+            if (selectedReused === true && typeof store.sessionWaitInfo === 'function') {
+              const baselineInfo = store.sessionWaitInfo(selectedId);
+              dispatchBaselineSeq = Math.max(0, Math.floor(Number(baselineInfo?.lastSeq) || 0));
+            } else {
+              dispatchBaselineSeq = 0;
+            }
+          } catch {
+            dispatchBaselineSeq = 0;
+          }
           if (guard) {
             guard.runId = requestedRunId;
             guard.chunkId = requestedChunkId;
@@ -3324,6 +3381,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
     if (!out || out.ok !== true) releaseFailedLease();
 
     let result = out;
+    // Expose the pre-dispatch baseline so `/bridge/chunks/dispatch` can return
+    // targets[].sinceSeq and never miss a fast chunk's reply receipt.
+    result = { ...result, baselineSinceSeq: dispatchBaselineSeq };
     if (dispatchedChunk) {
       try {
         // prompt + wait:true 时内部 waitForTurn 已把状态推到 reply_received，
@@ -4604,22 +4664,35 @@ export async function startBridgeServer(ctx, store, config = {}) {
     }
 
     const detachClientClose = [];
-    if (res && typeof res.once === 'function') {
+    if (res) {
       const onClientClose = () => {
-        // 正常收口后 'close' 同样会触发，用 writableEnded 区分「真断开」。
-        if (res.writableEnded) return;
+        // 正常收口后 'close' 同样会触发，用 writableFinished 区分「真断开」。
+        if (res.writableFinished === true) return;
         clientDisconnected = true;
-        controller.abort();
+        try {
+          controller.abort('client_disconnected');
+        } catch {
+          controller.abort();
+        }
       };
       try {
-        res.once('close', onClientClose);
-        detachClientClose.push(() => {
+        if (res.destroyed === true) {
+          clientDisconnected = true;
           try {
-            res.removeListener('close', onClientClose);
+            controller.abort('client_disconnected');
           } catch {
-            /* ignore */
+            controller.abort();
           }
-        });
+        } else if (typeof res.once === 'function') {
+          res.once('close', onClientClose);
+          detachClientClose.push(() => {
+            try {
+              res.removeListener('close', onClientClose);
+            } catch {
+              /* ignore */
+            }
+          });
+        }
       } catch {
         /* 挂不上监听不影响主体 */
       }
@@ -5203,6 +5276,10 @@ export async function startBridgeServer(ctx, store, config = {}) {
           created = { ok: false, status: 500, error: err?.message || String(err) };
         }
         const ok = created?.ok === true && trimStr(created?.sessionId) !== '';
+        const sinceSeq = Math.max(
+          0,
+          Math.floor(Number(created?.baselineSinceSeq !== undefined ? created.baselineSinceSeq : 0) || 0),
+        );
         if (ok) {
           return {
             chunkId,
@@ -5211,12 +5288,15 @@ export async function startBridgeServer(ctx, store, config = {}) {
             title,
             prompted: created.prompted !== false,
             permissionConfirmed: created.permissionConfirmed === true,
+            sinceSeq,
+            ...(created?.reused === true ? { reused: true } : {}),
           };
         }
         return {
           chunkId,
           ok: false,
           sessionId: trimStr(created?.sessionId),
+          sinceSeq,
           status: Number(created?.status) || 400,
           ...(trimStr(created?.code) ? { code: trimStr(created.code) } : {}),
           error: trimStr(created?.error) || 'dispatch failed',
@@ -5225,7 +5305,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     );
     const targets = dispatched
       .filter((item) => item.ok === true && item.sessionId !== '')
-      .map((item) => ({ chunkId: item.chunkId, sessionId: item.sessionId }));
+      .map((item) => ({ chunkId: item.chunkId, sessionId: item.sessionId, sinceSeq: item.sinceSeq }));
     return {
       ok: dispatched.every((item) => item.ok === true),
       httpStatus: 200,
@@ -6402,6 +6482,494 @@ export async function startBridgeServer(ctx, store, config = {}) {
     };
   }
 
+  /* ---------------- Batch D: settings / session manage / handoff / pilots ---------------- */
+
+  function bridgePilotCapabilityView(pilots) {
+    const source = pilots && typeof pilots === 'object' ? pilots : {};
+    const view = {};
+    for (const definition of PILOT_DEFINITIONS) {
+      const entry = source[definition.pilotId];
+      view[definition.pilotId] = Boolean(entry && entry.effectiveActive === true);
+    }
+    return view;
+  }
+
+  function bridgePilotsView() {
+    const current = readSharedSettings(settingsIoOptions);
+    const settings = current && typeof current.settings === 'object' ? current.settings : {};
+    return resolvePilotsState({
+      settingsSnapshot: settings,
+      ...(settings.overrides && typeof settings.overrides === 'object'
+        ? { overrides: settings.overrides }
+        : {}),
+      env: process.env,
+      productScope: pilotProductScope,
+      runtimeDir: pilotRuntimeDir,
+    });
+  }
+
+  /**
+   * The dual-repo product has no independent long-wait identity, so the
+   * capability policy pins `codexLongWait` to `unsupported`. Recording
+   * evidence never flips that boundary.
+   */
+  function bridgePilotStatusView() {
+    const pilots = bridgePilotsView();
+    const capabilityView = bridgePilotCapabilityView(pilots);
+    return {
+      productScope: pilotProductScope,
+      runtimeDir: pilotRuntimeDir,
+      pilots,
+      capabilityView,
+      active: PILOT_DEFINITIONS.map((definition) => definition.pilotId).filter(
+        (pilotId) => capabilityView[pilotId] === true,
+      ),
+    };
+  }
+
+  function bridgePilotStatus(extra = {}) {
+    return { ok: true, action: 'status', ...bridgePilotStatusView(), ...extra };
+  }
+
+  function bridgeSettingsSnapshot() {
+    const current = readSharedSettings(settingsIoOptions);
+    const settings = current && typeof current.settings === 'object' ? current.settings : {};
+    const endpointStates = normalizeEndpointStates({ dsh: true });
+    const view = resolveSettingsView(settings, process.env, endpointStates, null, {
+      productScope: pilotProductScope,
+      runtimeDir: pilotRuntimeDir,
+    });
+    const pilots = bridgePilotsView();
+    return {
+      revision: Number.isInteger(current.revision)
+        ? current.revision
+        : Number.isInteger(settings.revision)
+          ? settings.revision
+          : 0,
+      settings,
+      view,
+      pilots,
+      pilotCapability: bridgePilotCapabilityView(pilots),
+      endpointStates,
+    };
+  }
+
+  function bridgeSettingsFailure(result, status = 500) {
+    const payload = result && typeof result === 'object' ? result : {};
+    const code = trimStr(payload.code) || 'SETTINGS_UPDATE_FAILED';
+    return {
+      status: code === 'REVISION_CONFLICT' ? 409 : status,
+      body: { ...payload, ok: false, code },
+    };
+  }
+
+  function bridgeSettingsDerivedPatch(currentDoc, derivedDoc) {
+    const current = currentDoc && typeof currentDoc === 'object' ? currentDoc : {};
+    const derived = derivedDoc && typeof derivedDoc === 'object' ? derivedDoc : {};
+    const patch = {};
+    for (const key of Object.keys(derived)) {
+      if (['schemaVersion', 'revision', 'updatedAt', 'presetVersion'].includes(key)) continue;
+      if (JSON.stringify(current[key]) !== JSON.stringify(derived[key])) patch[key] = derived[key];
+    }
+    return patch;
+  }
+
+  function handleBridgeSettingsGet() {
+    try {
+      return { status: 200, body: { ok: true, ...bridgeSettingsSnapshot() } };
+    } catch (error) {
+      return {
+        status: 500,
+        body: {
+          ok: false,
+          code: 'SETTINGS_READ_FAILED',
+          error: error && error.message ? String(error.message) : String(error),
+        },
+      };
+    }
+  }
+
+  async function handleBridgeSettingsPost(body) {
+    const source = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+    const action = trimStr(source.action) || 'patch';
+    if (!['patch', 'pin', 'restore', 'switchPreset'].includes(action)) {
+      return {
+        status: 400,
+        body: { ok: false, code: 'INVALID_ACTION', error: `unsupported settings action: ${action}` },
+      };
+    }
+    const hasExpected =
+      source.expectedRevision !== undefined &&
+      source.expectedRevision !== null &&
+      String(source.expectedRevision).trim() !== '';
+    let expectedRevision;
+    if (hasExpected) {
+      expectedRevision = Number(source.expectedRevision);
+      if (!Number.isInteger(expectedRevision) || expectedRevision < 0) {
+        return {
+          status: 400,
+          body: { ok: false, code: 'INVALID_REVISION', error: 'expectedRevision must be a non-negative integer' },
+        };
+      }
+    }
+
+    if (action === 'patch') {
+      const patch = source.patch;
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        return { status: 400, body: { ok: false, code: 'INVALID_PATCH', error: 'patch must be a JSON object' } };
+      }
+      const result = patchSharedSettings(patch, {
+        ...settingsIoOptions,
+        ...(hasExpected ? { expectedRevision } : {}),
+      });
+      if (result.ok !== true) {
+        return bridgeSettingsFailure(result, result.code === 'INVALID_PATCH' ? 400 : 500);
+      }
+      return { status: 200, body: { ok: true, ...bridgeSettingsSnapshot(), changed: true } };
+    }
+
+    const current = readSharedSettings(settingsIoOptions);
+    const currentDoc = current && typeof current.settings === 'object' ? current.settings : {};
+    const currentRevision = Number.isInteger(current.revision) ? current.revision : 0;
+    if (hasExpected && expectedRevision !== currentRevision) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          code: 'REVISION_CONFLICT',
+          expectedRevision,
+          actualRevision: currentRevision,
+          revision: currentRevision,
+          error: `settings revision conflict: expected ${expectedRevision}, found ${currentRevision}`,
+        },
+      };
+    }
+    let derived;
+    if (action === 'pin') {
+      const key = trimStr(source.key);
+      if (key === '') {
+        return { status: 400, body: { ok: false, code: 'KEY_REQUIRED', error: 'key is required' } };
+      }
+      derived = pinSettingValue(currentDoc, key, source.value);
+    } else if (action === 'restore') {
+      const key = trimStr(source.key);
+      if (key === '') {
+        return { status: 400, body: { ok: false, code: 'KEY_REQUIRED', error: 'key is required' } };
+      }
+      derived = restoreSettingsInheritance(currentDoc, key);
+    } else {
+      const preset = (trimStr(source.preset) || trimStr(source.nextPreset)).toLowerCase();
+      if (!['economy', 'balanced', 'turbo'].includes(preset)) {
+        return {
+          status: 400,
+          body: {
+            ok: false,
+            code: 'INVALID_VALUE',
+            field: 'preset',
+            error: 'preset must be one of economy / balanced / turbo',
+          },
+        };
+      }
+      derived = applyPresetSwitch(currentDoc, preset);
+    }
+    const patch = bridgeSettingsDerivedPatch(currentDoc, derived);
+    if (Object.keys(patch).length === 0) {
+      return { status: 200, body: { ok: true, ...bridgeSettingsSnapshot(), changed: false } };
+    }
+    const result = patchSharedSettings(patch, {
+      ...settingsIoOptions,
+      expectedRevision: currentRevision,
+      replaceFields: Object.keys(patch),
+    });
+    if (result.ok !== true) return bridgeSettingsFailure(result, 500);
+    return { status: 200, body: { ok: true, ...bridgeSettingsSnapshot(), changed: true } };
+  }
+
+  function bridgeSessionPreferenceView(sessionId) {
+    const stored = bridgeSessionPreferences.get(sessionId);
+    const source = stored && typeof stored === 'object' ? stored : {};
+    return {
+      pinned: source.pinned === true,
+      autoFold: source.autoFold === true,
+      hostArchived: source.hostArchived === true,
+      manualTakeover: source.manualTakeover === true,
+    };
+  }
+
+  async function handleBridgeSessionsManageGet(url) {
+    const workspaceRoot = trimStr(url.searchParams.get('workspaceRoot') || url.searchParams.get('cwd') || '');
+    const status = trimStr(url.searchParams.get('status')).toLowerCase();
+    const provider = trimStr(url.searchParams.get('provider')).toLowerCase();
+    let listed = [];
+    try {
+      listed = await listSessionsRaw({ includeSubagents: true });
+    } catch {
+      listed = [];
+    }
+    let sessions = listed.map((item) => {
+      const sessionId = trimStr(item.sessionId);
+      const displayPreference = bridgeSessionPreferenceView(sessionId);
+      return {
+        sessionId,
+        provider: 'dsh',
+        cwd: trimStr(item.cwd),
+        workspaceRoot: trimStr(item.cwd),
+        title: trimStr(item.title),
+        running: item.running === true,
+        lastStatus: item.running === true ? 'running' : 'completed',
+        updatedAt: item.updatedAt ?? null,
+        origin: item.origin ?? null,
+        pinned: displayPreference.pinned,
+        displayPreference,
+        attentionState: { running: item.running === true },
+        progress: item.turnId ? { turnId: trimStr(item.turnId) } : {},
+      };
+    });
+    if (workspaceRoot !== '') {
+      sessions = sessions.filter((item) => item.cwd === workspaceRoot || item.workspaceRoot === workspaceRoot);
+    }
+    if (provider !== '' && provider !== 'dsh') sessions = [];
+    if (status !== '' && status !== 'all') {
+      if (status === 'active') sessions = sessions.filter((item) => item.running === true);
+      else if (status === 'terminal') sessions = sessions.filter((item) => item.running !== true);
+      else sessions = sessions.filter((item) => item.lastStatus === status);
+    }
+    const grouped = new Map();
+    for (const item of sessions) {
+      const root = item.workspaceRoot || '';
+      if (!grouped.has(root)) grouped.set(root, { workspaceRoot: root, sessionIds: [], sessions: [] });
+      const group = grouped.get(root);
+      group.sessionIds.push(item.sessionId);
+      group.sessions.push(item);
+    }
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        groups: [...grouped.values()],
+        sessions,
+        dispatchHistory: [],
+        attentionAlerts: [],
+      },
+    };
+  }
+
+  function handleBridgeSessionsManagePost(body) {
+    const source = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+    const sessionId = trimStr(source.sessionId);
+    const action = trimStr(source.action);
+    if (sessionId === '') {
+      return { status: 400, body: { ok: false, code: 'SESSION_ID_REQUIRED', error: 'sessionId is required' } };
+    }
+    if (!['pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover'].includes(action)) {
+      return {
+        status: 400,
+        body: { ok: false, code: 'INVALID_ACTION', error: `unsupported session action: ${action}` },
+      };
+    }
+    const displayPreference = bridgeSessionPreferenceView(sessionId);
+    const value = source.value === false ? false : true;
+    if (action === 'pin') displayPreference.pinned = value;
+    else if (action === 'unpin') displayPreference.pinned = false;
+    else if (action === 'autoFold') displayPreference.autoFold = value;
+    else if (action === 'hostArchive') displayPreference.hostArchived = value;
+    else displayPreference.manualTakeover = value;
+    bridgeSessionPreferences.set(sessionId, displayPreference);
+    return { status: 200, body: { ok: true, sessionId, displayPreference } };
+  }
+
+  const BRIDGE_HANDOFF_ACTIONS = Object.freeze({
+    prepare: 'prepareDraft',
+    continue: 'continueHandoff',
+    send: 'sendHandoff',
+    reassign: 'reassignInFlightJob',
+  });
+
+  async function handleBridgeHandoffDraft(body) {
+    const source = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+    const action = trimStr(source.action) || 'prepare';
+    const method = BRIDGE_HANDOFF_ACTIONS[action];
+    if (method === undefined) {
+      return {
+        status: 400,
+        body: { ok: false, code: 'INVALID_ACTION', error: `unsupported handoff action: ${action}` },
+      };
+    }
+    if (!handoffDraftManager || typeof handoffDraftManager[method] !== 'function') {
+      return {
+        status: 503,
+        body: {
+          ok: false,
+          code: 'HANDOFF_MANAGER_UNAVAILABLE',
+          error: 'handoff draft manager is not available',
+        },
+      };
+    }
+    const input = { ...source };
+    delete input.action;
+    try {
+      const outcome = await handoffDraftManager[method](input);
+      if (
+        outcome &&
+        typeof outcome === 'object' &&
+        outcome.ok === false &&
+        (trimStr(outcome.code) === 'SOURCE_SESSION_ID_REQUIRED' ||
+          trimStr(outcome.code) === 'HANDOFF_KEY_REQUIRED')
+      ) {
+        return { status: 400, body: { ok: false, ...outcome } };
+      }
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          // Top-level brief for direct readers, full manager outcome for
+          // callers that inspect status/proof fields.
+          brief: outcome && typeof outcome === 'object' ? outcome.brief ?? null : null,
+          handoff: outcome,
+        },
+      };
+    } catch (error) {
+      return {
+        status: 500,
+        body: {
+          ok: false,
+          code: trimStr(error && error.code) || 'HANDOFF_FAILED',
+          error: error && error.message ? String(error.message) : String(error),
+        },
+      };
+    }
+  }
+
+  function normalizeBridgePilotId(value) {
+    const raw = trimStr(value);
+    if (raw === '') return '';
+    const id = raw.startsWith('pilots.') ? raw.slice('pilots.'.length) : raw;
+    const definition = PILOT_DEFINITIONS.find((entry) => entry.pilotId === id || entry.key === raw);
+    return definition ? definition.pilotId : '';
+  }
+
+  function bridgePilotEvidenceMap() {
+    const evidence = {};
+    for (const definition of PILOT_DEFINITIONS) {
+      evidence[definition.pilotId] = readPilotEvidence({
+        runtimeDir: pilotRuntimeDir,
+        productScope: pilotProductScope,
+        pilotId: definition.pilotId,
+      });
+    }
+    return evidence;
+  }
+
+  function handleBridgePilots(params) {
+    const source = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
+    const action = trimStr(source.action).toLowerCase() || 'status';
+    if (action === 'status') {
+      const requested = normalizeBridgePilotId(source.pilotId ?? source.key ?? source.pilot);
+      if (trimStr(source.pilotId ?? source.key ?? source.pilot) !== '' && requested === '') {
+        return { status: 400, body: { ok: false, code: 'UNKNOWN_PILOT', error: 'unknown pilot id' } };
+      }
+      const evidenceAll = bridgePilotEvidenceMap();
+      const evidence = requested === '' ? evidenceAll : { [requested]: evidenceAll[requested] };
+      return {
+        status: 200,
+        body: bridgePilotStatus({ evidence, ...(requested === '' ? {} : { pilotId: requested }) }),
+      };
+    }
+    if (action === 'record' || action === 'record_evidence') {
+      const requested = normalizeBridgePilotId(source.pilotId ?? source.key ?? source.pilot);
+      if (requested === '') {
+        return { status: 400, body: { ok: false, code: 'UNKNOWN_PILOT', error: 'a valid pilotId is required' } };
+      }
+      const capabilityState = trimStr(source.capabilityState) || 'verified';
+      if (!CAPABILITY_STATES.includes(capabilityState)) {
+        return {
+          status: 400,
+          body: {
+            ok: false,
+            code: 'INVALID_CAPABILITY_STATE',
+            error: `capabilityState must be one of ${CAPABILITY_STATES.join(' | ')}`,
+          },
+        };
+      }
+      const nested =
+        source.evidence && typeof source.evidence === 'object' && !Array.isArray(source.evidence)
+          ? source.evidence
+          : {};
+      const pick = (name) => (source[name] !== undefined ? source[name] : nested[name]);
+      const written = writePilotEvidence({
+        runtimeDir: pilotRuntimeDir,
+        productScope: pilotProductScope,
+        pilotId: requested,
+        evidence: {
+          capabilityState,
+          reasonCode:
+            pick('reasonCode') !== undefined
+              ? pick('reasonCode')
+              : capabilityState === 'verified'
+                ? 'OK'
+                : undefined,
+          evidenceType: pick('evidenceType'),
+          hostBuild: pick('hostBuild'),
+          bootId: pick('bootId'),
+          endpointFingerprint: pick('endpointFingerprint'),
+          circuitOpen: pick('circuitOpen') === true,
+          verifiedAt: pick('verifiedAt'),
+          expiresAt: pick('expiresAt'),
+        },
+        now: Date.now(),
+      });
+      if (written.ok !== true) {
+        return { status: 400, body: { ...written, ok: false, pilotId: requested } };
+      }
+      const statusView = bridgePilotStatusView();
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          action: 'record',
+          pilotId: requested,
+          pilot: statusView.pilots[requested] || null,
+          evidence: written.evidence,
+          evidencePath: written.path,
+          ...statusView,
+        },
+      };
+    }
+    if (action === 'invalidate') {
+      const requested = normalizeBridgePilotId(source.pilotId ?? source.key ?? source.pilot);
+      if (requested === '') {
+        return { status: 400, body: { ok: false, code: 'UNKNOWN_PILOT', error: 'a valid pilotId is required' } };
+      }
+      const invalidated = invalidatePilotEvidence({
+        runtimeDir: pilotRuntimeDir,
+        productScope: pilotProductScope,
+        pilotId: requested,
+        ...(trimStr(source.reasonCode) !== '' ? { reasonCode: trimStr(source.reasonCode) } : {}),
+        now: Date.now(),
+      });
+      if (invalidated.ok !== true) {
+        return { status: 400, body: { ...invalidated, ok: false, pilotId: requested } };
+      }
+      const statusView = bridgePilotStatusView();
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          action: 'invalidate',
+          pilotId: requested,
+          pilot: statusView.pilots[requested] || null,
+          evidence: invalidated.evidence,
+          evidencePath: invalidated.path,
+          ...statusView,
+        },
+      };
+    }
+    return {
+      status: 400,
+      body: { ok: false, code: 'INVALID_ACTION', error: `unsupported pilots action: ${action}` },
+    };
+  }
+
   const server = http.createServer(async (req, res) => {
     try {
       if (!isLoopbackHostHeader(req.headers.host)) {
@@ -6418,8 +6986,20 @@ export async function startBridgeServer(ctx, store, config = {}) {
         url.pathname === '/bridge/readonly/read-batch' || url.pathname === '/bridge/readonly/search';
       const isV1HealthRoute = url.pathname === '/v1/health' && req.method === 'GET';
       const isIntentGrantRoute = url.pathname === '/v1/dialogue/intent-grant' && req.method === 'POST';
+      // Batch D read surfaces (the manifest table stays untouched: it is a
+      // shared Tier-0 artifact): GET settings / sessions-manage / pilots need
+      // only the read secret; their POST counterparts keep the exec domain.
+      const isBatchDReadRoute =
+        req.method === 'GET' &&
+        (url.pathname === '/bridge/settings' ||
+          url.pathname === '/bridge/sessions/manage' ||
+          url.pathname === '/bridge/pilots');
       const requiredDomain =
-        url.pathname === '/bridge/health' || isReadonlyRoute || isV1HealthRoute || isIntentGrantRoute
+        url.pathname === '/bridge/health' ||
+        isReadonlyRoute ||
+        isV1HealthRoute ||
+        isIntentGrantRoute ||
+        isBatchDReadRoute
           ? 'read'
           : resolveRequiredDomain(req.method, url.pathname);
       const domainAuth = verifyDomainSecret(
@@ -6818,31 +7398,93 @@ export async function startBridgeServer(ctx, store, config = {}) {
         return sendJson(res, out.status, out.body);
       }
 
+      // ── Batch D：共享设置 / 会话管理 / 手工交接草稿 / 试点能力视图 ─────────
+      if (url.pathname === '/bridge/settings' && req.method === 'GET') {
+        const out = handleBridgeSettingsGet();
+        return sendJson(res, out.status, out.body);
+      }
+      if (url.pathname === '/bridge/settings' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = await handleBridgeSettingsPost(body);
+        return sendJson(res, out.status, out.body);
+      }
+      if (url.pathname === '/bridge/sessions/manage' && req.method === 'GET') {
+        const out = await handleBridgeSessionsManageGet(url);
+        return sendJson(res, out.status, out.body);
+      }
+      if (url.pathname === '/bridge/sessions/manage' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = handleBridgeSessionsManagePost(body);
+        return sendJson(res, out.status, out.body);
+      }
+      if (url.pathname === '/bridge/handoff/draft' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = await handleBridgeHandoffDraft(body);
+        return sendJson(res, out.status, out.body);
+      }
+      if (url.pathname === '/bridge/pilots' && (req.method === 'GET' || req.method === 'POST')) {
+        const params = req.method === 'GET' ? queryObject(url) : await readJsonBody(req);
+        const out = handleBridgePilots(params);
+        return sendJson(res, out.status, out.body);
+      }
+
       if (url.pathname === '/bridge/wait-turn' && req.method === 'POST') {
         // P0-A：桥入口时间戳必须在读 body **之前**采样，否则量不到 HTTP 排队。
         const bridgeReceivedMonoMs = monoNow();
         const body = await readJsonBody(req);
         const waitStartedAt = Date.now();
-        const out = await waitForTurn({
-          ...body,
-          messagesMode: normalizeMessagesMode(body.messagesMode),
-          bridgeReceivedMonoMs,
-        });
-        const receipt = safeRecordWaitReceipt({
-          waitId: resolveWaitId(body.waitId),
-          toolCallId: trimStr(body.toolCallId),
-          kind: 'wait',
-          response: out,
-          durationMs: Date.now() - waitStartedAt,
-          sessionId: trimStr(out?.sessionId) || trimStr(body.sessionId),
-          sinceSeq: body.sinceSeq,
-        });
-        const decorated = receipt ? decorateWaitResponse(out, receipt) : out;
-        return sendJson(
-          res,
-          out?.status && typeof out.status === 'number' ? out.status : out?.ok === false ? 404 : 200,
-          decorated,
-        );
+        // Abort the wait (not the background session) when the HTTP client goes
+        // away. Listen on `res.close`, never `req.close`: Node 16+ emits the
+        // latter as soon as a normal POST body has been fully read.
+        const controller = new AbortController();
+        let clientDisconnected = false;
+        const abortForDisconnect = () => {
+          if (clientDisconnected) return;
+          clientDisconnected = true;
+          try {
+            controller.abort('client_disconnected');
+          } catch {
+            /* AbortController.abort(reason) is best-effort on older Node */
+          }
+        };
+        const onClientClose = () => {
+          if (res.writableFinished === true) return;
+          abortForDisconnect();
+        };
+        try {
+          if (res.destroyed === true) abortForDisconnect();
+          else if (typeof res.once === 'function') res.once('close', onClientClose);
+          const out = await waitForTurn({
+            ...body,
+            messagesMode: normalizeMessagesMode(body.messagesMode),
+            bridgeReceivedMonoMs,
+            signal: controller.signal,
+          });
+          const receipt = safeRecordWaitReceipt({
+            waitId: resolveWaitId(body.waitId),
+            toolCallId: trimStr(body.toolCallId),
+            kind: 'wait',
+            response: out,
+            durationMs: Date.now() - waitStartedAt,
+            sessionId: trimStr(out?.sessionId) || trimStr(body.sessionId),
+            sinceSeq: body.sinceSeq,
+          });
+          const decorated = receipt ? decorateWaitResponse(out, receipt) : out;
+          if (clientDisconnected || res.writableEnded || res.destroyed) return;
+          return sendJson(
+            res,
+            out?.status && typeof out.status === 'number' ? out.status : out?.ok === false ? 404 : 200,
+            decorated,
+          );
+        } finally {
+          if (typeof res.off === 'function') {
+            try {
+              res.off('close', onClientClose);
+            } catch {
+              /* best-effort listener cleanup */
+            }
+          }
+        }
       }
 
       if (url.pathname === '/bridge/wait-batch' && req.method === 'POST') {
@@ -6861,7 +7503,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
           targets: Array.isArray(body.targets) ? body.targets : undefined,
         });
         // 客户端已提前断开：服务端只负责清理，不再往半死连接写响应。
-        if (res.writableEnded || res.destroyed) return;
+        if (out?.clientDisconnected === true || res.writableEnded || res.destroyed || res.writableFinished) return;
         return sendJson(res, httpStatus, receipt ? decorateWaitResponse(out, receipt) : out);
       }
 
@@ -7339,6 +7981,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
     buildId: startupBuildId,
     secret,
     secrets: { read: readSecret, exec: execSecret, hook: hookSecret },
+    // Batch D: compact capability view (booleans) + full resolved details.
+    pilots: bridgePilotCapabilityView(bridgePilotsView()),
+    pilotDetails: bridgePilotsView(),
     startedAt: new Date().toISOString(),
     endpoints: {
       rest: `http://${host}:${actualPort}/bridge`,

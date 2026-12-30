@@ -15,6 +15,19 @@ function deepFreeze(value) {
   return Object.freeze(value);
 }
 
+/**
+ * Batch C/D 能力标识（双端显式声明）。与 CAPABILITY_MANIFEST 分离，
+ * 既不改动既有导出字段与 Tier 0 前缀，也不把高阶未启用标记暴露为常驻能力。
+ */
+export const CAPABILITY_FLAGS = deepFreeze({
+  unifiedSettings: true,
+  handoffDraftTrackA: true,
+  pilotsPolicy: true,
+  codexLongWait: false,
+  asyncEventWake: false,
+  bridgeCapsuleCdp: false,
+});
+
 const MEMBER_WAIT_TARGETS = {
   type: 'array',
   description: 'Batch: wait up to 8 sessions within ONE shared deadline.',
