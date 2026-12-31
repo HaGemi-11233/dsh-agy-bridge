@@ -1169,13 +1169,13 @@ export class JobRuntime {
     if (!id || !isSafeJobId(id)) return { ok: false, code: 'INVALID_JOB_ID', jobId: jobId ?? null };
     const record = this.jobs.get(id);
     if (!record) return { ok: false, code: 'JOB_NOT_FOUND', jobId: id };
-    if (record.settled || isTerminalStatus(record.status)) {
-      return { ok: false, code: 'JOB_TERMINAL', jobId: id, status: record.status };
-    }
     return this.#bindThread(record, threadId);
   }
 
   #bindThread(record, threadId) {
+    if (record.settled || record.controller.signal.aborted || isTerminalStatus(record.status)) {
+      return { ok: false, code: 'JOB_TERMINAL', jobId: record.jobId, status: record.status };
+    }
     const tid = normalizeThreadId(threadId);
     if (!tid) return { ok: false, code: 'INVALID_ARGUMENT', detail: 'threadId 必须是非空字符串' };
     if (record.threadId === tid) return { ok: true, jobId: record.jobId, threadId: tid };

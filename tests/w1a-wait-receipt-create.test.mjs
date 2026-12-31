@@ -671,6 +671,32 @@ test('turn_end continuation observes completion without a new message', async (t
   assert.equal(complete.targetCursors[0].nextSeq, 1);
   assert.equal(complete.nextSeq, complete.targetCursors[0].nextSeq);
   assert.equal(complete.messages[0].text, 'final text');
+test('final_only waits ignore explicit drafts and preserve the cursor until a final answer arrives', async (t) => {
+  const fixture = await startFixture(t);
+  const sessionId = 'draft';
+  const message = (seq, text, flags = {}, messageFlags = {}) => ({
+    seq, type: 'assistant/message', data: {
+      ...flags, message: { ...messageFlags, content: [{ type: 'text', text }] },
+    },
+  });
+  const state = seedSession(fixture.store, fixture.host, sessionId, { events: [
+    message(1, 'draft', { final: false }), message(2, 'working', { partial: true }),
+    message(3, 'preview', {}, { final: false }),
+  ] });
+  const wait = async (messagesMode) => (await postWait(fixture, {
+    sessionId, sinceSeq: 0, timeoutSec: 0, waitMode: 'turn_end', messagesMode,
+  })).json;
+  const interim = await wait('final_only');
+  assert.equal(interim.receiptStatus, 'timeout');
+  assert.equal(interim.nextSeq, 0);
+  assert.deepEqual((await wait('all')).messages.map(m => m.text), ['draft', 'working', 'preview']);
+  state.events.push(message(4, 'answer'));
+  const final = await wait('final_only');
+  assert.equal(final.receiptStatus, 'completed');
+  assert.equal(final.nextSeq, 4);
+  assert.deepEqual(final.messages.map(m => m.text), ['answer']);
+});
+
 });
 
 test('concurrent retries share creation, reject conflicts and keep separate wait budgets', async (t) => {

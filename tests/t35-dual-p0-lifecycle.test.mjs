@@ -474,6 +474,19 @@ test('quote: dialogue 截断透出 nextLine/nextTurn（行/轮可重读，不是
     assert.equal('nextLine' in whole.json, false);
     assert.equal('nextTurn' in whole.json, false);
     assert.equal(whole.json.text, lines.slice(firstStart - 1).join('\n'), '整段正文必须与 dialogue.md 逐字符一致');
+
+    const page = (charOffset) => h.post('/bridge/quote', {
+      sessionId: AGY_SESSION_ID, provider: 'agy', view: 'dialogue', ...json.returnedRange, charOffset,
+    });
+    assert.equal(json.nextCharOffset, json.text.length);
+    const next = await page(json.nextCharOffset);
+    assert.equal(next.status, 200, next.text);
+    assert.equal(next.json.charOffset, json.text.length);
+    assert.equal(next.json.nextCharOffset, undefined);
+    assert.equal(json.text + next.json.text, whole.json.text);
+    const invalid = await page(-1);
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.json.code, 'INVALID_CHAR_OFFSET');
   });
 });
 
@@ -1080,6 +1093,49 @@ test('agy_run uses the calling session workspace for execution, receipts and rep
   assert.equal((await run()).code, 'IDEMPOTENCY_CONFLICT');
   assert.equal((await run({ cwd: sandbox })).jobId, first.jobId);
   assert.equal(calls.length, 1);
+});
+
+test('agy_run isolates replay by caller and locks the conversation selected by auto-resume', async (t) => {
+  const sandbox = tempSandbox('auto-resume');
+  const jobRuntime = createJobRuntime({ jobsRoot: path.join(sandbox, 'jobs') });
+  runtimes.push(jobRuntime);
+  const calls = [];
+  const start = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const { tools, store, dispose } = registerTools({
+    sandbox, jobRuntime, runAgy: async ({ task, conversationId }) => {
+      calls.push([task, conversationId]);
+      if (task === 'hold') {
+        start.resolve();
+        await finish.promise;
+      }
+      return { ok: true, engine: 'acp', text: 'done', conversationId };
+    },
+  });
+  t.after(() => { finish.resolve(); dispose(); });
+  store.getLastAgyRun = (id) => ({
+    conversationId: 'peer-' + id, cwd: sandbox, lastCompletedAt: Date.now(), turnCount: 1,
+  });
+  const run = async (id, requestId, extra) => (await tools.get('agy_run').execute(
+    { async: true, task: 'continue', requestId, ...extra }, { agent: { session: { id, cwd: sandbox } } },
+  )).data;
+  const wait = (job) => jobRuntime.waitJob(job.jobId, { timeoutMs: 2000 });
+  const held = await run('a', 'first', { task: 'hold' });
+  await start.promise;
+  assert.equal((await run('a', 'first', { task: 'hold' })).jobId, held.jobId);
+  assert.equal((await run('b', 'first', { task: 'hold' })).code, 'IDEMPOTENCY_CONFLICT');
+  const other = await run('b', 'second');
+  assert.equal((await wait(other)).taskStatus, 'completed');
+  const busy = await run('a', 'explicit', { conversationId: 'peer-a' });
+  assert.equal(busy.code, 'THREAD_BUSY');
+  assert.equal(busy.busyJobId, held.jobId);
+  const implicit = await run('a', 'implicit');
+  assert.equal((await wait(implicit)).error.code, 'THREAD_BUSY');
+  assert.deepEqual(calls, [['hold', 'peer-a'], ['continue', 'peer-b']]);
+  finish.resolve();
+  assert.equal((await wait(held)).taskStatus, 'completed');
+  assert.equal((await wait(await run('a', 'retry'))).taskStatus, 'completed');
+  assert.equal((await run('b', 'retry')).code, 'IDEMPOTENCY_CONFLICT');
 });
 
 test('agy_cancel during retry backoff prevents another driver call', async (t) => {

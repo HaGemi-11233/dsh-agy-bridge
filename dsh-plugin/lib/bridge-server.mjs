@@ -868,6 +868,9 @@ function summarizeSessionEvents(events = [], options = {}) {
 
     const role = ev.type === 'user/message' ? 'user' : 'assistant';
     if (roleFilter && !roleFilter.has(role)) continue;
+    if (role === 'assistant' && opts.messagesMode === 'final_only'
+        && (ev.data?.final === false || ev.data?.partial === true
+          || ev.data?.message?.final === false || ev.data?.message?.partial === true)) continue;
 
     const rawText =
       ev.type === 'user/message'
@@ -1351,6 +1354,7 @@ async function basicWaitForTurn(
         limit: 20,
         sinceSeq: baseline,
         roles: ['assistant'],
+        messagesMode: effectiveMessagesMode,
         maxTextChars: 8000,
       });
       if (summarized.lastSeq > lastSeq) lastSeq = summarized.lastSeq;
@@ -1934,6 +1938,8 @@ const QUOTE_ERROR_HTTP = Object.freeze({
   SESSION_CLIENT_MISMATCH: 403,
   SESSION_NOT_FOUND: 404,
   TURN_NOT_FOUND: 404,
+  INVALID_CHAR_OFFSET: 400,
+  CHAR_BUDGET_TOO_SMALL: 400,
   RANGE_NOT_FOUND: 404,
   EVIDENCE_SOURCE_UNAVAILABLE: 409,
   EXPORT_FAILED: 500,
@@ -1981,6 +1987,7 @@ async function handleQuoteRequest(body, policy) {
       ...(input.toTurn !== undefined && input.toTurn !== null ? { toTurn: input.toTurn } : {}),
       ...(input.turn !== undefined && input.turn !== null ? { turn: input.turn } : {}),
       ...(input.maxChars !== undefined && input.maxChars !== null ? { maxChars: input.maxChars } : {}),
+      charOffset: input.charOffset,
       ...(Array.isArray(input.allowedWorkspaces) ? { allowedWorkspaces: input.allowedWorkspaces } : {}),
       ...(typeof input.workspaceRoot === 'string' && input.workspaceRoot.trim()
         ? { workspaceRoot: input.workspaceRoot.trim() }
@@ -4165,6 +4172,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
           limit: 20,
           sinceSeq: baseline,
           roles,
+          messagesMode: effectiveMessagesMode,
           includeSystem: wantSystem,
           maxTextChars,
         });

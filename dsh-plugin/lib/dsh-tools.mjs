@@ -885,6 +885,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
               files: args.files,
               addDirs: args.addDirs,
               runOptions: {
+                callerSessionId: dshSessionId || undefined,
                 engine: args.engine || 'auto', mode: args.mode, effort: args.effort,
                 resume: args.resume !== false, permissionProfile: args.permissionProfile,
                 timeoutSec: args.timeoutSec, llmMode: args.llmMode,
@@ -1030,6 +1031,15 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
               });
           const conversationIdForRun = explicitConversationId || autoResume.conversationId;
           const autoResumed = Boolean(!explicitConversationId && autoResume.conversationId);
+          jobCtx?.signal?.throwIfAborted();
+          if (autoResumed && jobCtx?.bindThreadId) {
+            // The target becomes known only after routing. Share the lock used by explicit resumes.
+            const bound = jobCtx.bindThreadId(conversationIdForRun);
+            if (!bound.ok) {
+              const error = bound.detail || bound.code;
+              return { text: error, data: { ...bound, error } };
+            }
+          }
           const effectiveResume = Boolean(conversationIdForRun);
 
           // T19 / P-01：轮换发生在「本轮入口」，所以必须在派发前把上一轮原文快照挂进本轮 files，
@@ -1121,9 +1131,9 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
               };
             },
             onInit({ conversationId }) {
-              if (conversationId && dshSessionId) {
-                store.bindConversation(conversationId, dshSessionId);
-              }
+              if (!conversationId || jobCtx?.signal?.aborted) return;
+              const bound = jobCtx?.bindThreadId?.(conversationId);
+              if (dshSessionId && bound?.ok !== false) store.bindConversation(conversationId, dshSessionId);
             },
             // P-05：ACP 阶段心跳（thinking / tool_call）必须在生产路径上有人消费，
             // 否则「运行中心跳」只剩被动查 `agy_bridge_status`。这里转发给 DSH 的

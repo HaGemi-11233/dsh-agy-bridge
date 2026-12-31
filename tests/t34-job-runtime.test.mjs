@@ -686,6 +686,7 @@ test('三层并发锁：session（workspace 维度）/ thread（target）/ reque
   assert.equal(threadReuse2.result.ok, true, '绑定线程的 Job 终态后也必须释放');
 
   // 已终态 Job 不能再绑定线程。
+  assert.equal(binder.captured.ctx.bindThreadId('th-after-completion').code, 'JOB_TERMINAL');
   const terminalBind = runtime.bindThreadId(a.result.jobId, 'th-100');
   assert.equal(terminalBind.ok, false);
   assert.equal(terminalBind.code, 'JOB_TERMINAL');

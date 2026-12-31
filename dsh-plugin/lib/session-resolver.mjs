@@ -1353,6 +1353,7 @@ function buildQuoteEnvelope(effective, resolved, exported, view, options, rawTex
     fromTurn: toIntegerOrUndefined(opts.fromTurn),
     toTurn: toIntegerOrUndefined(opts.toTurn),
     turn: toIntegerOrUndefined(opts.turn),
+    charOffset: opts.charOffset,
     maxChars: toPositiveInt(opts.maxChars, DEFAULT_SLICE_MAX_CHARS),
   });
   if (slice.ok !== true) {
@@ -1391,6 +1392,8 @@ function buildQuoteEnvelope(effective, resolved, exported, view, options, rawTex
     // 截断续读坐标：切片层在 truncated 时给出，这里原样透传（未截断时不存在这两个键）。
     ...(slice.nextLine !== undefined ? { nextLine: slice.nextLine } : {}),
     ...(slice.nextTurn !== undefined ? { nextTurn: slice.nextTurn } : {}),
+    ...(slice.charOffset !== undefined ? { charOffset: slice.charOffset } : {}),
+    ...(slice.nextCharOffset !== undefined ? { nextCharOffset: slice.nextCharOffset } : {}),
     maxChars: slice.maxChars,
     turns: slice.turns,
     text: slice.text,

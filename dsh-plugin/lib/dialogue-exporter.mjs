@@ -1918,7 +1918,8 @@ function locateContinuation(parts, returnedChars) {
  * returned) and `nextTurn` (first turn that was not fully returned); both are
  * 1-based and both may be re-read. Neither is emitted when `truncated` is false.
  *
- * @param {{ archiveRoot?: string, provider?: string, sessionId?: string, dialoguePath?: string, manifest?: unknown, fromTurn?: number, toTurn?: number, turn?: number, maxChars?: number }} [options]
+ * Pass nextCharOffset as charOffset with the same turn range for an exact continuation.
+ * @param {{ archiveRoot?: string, provider?: string, sessionId?: string, dialoguePath?: string, manifest?: unknown, fromTurn?: number, toTurn?: number, turn?: number, maxChars?: number, charOffset?: number }} [options]
  * @returns {Record<string, any>}
  */
 export function readDialogueSlice(options = {}) {
@@ -1994,15 +1995,21 @@ export function readDialogueSlice(options = {}) {
   const limit = Number.isFinite(options.maxChars) && Number(options.maxChars) > 0
     ? Math.floor(Number(options.maxChars))
     : DEFAULT_SLICE_MAX_CHARS;
-  let text = chunks.join('\n');
-  let truncated = false;
-  if (text.length > limit) {
-    text = text.slice(0, limit);
-    truncated = true;
+  const rangeText = chunks.join('\n');
+  const charOffset = options.charOffset ?? 0;
+  if (!Number.isSafeInteger(charOffset) || charOffset < 0 || charOffset > rangeText.length
+      || rangeText.codePointAt(charOffset - 1) > 0xffff) {
+    return { ok: false, error: 'INVALID_CHAR_OFFSET', provider, sessionId };
   }
-  // 截断时回放真实切片，算出可重读的精确续读坐标：`returnedRange` 仍是「本轮请求的区间」
-  // 语义（不因截断而缩窄），补位信息由 `nextLine` / `nextTurn` 承载。
-  const continuation = truncated ? locateContinuation(parts, text.length) : null;
+  // Cursor positions use UTF-16 code units, but a page must never split a surrogate pair.
+  let end = Math.min(rangeText.length, charOffset + limit);
+  if (rangeText.codePointAt(end - 1) > 0xffff) end--;
+  if (end === charOffset && end < rangeText.length) {
+    return { ok: false, error: 'CHAR_BUDGET_TOO_SMALL', provider, sessionId };
+  }
+  const text = rangeText.slice(charOffset, end);
+  const truncated = end < rangeText.length;
+  const continuation = truncated ? locateContinuation(parts, end) : null;
 
   const fromTurn = selection[0].turn;
   const toTurn = selection[selection.length - 1].turn;
@@ -2027,6 +2034,8 @@ export function readDialogueSlice(options = {}) {
     })),
     text,
     truncated,
+    ...(charOffset ? { charOffset } : {}),
+    ...(truncated ? { nextCharOffset: end } : {}),
     ...(continuation !== null ? continuation : {}),
     maxChars: limit,
   };

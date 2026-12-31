@@ -415,7 +415,7 @@ const TOOLS = [
       + 'retry with provider="dsh" or provider="agy" from candidates. Never read native transcript/log files directly. '
       + 'A dialogue reply carries its full text exactly once, inside content; structuredContent drops text/turns '
       + 'as a slim index (all other business fields kept) — pass verbose:true to restore the complete payload. '
-      + 'When the reply is truncated, continue from nextLine (read_file StartLine) or nextTurn (fromTurn); '
+      + 'For exact continuation, pass nextCharOffset as charOffset with the same returnedRange. nextTurn rereads a turn. '
       + 'never use returnedRange.toTurn+1.',
     inputSchema: {
       type: 'object',
@@ -437,6 +437,7 @@ const TOOLS = [
         toTurn: { type: 'integer', description: 'Last turn to include (dialogue; inclusive).' },
         turn: { type: 'integer', description: 'Target turn for view="evidence".' },
         maxChars: { type: 'integer', description: 'Text budget per item/output (optional).' },
+        charOffset: { type: 'integer', minimum: 0, description: 'Resume dialogue at nextCharOffset with the same turn range.' },
         verbose: {
           type: 'boolean',
           default: false,
@@ -906,6 +907,7 @@ function normalizeQuoteRequest(payload) {
     const n = quoteInt(payload[key]);
     if (n !== undefined) body[key] = n;
   }
+  if (payload.charOffset !== undefined) body.charOffset = payload.charOffset;
   const maxChars = quoteInt(payload.maxChars);
   if (maxChars !== undefined) body.maxChars = maxChars;
   return body;
@@ -1038,6 +1040,11 @@ function quoteDialogueHead(res, request) {
  * 绝不把 `returnedRange.toTurn + 1` 当续读轮次——切片是整轮拼接后按字符截断的。
  */
 function renderQuoteContinuation(res, meta) {
+  if (Number.isSafeInteger(res.nextCharOffset) && res.returnedRange) {
+    const { fromTurn, toTurn } = res.returnedRange;
+    const resume = { provider: meta.provider, sessionId: meta.sessionId, fromTurn, toTurn, charOffset: res.nextCharOffset };
+    return ['', `续读请保持轮次范围，调用 dsh_quote_session(${JSON.stringify(resume)})`];
+  }
   const hints = [];
   const nextLine = quoteInt(res.nextLine);
   if (nextLine !== undefined && meta.dialoguePath !== '') {

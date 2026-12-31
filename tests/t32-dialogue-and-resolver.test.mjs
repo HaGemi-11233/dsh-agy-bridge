@@ -477,6 +477,24 @@ test('截断切片给出精确续读坐标 nextLine/nextTurn（轮间、轮内�
   assert.equal('nextLine' in whole, false, '未截断时不得出现 nextLine');
   assert.equal('nextTurn' in whole, false, '未截断时不得出现 nextTurn');
   const full = whole.text;
+  const page = (charOffset, maxChars = 5) => sliceContinuation(archive, { charOffset, maxChars });
+  let joined = '';
+  while (joined.length < whole.text.length) {
+    const next = page(joined.length);
+    assert.equal(next.ok, true);
+    assert.ok(next.text.length > 0 && next.text.length <= 5);
+    assert.equal(next.text.isWellFormed(), true);
+    joined += next.text;
+    assert.equal(next.nextCharOffset, next.truncated ? joined.length : undefined);
+  }
+  assert.equal(joined, whole.text);
+  const emojiOffset = whole.text.indexOf('😀');
+  assert.ok(emojiOffset > 0);
+  assert.equal(page(emojiOffset, 1).error, 'CHAR_BUDGET_TOO_SMALL');
+  for (const bad of [-1, 1.5, '5', emojiOffset + 1, joined.length + 1]) {
+    assert.equal(page(bad).error, 'INVALID_CHAR_OFFSET');
+  }
+
   assert.equal(
     full,
     '## User · 1\n第一轮：请把登录模块拆成 3 个文件。\n\n## AGY · 2\n好的。\n\n第一步：抽出 session.js（含 😀 emoji 边界）。\n第二步：补测试。\n',
@@ -498,12 +516,14 @@ test('截断切片给出精确续读坐标 nextLine/nextTurn（轮间、轮内�
   assert.ok(full.startsWith(midLine.text), '截断必须只是原正文的前缀');
   assert.notEqual(midLine.nextTurn, midLine.returnedRange.toTurn + 1);
 
-  /* ── ③ 行中截断落在 emoji 代理对中间：UTF-16 切开也不能算错行 ── */
+  /* ── ③ 在 emoji 之前收尾，下一页从完整字符开始 ── */
   const midEmoji = sliceContinuation(archive, { maxChars: full.indexOf('😀') + 1 });
   assert.equal(midEmoji.truncated, true);
   assert.equal(midEmoji.nextLine, 9, 'emoji 所在行未被完整返回');
   assert.equal(midEmoji.nextTurn, 2);
-  assert.ok(midEmoji.text.endsWith('\uD83D'), '切在代理对中间是允许的（该行会被重读）');
+  assert.equal(midEmoji.nextCharOffset, full.indexOf('😀'));
+  assert.equal(midEmoji.text.isWellFormed(), true);
+  assert.equal(page(midEmoji.nextCharOffset, 2).text, '😀');
   const reReadLines = fs.readFileSync(archive.dialoguePath, 'utf8').split('\n');
   assert.ok(reReadLines[8].includes('😀'), '从 nextLine 重读能拿到完整 emoji 行');
 
