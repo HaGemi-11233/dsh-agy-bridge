@@ -97,6 +97,7 @@ import {
   writeDiscoveryAtomic,
 } from './protocol.mjs';
 import { resolveRequiredDomain } from './capability-manifest.mjs';
+import { probeDispatchModelCatalog } from './model-catalog.mjs';
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MCP_PROTOCOL_VERSION = '2025-03-26';
@@ -6579,6 +6580,71 @@ export async function startBridgeServer(ctx, store, config = {}) {
     return patch;
   }
 
+  /**
+   * P1-D `GET /bridge/models/catalog` — read-only, on-demand dispatch model
+   * probe for the dual-repo bridge (agy is the only dispatch target). A missing
+   * adapter degrades to the fixed inherit/auto head instead of failing.
+   */
+  async function handleBridgeModelsCatalog(query = {}) {
+    const source = query && typeof query === 'object' && !Array.isArray(query) ? query : {};
+    const targetRaw = typeof source.target === 'string' ? source.target.trim().toLowerCase() : '';
+    const target = targetRaw || 'agy';
+    if (target !== 'agy') {
+      return {
+        status: 400,
+        body: { ok: false, code: 'INVALID_TARGET', error: 'models target must be agy' },
+      };
+    }
+    const refreshRaw = source.refresh;
+    const refresh =
+      refreshRaw === true || refreshRaw === 1 || refreshRaw === '1' || refreshRaw === 'true';
+    let result;
+    try {
+      result = await probeDispatchModelCatalog({ target, refresh });
+    } catch {
+      result = {
+        target,
+        models: [],
+        degraded: true,
+        fallbackReason: 'probe-failed',
+        cacheHit: false,
+      };
+    }
+    const seen = new Set();
+    const models = [];
+    for (const value of [
+      'inherit',
+      'auto',
+      ...(Array.isArray(result && result.models) ? result.models : []),
+    ]) {
+      const id = typeof value === 'string' ? value.trim() : '';
+      if (id === '' || seen.has(id)) continue;
+      seen.add(id);
+      models.push(id);
+    }
+    const degraded = !result || result.degraded === true;
+    const reasonCode =
+      result && typeof result.fallbackReason === 'string' && result.fallbackReason !== ''
+        ? result.fallbackReason
+        : degraded
+          ? 'probe-failed'
+          : '';
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        action: 'models',
+        ...(result && typeof result === 'object' && !Array.isArray(result) ? result : {}),
+        target,
+        models,
+        cached: Boolean(result && result.cacheHit === true),
+        degraded,
+        reasonCode,
+        message: degraded ? `dispatch model probe degraded (${reasonCode}); inherit/auto remain available` : '',
+      },
+    };
+  }
+
   function handleBridgeSettingsGet() {
     try {
       return { status: 200, body: { ok: true, ...bridgeSettingsSnapshot() } };
@@ -7074,7 +7140,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
         (req.method === 'GET' &&
           (url.pathname === '/bridge/settings' ||
             url.pathname === '/bridge/sessions/manage' ||
-            url.pathname === '/bridge/pilots')) ||
+            url.pathname === '/bridge/pilots' ||
+            url.pathname === '/bridge/models/catalog')) ||
         (req.method === 'POST' && url.pathname === '/bridge/settings/preview');
       const requiredDomain =
         url.pathname === '/bridge/health' ||
@@ -7481,6 +7548,10 @@ export async function startBridgeServer(ctx, store, config = {}) {
       }
 
       // ── Batch D：共享设置 / 会话管理 / 手工交接草稿 / 试点能力视图 ─────────
+      if (url.pathname === '/bridge/models/catalog' && req.method === 'GET') {
+        const out = await handleBridgeModelsCatalog(queryObject(url));
+        return sendJson(res, out.status, out.body);
+      }
       if (url.pathname === '/bridge/settings' && req.method === 'GET') {
         const out = handleBridgeSettingsGet();
         return sendJson(res, out.status, out.body);
