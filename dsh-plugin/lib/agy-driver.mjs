@@ -128,6 +128,8 @@ export function resolveDispatchEngine({
  */
 export function buildAcpRunOptions({ opts = {}, prep = {}, resolved = {}, preserveSessionModel = false } = {}) {
   const resolvedModel = String(resolved.model || '').trim();
+  const inherit = resolved.inherit === true || resolved.mode === 'inherit' ||
+    String(opts.model || '').trim().toLowerCase() === 'inherit';
   return {
     ...opts,
     task: prep.task ?? opts.task,
@@ -137,8 +139,8 @@ export function buildAcpRunOptions({ opts = {}, prep = {}, resolved = {}, preser
       : Array.isArray(opts.addDirs)
         ? opts.addDirs
         : [],
-    model: preserveSessionModel ? '' : resolvedModel || opts.model || '',
-    preserveSessionModel: preserveSessionModel === true,
+    model: inherit || preserveSessionModel ? '' : resolvedModel || opts.model || '',
+    preserveSessionModel: inherit || preserveSessionModel === true,
   };
 }
 
@@ -201,7 +203,7 @@ async function runAgyDispatch(opts = {}) {
     });
     const pinned = getPinnedModel(opts.conversationId);
     const resolved = selectModelForTask({
-      model: opts.model,
+      model: opts.inheritModel ? 'inherit' : opts.model,
       effort: opts.effort,
       complexity: opts.complexity,
       engine: 'cli',

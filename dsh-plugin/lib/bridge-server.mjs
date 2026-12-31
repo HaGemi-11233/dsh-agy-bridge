@@ -97,7 +97,7 @@ import {
   writeDiscoveryAtomic,
 } from './protocol.mjs';
 import { resolveRequiredDomain } from './capability-manifest.mjs';
-import { probeDispatchModelCatalog } from './model-catalog.mjs';
+import { createProductionModelAdapters, createDispatchModelCatalogCache, probeDispatchModelCatalog } from './model-catalog.mjs';
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MCP_PROTOCOL_VERSION = '2025-03-26';
@@ -481,10 +481,71 @@ export function kickQuotaRefreshIfCold(snapshot, options = {}) {
   return true;
 }
 
+// Use the settings schema as the public allowlist. Project before deriving the
+// view, so unknown pins, nested values and preset previews cannot bypass it.
+let publicSettingKeys;
+function publicSettingsDocument(raw) {
+  publicSettingKeys ??= new Set(Object.keys(resolveSettingsView({}, {}, {}).definitions));
+  const document = {};
+  for (const name of ['schemaVersion', 'revision', 'presetVersion', 'updatedAt', 'preset']) {
+    if (['string', 'number'].includes(typeof raw[name])) document[name] = raw[name];
+  }
+  const project = (source, prefix = '') => {
+    const result = {};
+    for (const [name, value] of Object.entries(source || {})) {
+      const key = prefix + name;
+      if (publicSettingKeys.has(key)) {
+        if (value === null || ['string', 'number', 'boolean'].includes(typeof value)) result[name] = value;
+        else if (key === 'progressRules') {
+          const visible = ['enabled', 'section', 'order', 'enforce', 'dynamicContext', 'dynamicSystemSection',
+            'dynamicContextMaxTools', 'dynamicContextMaxChars', 'wrapSystemReminder'];
+          result[name] = Object.fromEntries(visible.filter((key) =>
+            ['string', 'boolean', 'number'].includes(typeof value[key])).map((key) => [key, value[key]]));
+        }
+      } else if (value && typeof value === 'object' && !Array.isArray(value) &&
+                 [...publicSettingKeys].some((field) => field.startsWith(key + '.'))) {
+        result[name] = project(value, key + '.');
+      }
+    }
+    return result;
+  };
+  Object.assign(document, project(raw));
+  for (const name of ['overrides', 'presetOverrides']) {
+    if (raw[name] && typeof raw[name] === 'object') document[name] = project(raw[name]);
+  }
+  if (Array.isArray(raw.pinnedKeys)) document.pinnedKeys = raw.pinnedKeys.filter((key) => publicSettingKeys.has(key));
+  return document;
+}
+
+// Apply the boundary at serialization as well as on handled failures. Nested
+// driver errors and filesystem exceptions must never expose launch details.
+function publicResponseJson(status, payload) {
+  const failure = status >= 400 || payload?.ok === false;
+  const diagnostics = Boolean(payload?.settings || payload?.productScope || payload?.preview ||
+    payload?.action === 'models' || payload?.degraded === true);
+  const details = new WeakSet();
+  return JSON.stringify(payload, function (key, value) {
+    const error = failure || details.has(this) || ['error', 'errors', 'errorMessage', 'cause', 'lastError'].includes(key);
+    if (error && value && typeof value === 'object') details.add(value);
+    if (!error && !diagnostics) return value;
+    if (error && ['sessionWorkspaceRoot', 'allowedWorkspaces', 'workspaceRoot', 'cwd', 'dir', 'resultPath'].includes(key)) {
+      return undefined;
+    }
+    if (['runtimeDir', 'evidencePath', 'settingsPath', 'snapshotPath', 'legacyPath', 'stack', 'path'].includes(key)) {
+      return undefined;
+    }
+    if (typeof value !== 'string') return value;
+    if (/(?:wss?|file):\/\/|[a-z]:[\\/]|\\\\[^\\]+\\|(?:^|[\s'"(\x60=])\/(?!bridge\/|v1\/)[^\s/]+\/[^\s]*/i.test(value)) {
+      return error ? 'Local resource unavailable' : '[redacted]';
+    }
+    return value;
+  });
+}
+
 function sendJson(res, status, body, extraHeaders = {}) {
   // Never write to a socket that is already gone (client disconnect cleanup).
   if (!res || res.destroyed === true || res.writableEnded === true) return;
-  const payload = JSON.stringify(body);
+  const payload = publicResponseJson(status, body);
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
@@ -1838,7 +1899,7 @@ function describeWaitContract(out, hasTargetReply, budget) {
   const status = typeof out?.status === 'string' ? out.status : '';
   const waitingInput = status === 'waiting_for_user' || out?.blockedOnUserQuestion === true;
   const outcome = waitingInput
-    ? { waitStatus: 'timeout', taskStatus: 'waiting_input', isNormalTimeout: false }
+    ? { waitStatus: 'waiting_for_user', taskStatus: 'waiting_input', isNormalTimeout: false }
     : normalizeWaitOutcome({
         running: out?.running === true,
         hasReply: hasTargetReply === true,
@@ -2102,6 +2163,10 @@ export async function startBridgeServer(ctx, store, config = {}) {
       ? resolve(configuredSettingsPath)
       : resolveSettingsPaths({ env: process.env }).settingsFile;
   const settingsIoOptions = { settingsFile: settingsFilePath };
+  const modelAdapters = createProductionModelAdapters({
+    agyDriver: config.agyDriver ?? config.deps?.agyDriver, agyBin: config.agyBin,
+  });
+  const modelCache = createDispatchModelCatalogCache();
   const pilotRuntimeDirInput = trimStr(config.pilotRuntimeDir);
   const pilotRuntimeDir =
     pilotRuntimeDirInput !== '' ? resolve(pilotRuntimeDirInput) : resolveBridgeStateDir(config);
@@ -3798,7 +3863,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
       const status = String(payload.status || '');
       const waitingInput = status === 'waiting_for_user' || payload.blockedOnUserQuestion === true;
       const outcome = waitingInput
-        ? { waitStatus: 'timeout', taskStatus: 'waiting_input', isNormalTimeout: false }
+        ? { waitStatus: 'waiting_for_user', taskStatus: 'waiting_input', isNormalTimeout: false }
         : normalizeWaitOutcome({
             running: payload.sessionRunning === true || payload.running === true,
             hasReply: messages.length > 0 && payload.sessionRunning !== true,
@@ -6509,17 +6574,11 @@ export async function startBridgeServer(ctx, store, config = {}) {
     });
   }
 
-  /**
-   * The dual-repo product has no independent long-wait identity, so the
-   * capability policy pins `codexLongWait` to `unsupported`. Recording
-   * evidence never flips that boundary.
-   */
   function bridgePilotStatusView() {
     const pilots = bridgePilotsView();
     const capabilityView = bridgePilotCapabilityView(pilots);
     return {
       productScope: pilotProductScope,
-      runtimeDir: pilotRuntimeDir,
       pilots,
       capabilityView,
       active: PILOT_DEFINITIONS.map((definition) => definition.pilotId).filter(
@@ -6534,8 +6593,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
   function bridgeSettingsSnapshot() {
     const current = readSharedSettings(settingsIoOptions);
-    const settings = current && typeof current.settings === 'object' ? current.settings : {};
-    const endpointStates = normalizeEndpointStates({ dsh: true });
+    const settings = publicSettingsDocument(current?.settings || {});
+    const endpointStates = normalizeEndpointStates({ dsh: true, agy: true });
     const view = resolveSettingsView(settings, process.env, endpointStates, null, {
       productScope: pilotProductScope,
       runtimeDir: pilotRuntimeDir,
@@ -6600,7 +6659,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
       refreshRaw === true || refreshRaw === 1 || refreshRaw === '1' || refreshRaw === 'true';
     let result;
     try {
-      result = await probeDispatchModelCatalog({ target, refresh });
+      result = await probeDispatchModelCatalog({ target, refresh, adapters: modelAdapters, cache: modelCache });
     } catch {
       result = {
         target,
@@ -6797,7 +6856,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     const currentDoc = current && typeof current.settings === 'object' ? current.settings : {};
     return {
       status: 200,
-      body: { ok: true, preview: previewPresetSwitch(currentDoc, nextPreset, process.env) },
+      body: { ok: true, preview: previewPresetSwitch(publicSettingsDocument(currentDoc), nextPreset, process.env) },
     };
   }
 
@@ -7119,10 +7178,12 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
   const server = http.createServer(async (req, res) => {
     try {
-      if (!isLoopbackHostHeader(req.headers.host)) {
+      if (!isLoopbackHostHeader(req.headers.host) ||
+          !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(req.headers.host)) {
         return sendJson(res, 403, { error: 'Forbidden non-loopback Host header' });
       }
-      if (!isAllowedOrigin(req.headers.origin)) {
+      if (!isAllowedOrigin(req.headers.origin) || (req.headers.origin &&
+          !/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?\/?$/i.test(req.headers.origin))) {
         return sendJson(res, 403, { error: 'Forbidden non-loopback Origin' });
       }
 

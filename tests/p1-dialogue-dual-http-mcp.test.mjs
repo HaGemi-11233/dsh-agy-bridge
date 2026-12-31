@@ -1006,7 +1006,9 @@ test('零 Codex 残留：D2 独占的实现文件不含任何 codex 概念；两
   assert.match(mcpSource, /isVerboseResponse/, 'verbose 判定必须复用稀疏模块的 isVerboseResponse');
   assert.match(mcpSource, /nextLine/, '截断续读必须透出 nextLine');
   assert.match(mcpSource, /nextTurn/, '截断续读必须透出 nextTurn');
-  assert.doesNotMatch(mcpSource, /force:\s*\{/, 'sync 的 schema 不得暴露 force 字段');
+  const syncSchema = mcpSource.match(/name: 'dsh_dialogue_sync',[\s\S]+?additionalProperties: false/);
+  assert.ok(syncSchema, 'sync schema must disallow unlisted properties');
+  assert.doesNotMatch(syncSchema[0], /force:\s*\{/, 'sync 的 schema 不得暴露 force 字段');
 
   const serverSource = readFileSync(join(REPO_ROOT, 'dsh-plugin/lib/bridge-server.mjs'), 'utf8');
   for (const route of [

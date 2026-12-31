@@ -72,9 +72,9 @@ function panel() {
     settings: { ...defaults }, document: { hidden: false },
     state: { caps: { serverTools: true }, sessions: [], selectedId: 'a' },
     render: noop, renderTopbar: noop, adoptModelOptions: noop, showToast: noop,
-    setInterval: () => 1, clearInterval: noop,
-    app: { callServerTool({ name }) {
-      return new Promise((resolve, reject) => calls.push({ name, reject,
+    setInterval: () => 1, clearInterval: noop, setTimeout: noop,
+    app: { callServerTool({ name, arguments: args }) {
+      return new Promise((resolve, reject) => calls.push({ name, args, reject,
         send: structuredContent => resolve({ structuredContent }) }));
     } },
   };
@@ -88,10 +88,12 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
 test('1000 overlapping ticks share calls and pending quota never blocks the next list', async () => {
   const p = panel();
   const ticks = Array.from({length:1000}, () => p.pollTick());
+  await settle();
   assert.equal(p.calls('list').length, 1);
   p.calls('list')[0].send({ sessions: [] });
   await settle();
   const next = p.pollTick();
+  await settle();
   assert.equal(p.calls('list').length, 2);
   assert.equal(p.calls('usage').length, 1);
   assert.equal(p.calls('stats').length, 1);
@@ -109,6 +111,7 @@ test('statistics retry after failure and cache only a successful response', asyn
   await settle();
   p.refreshQuota();
   assert.equal(p.calls('stats').length, 2);
+  assert.equal(p.calls('usage').length, 1, 'pending usage stays shared while statistics retry');
 });
 
 test('metrics off then on isolates stale responses and their cleanup', async () => {
@@ -139,6 +142,7 @@ test('pausing, hiding or changing sessions during a poll suppresses detail refre
     p.state.sessions = [{ running:true }];
     const done = p.pollTick();
     change(p);
+    await settle();
     p.calls('list')[0].send({ sessions:[{ running:true }] });
     await done;
     assert.equal(p.calls('get').length, 0);
@@ -147,7 +151,14 @@ test('pausing, hiding or changing sessions during a poll suppresses detail refre
 
 test('late list and detail responses cannot replace newer results', async () => {
   const p = panel();
-  const work = [p.refreshList(),p.refreshList(),p.openSession('a'),p.openSession('b')];
+  p.state.query = '  alpha ';
+  const first = p.refreshList();
+  p.state.query = 'alpha';
+  assert.equal(p.refreshList(), first);
+  p.state.query = 'beta';
+  const work = [first, p.refreshList(), p.openSession('a'), p.openSession('b')];
+  await settle();
+  assert.deepEqual(p.calls('list').map((call) => call.args.query), ['alpha', 'beta']);
   for (const i of [1,0]) {
     const conversationId = i ? 'b' : 'a';
     p.calls('list')[i].send({ sessions:[{ conversationId }] });

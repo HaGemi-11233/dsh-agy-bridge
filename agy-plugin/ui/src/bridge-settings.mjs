@@ -1,3 +1,5 @@
+import { supportsPanelField } from './panel-preferences.mjs';
+
 const key = 'dsh-agy-bridge.panel.v1';
 
 const UNIFIED_PRESET_LABELS = Object.freeze({
@@ -44,7 +46,6 @@ const UNIFIED_APPLIES_LABELS = Object.freeze({
 const UNIFIED_ENDPOINT_LABELS = Object.freeze({
   dsh: 'DSH',
   agy: 'AGY',
-  codex: 'Codex',
 });
 
 const UNIFIED_STATUS_LABELS = Object.freeze({
@@ -209,8 +210,8 @@ function fieldEndpoint(field, input, meta) {
   }
   const fieldKey = field && typeof field.key === 'string' ? field.key : '';
   const match =
-    /^endpointQuota\.(agy|codex)\./.exec(fieldKey) ||
-    /^modelScene\.(agy|codex)(?:Model)?$/.exec(fieldKey);
+    /^endpointQuota\.(agy)\./.exec(fieldKey) ||
+    /^modelScene\.(agy)(?:Model)?$/.exec(fieldKey);
   return match ? match[1] : null;
 }
 
@@ -249,9 +250,9 @@ export function renderPresetSwitchPreview(preview) {
   const toPreset = typeof preview.toPreset === 'string' ? preview.toPreset : '';
   const fromLabel = UNIFIED_PRESET_LABELS[fromPreset] || fromPreset || '—';
   const toLabel = UNIFIED_PRESET_LABELS[toPreset] || toPreset || '—';
-  const willChange = Array.isArray(preview.willChange) ? preview.willChange : [];
-  const envControlled = Array.isArray(preview.envControlled) ? preview.envControlled : [];
-  const pinnedKept = Array.isArray(preview.pinnedKept) ? preview.pinnedKept : [];
+  const willChange = Array.isArray(preview.willChange) ? preview.willChange.filter((item) => supportsPanelField(item?.key ?? item)) : [];
+  const envControlled = Array.isArray(preview.envControlled) ? preview.envControlled.filter((item) => supportsPanelField(item?.key ?? item)) : [];
+  const pinnedKept = Array.isArray(preview.pinnedKept) ? preview.pinnedKept.filter((item) => supportsPanelField(item?.key ?? item)) : [];
   const empty = willChange.length === 0 && envControlled.length === 0 && pinnedKept.length === 0;
   return `<div class="preset-switch-preview" data-preset-preview data-from-preset="${escapeHtml(fromPreset)}" data-to-preset="${escapeHtml(toPreset)}">
     <p data-preview-summary>预设切换预览：${escapeHtml(fromLabel)} → ${escapeHtml(toLabel)}</p>
@@ -358,15 +359,7 @@ function presetDataFromInput(input) {
 
 function renderEndpointSummary(states) {
   if (!states || typeof states !== 'object') return '';
-  const ids = ['dsh', 'agy', 'codex'];
-  const extras = [];
-  for (const id of Object.keys(states)) {
-    if (ids.includes(id) || ['endpoints', 'states', 'dualModeCopy', 'mode', 'copy', 'labels', 'list', 'visible'].includes(id)) {
-      continue;
-    }
-    extras.push(id);
-  }
-  const allIds = [...ids, ...extras];
+  const allIds = Object.keys(UNIFIED_ENDPOINT_LABELS);
   const rows = [];
   for (const id of allIds) {
     const status = endpointStatus(states, id);
@@ -386,11 +379,6 @@ const PILOT_SWITCH_DEFINITIONS = Object.freeze([
     id: 'asyncEventWake',
     key: 'pilots.asyncEventWake',
     label: '异步事件唤醒（试点）',
-  }),
-  Object.freeze({
-    id: 'codexLongWait',
-    key: 'pilots.codexLongWait',
-    label: 'Codex 长等待（试点）',
   }),
   Object.freeze({
     id: 'bridgeCapsule',
@@ -430,11 +418,8 @@ function pilotEntryFromView(view, definition) {
 
 function renderPilotRow(view, definition) {
   const entry = pilotEntryFromView(view, definition) || {};
-  const forcedUnsupported = definition.id === 'codexLongWait';
   const rawState = String(entry.capabilityState ?? entry.state ?? 'unverified');
-  const capabilityState = forcedUnsupported
-    ? 'unsupported'
-    : Object.prototype.hasOwnProperty.call(PILOT_STATE_LABELS, rawState)
+  const capabilityState = Object.prototype.hasOwnProperty.call(PILOT_STATE_LABELS, rawState)
       ? rawState
       : 'unverified';
   const stateLabel = PILOT_STATE_LABELS[capabilityState];
@@ -442,8 +427,7 @@ function renderPilotRow(view, definition) {
   const effectiveEnabled = typeof entry.effectiveEnabled === 'boolean'
     ? entry.effectiveEnabled
     : enabled;
-  const effectiveActive = !forcedUnsupported
-    && entry.effectiveActive === true
+  const effectiveActive = entry.effectiveActive === true
     && capabilityState === 'verified';
   const source = typeof entry.source === 'string' ? entry.source : 'default';
   const reason = typeof entry.reasonCode === 'string' && entry.reasonCode.trim() !== ''
@@ -467,18 +451,13 @@ function renderPilotRow(view, definition) {
   </li>`;
 }
 
-/**
- * Render the diagnostics "experimental automation" subsection: four pilots.*
- * switches, their capability badges (verified / unverified / unsupported /
- * degraded), effectiveActive and the preset isolation note. The dual-product
- * UI always pins `codexLongWait` to unsupported.
- */
+/** Render supported pilot switches and capability badges. */
 export function renderExperimentalAutomationSection(view) {
   const source = unwrapUnifiedInput(view) || {};
   const rows = PILOT_SWITCH_DEFINITIONS.map((definition) => renderPilotRow(source, definition)).join('');
   return `<section class="settings-pilot-section" data-experimental-automation data-pilots-section>
     <h4>实验性自动化</h4>
-    <p class="settings-pilot-intro">4 个独立实验开关默认关闭，需能力证据为 verified 且无熔断时才会实际生效（effectiveActive）。</p>
+    <p class="settings-pilot-intro">${PILOT_SWITCH_DEFINITIONS.length} 个独立实验开关默认关闭，需能力证据为 verified 且无熔断时才会实际生效（effectiveActive）。</p>
     <p class="settings-pilot-preset-note" data-pilot-preset-isolation><strong>Preset 强隔离</strong>：pilots.* 不受省流 / 均衡 / 全速预设控制，切换预设不会启用、禁用或覆盖这些实验开关。</p>
     <ul class="pilot-list" data-pilot-list>${rows}</ul>
   </section>`;
@@ -488,6 +467,7 @@ function renderUnifiedField(field, input, meta, states) {
   if (!field || typeof field !== 'object') return '';
   const fieldKey = typeof field.key === 'string' ? field.key : '';
   const endpoint = fieldEndpoint(field, input, meta);
+  if (!supportsPanelField(fieldKey, endpoint)) return '';
   if (endpoint && !endpointVisible(states, endpoint)) return '';
   const label = fieldLabel(field, input, meta);
   const source = typeof field.source === 'string' ? field.source : 'default';
@@ -543,8 +523,8 @@ export function renderUnifiedSettingsView(view) {
         ? endpointStatus(states, 'dsh') !== 'installed'
         : false;
   const copyText = dualModeCopy
-    ? '未检测到 DSH，已切换为双端自适应文案（AGY / Codex）。'
-    : '已检测到 DSH，显示三端完整文案（DSH / AGY / Codex）。';
+    ? '未检测到 DSH，当前仅显示 AGY 可用设置。'
+    : '已检测到 DSH，显示 DSH 与 AGY 设置。';
   const { options, current } = presetDataFromInput(source);
   const initialPreview = source.preview || source.presetPreview || previewForPreset(source, current);
   const optionsHtml = options

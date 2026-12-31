@@ -165,6 +165,7 @@ function fakeRepo(root, { dshVersion = '1.2.3', agyVersion = '1.2.3', rootVersio
   write('agy-plugin/bin/lib/c.mjs', 'export const c = 1;\n');
   write('agy-plugin/rules/AGENTS.md', '# rules\n');
   write('agy-plugin/ui/cli-sessions.html', `<html><body><script type="module">${'x'.repeat(6000)}</script></body></html>`);
+  write('agy-plugin/ui/settings.html', `<html><body><script type="module">${'y'.repeat(6000)}</script></body></html>`);
   write('agy-plugin/ui/src/main.mjs', 'export const ui = 1;\n');
   write('dsh-mcp-compat/m.mjs', 'export const m = 1;\n');
   for (const script of [
@@ -208,7 +209,7 @@ test('t25-1 首次安装：deps + bundles_append + 目录链接 + AGY copy', () 
   assert.equal(backupFiles(sandbox, 'desktop').length, 1, '改写 package.json 前必须留一份 .bak-*');
 
   const agyDir = join(sandbox.agyHome, 'config', 'plugins', 'dsh-agy-bridge');
-  for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json', 'bin/dsh-bridge-mcp.mjs', 'ui/cli-sessions.html']) {
+  for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json', 'bin/dsh-bridge-mcp.mjs', 'ui/cli-sessions.html', 'ui/settings.html']) {
     assert.ok(existsSync(join(agyDir, rel)), `AGY copy 模式应同步 ${rel}`);
   }
   assert.ok(existsSync(profileDir), 'profile 目录应保持存在');
@@ -333,6 +334,7 @@ test('t25-7 pack-release --dry-run 枚举白名单且不落盘', () => {
     'dsh-plugin/package.json',
     'dsh-plugin/lib/a.mjs',
     'agy-plugin/ui/cli-sessions.html',
+    'agy-plugin/ui/settings.html',
     'scripts/install.mjs',
     'scripts/doctor.mjs',
     'scripts/pack-release.mjs',

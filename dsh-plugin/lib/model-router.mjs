@@ -17,8 +17,10 @@ import {
 // resolveAgyBinary。两边都只在函数体内取对方绑定，模块求值期不读取，故 ESM 循环安全。
 import { resolveAgyBinary } from './cli-driver.mjs';
 import { sanitizeAgySpawnEnv } from './permission-policy.mjs';
+import { readSharedSettings } from './plugin-settings.mjs';
 import {
   MODEL_CATALOG,
+  resolveSavedDispatchModel,
   classifyTaskComplexity,
   displayNameToCliModelId,
   isAutoRouteAlias,
@@ -108,6 +110,14 @@ export function getCatalogForEngine(engine = 'cli') {
   return MODEL_CATALOG[normalizeEngine(engine)];
 }
 
+/** Keep the existing automatic router for calls with no stored preference. */
+export function resolveAgyDispatchSelection({ model, settings, settingsPath, settingsFile } = {}) {
+  const document = settings ?? (typeof model === 'string' && model.trim()
+    ? null
+    : readSharedSettings({ settingsFile: settingsFile || settingsPath }).settings);
+  return resolveSavedDispatchModel({ model, settings: document, defaultModel: 'auto' });
+}
+
 /**
  * 任务入口：显式接收并下传 `availableModels`、配额策略与强度回退开关到统一选型算法。
  * 不传 `availableModels` 时保持既有静态目录行为；其余新字段默认遵循安全策略
@@ -134,9 +144,16 @@ export function selectModelForTask(options = {}) {
     ...rest
   } = options || {};
   void engine;
+  const selection = resolveAgyDispatchSelection({ model, ...rest });
+  if (!selection.passModel) {
+    return {
+      ok: true, unavailable: false, mode: 'inherit', inherit: true, pinned: false,
+      requestedModel: '', model: '', selectedModel: '', complexity: null, tier: null, cliEffort: '',
+    };
+  }
   return selectAgyModel({
     ...rest,
-    model,
+    model: selection.model,
     effort,
     complexity,
     task,
@@ -249,6 +266,22 @@ export function parseAgyModelsOutput(stdout) {
     }
   }
   return ids;
+}
+
+/** The dispatch catalog owns TTL, refresh and cancellation for this read-only probe. */
+export function listAgyModels({ agyBin, timeoutMs = 3000, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(resolveAgyBinary(agyBin), ['models'], {
+      encoding: 'utf8', timeout: timeoutMs, signal, windowsHide: true, env: sanitizeAgySpawnEnv(),
+    }, (error, stdout, stderr) => {
+      const models = parseAgyModelsOutput(stdout);
+      if (error || !models.length) {
+        reject({ code: error?.killed ? 'timeout' : error?.code || 'unsupported', message: stderr || stdout });
+        return;
+      }
+      resolve(models);
+    });
+  });
 }
 
 /**

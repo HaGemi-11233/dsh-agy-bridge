@@ -249,6 +249,9 @@ export function resetBridgeClientStateForTests() {
 }
 
 function httpRequestOnce({ host, port, path, method, headers, bodyText, timeoutMs, signal }) {
+  if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host)) {
+    throw Object.assign(new Error('Bridge must be local'), { code: 'NON_LOOPBACK_DISCOVERY' });
+  }
   return new Promise((resolvePromise, rejectPromise) => {
     const abortSignal = usableAbortSignal(signal) ? signal : null;
     if (abortSignal && abortSignal.aborted) {

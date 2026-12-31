@@ -6,8 +6,8 @@
  *   - handoff 回包 `sc.handoff?.brief ?? sc.brief` 顶层/嵌套兼容与 ≤4096B 截断；
  *   - 轨道 A 面板计费/零费用提示、复制（剪贴板失败回退只读文本框全选，draft_copied）；
  *   - 一键归档 / 一键取消归档并返回；
- *   - 设置页 diagnostics 下「实验性自动化」子区、4 个 pilots.* 开关与能力徽章、
- *     codexLongWait 固定 unsupported、Preset 强隔离、5 分组与七字段契约；
+ *   - 设置页 diagnostics 下「实验性自动化」子区、3 个 pilots.* 开关与能力徽章、
+ *     codexLongWait 禁止展示、Preset 强隔离、5 分组与七字段契约；
  *   - host-adapter 对 dsh_pilots / dsh_handoff_draft / dsh_session_manage 的动作与状态解析；
  *   - build-mcp-app.mjs 对双端零对端前缀的构建守卫（仅读源码，不执行 esbuild）。
  *
@@ -333,7 +333,6 @@ test('Chunk U static contract: mirror, zero peer tool prefix, Track A hooks and 
     'data-experimental-automation',
     'PILOT_SWITCH_DEFINITIONS',
     'pilots.asyncEventWake',
-    'pilots.codexLongWait',
     'pilots.bridgeCapsule',
     'pilots.autoArchiveOldSession',
     'data-pilot-capability',
@@ -365,11 +364,16 @@ test('Chunk U static contract: mirror, zero peer tool prefix, Track A hooks and 
     if (!PEER_UI_SRC) continue;
     const peerFile = path.join(PEER_UI_SRC, file);
     if (!fs.existsSync(peerFile)) continue;
-    assert.equal(
-      normalizeLf(local),
-      normalizeLf(readText(peerFile)),
-      `dual-repo UI source must be LF-identical: ${file}`,
-    );
+    const peer = readText(peerFile);
+    if (file === 'bridge-settings.mjs') {
+      assert.match(peer, /pilots\.codexLongWait/);
+      assert.doesNotMatch(local, /codex|三端/i);
+      for (const id of ['asyncEventWake', 'bridgeCapsule', 'autoArchiveOldSession']) {
+        assert.ok(local.includes('pilots.' + id) && peer.includes('pilots.' + id), id);
+      }
+    } else {
+      assert.equal(normalizeLf(local), normalizeLf(peer), `shared UI module differs: ${file}`);
+    }
   }
 
   const buildScript = [
@@ -592,7 +596,7 @@ test('one-click archive/unarchive uses hostArchive value and returns after unarc
  * 5. 设置页实验性自动化子区
  * ------------------------------------------------------------------ */
 
-test('settings: 5 groups and seven-field contract stay intact; experimental section shows 4 pilots', () => {
+test('settings: 5 groups and seven-field contract stay intact; experimental section shows 3 pilots', () => {
   const field = {
     key: 'diagnostics.verboseResponse',
     group: 'diagnostics',
@@ -679,7 +683,6 @@ test('settings: 5 groups and seven-field contract stay intact; experimental sect
 
   for (const key of [
     'pilots.asyncEventWake',
-    'pilots.codexLongWait',
     'pilots.bridgeCapsule',
     'pilots.autoArchiveOldSession',
   ]) {
@@ -701,10 +704,7 @@ test('settings: 5 groups and seven-field contract stay intact; experimental sect
   assert.match(asyncRow, /data-pilot-capability="verified"/);
   assert.match(asyncRow, /data-pilot-effective-active="true"/);
   assert.match(asyncRow, /data-pilot-badge="verified"/);
-  const codexRow = rowOf('codexLongWait');
-  assert.match(codexRow, /data-pilot-capability="unsupported"/, 'dual-product UI pins this pilot to unsupported');
-  assert.match(codexRow, /data-pilot-effective-active="false"/);
-  assert.match(codexRow, /data-pilot-badge="unsupported"/);
+  assert.doesNotMatch(html, /codex|三端/i);
   const capsuleRow = rowOf('bridgeCapsule');
   assert.match(capsuleRow, /data-pilot-capability="degraded"/);
   assert.match(capsuleRow, /data-pilot-effective-active="false"/);
@@ -713,7 +713,10 @@ test('settings: 5 groups and seven-field contract stay intact; experimental sect
   assert.match(archiveRow, /data-pilot-effective-active="false"/);
   assert.ok(html.includes('已验证'));
   assert.ok(html.includes('未验证'));
-  assert.ok(html.includes('不支持'));
+  const unsupported = bridgeSettings.renderExperimentalAutomationSection({
+    pilots: { bridgeCapsule: { capabilityState: 'unsupported' } },
+  });
+  assert.ok(unsupported.includes('不支持'));
   assert.ok(html.includes('降级'));
 
   for (const marker of [
@@ -730,8 +733,8 @@ test('settings: 5 groups and seven-field contract stay intact; experimental sect
   assert.equal(view.groups.length, 5);
 
   const empty = bridgeSettings.renderExperimentalAutomationSection({});
-  assert.equal((empty.match(/class="pilot-row"/g) || []).length, 4);
-  assert.match(empty, /data-pilot-id="codexLongWait"[\s\S]*?data-pilot-capability="unsupported"/);
+  assert.equal((empty.match(/class="pilot-row"/g) || []).length, 3);
+  assert.doesNotMatch(empty, /codex|三端/i);
 });
 
 /* ------------------------------------------------------------------ *

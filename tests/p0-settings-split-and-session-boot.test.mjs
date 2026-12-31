@@ -392,11 +392,11 @@ test('P0 gates 1 & 2: standalone settings page and complete first packet stay in
   partialClient.dispose();
 });
 
-test('P0 gate 6: daily settings hides six compatibility fields and keeps repo-switch controls', async (t) => {
+test('P0 gate 6: daily settings hides five compatibility fields and keeps repo-switch controls', async (t) => {
   const visibility = getDailyUiVisibilityMap();
-  assert.equal(visibility.hiddenFields.length, 6);
+  assert.equal(visibility.hiddenFields.length, 5);
   assert.deepEqual(new Set(visibility.hiddenFields), new Set(HIDDEN_DAILY_FIELD_KEYS));
-  assert.equal(HIDDEN_DAILY_MODEL_SCENE_KEYS.length, 5);
+  assert.equal(HIDDEN_DAILY_MODEL_SCENE_KEYS.length, 4);
   assert.deepEqual(
     visibility.repoSwitch.fields,
     ['modeBudget.softWarnTokens', 'modeBudget.maxContextTokens'],

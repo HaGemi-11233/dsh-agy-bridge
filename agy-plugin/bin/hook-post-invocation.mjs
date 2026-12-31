@@ -117,11 +117,14 @@ function readSharedTokenUsageMode(env) {
         Number.isInteger(settings.revision) && settings.revision >= 0
           ? settings.revision
           : 0;
-      if (snapshotMode !== undefined && snapshotRevision === settingsRevision) {
+      const savedMode = settings.overrides?.tokenUsageMode ?? settings.presetOverrides?.tokenUsageMode
+        ?? settings.tokenUsageMode;
+      if (snapshotMode !== undefined && snapshotRevision === settingsRevision
+        && (savedMode === undefined || normalizeTokenMode(savedMode) === normalizeTokenMode(snapshotMode))) {
         return normalizeTokenMode(snapshotMode);
       }
-      if (settings.tokenUsageMode !== undefined) {
-        return normalizeTokenMode(settings.tokenUsageMode);
+      if (savedMode !== undefined) {
+        return normalizeTokenMode(savedMode);
       }
       return 'both';
     }

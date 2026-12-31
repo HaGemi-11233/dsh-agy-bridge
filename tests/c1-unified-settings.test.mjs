@@ -73,6 +73,23 @@ function readDoc(opts) {
   return readSharedSettings(opts).settings;
 }
 
+test('unsupported endpoint preferences cannot be written or reappear in a legacy settings view', (t) => {
+  const { opts, paths } = isolate(t);
+  const key = 'pilots.codexLongWait';
+  for (const patch of [
+    { overrides: { [key]: true } },
+    { overrides: { pilots: { codexLongWait: true } } },
+    { modelScene: { codexModel: 'other' } },
+    { pinnedKeys: [key] },
+    { fieldActions: [{ type: 'pin', key }] },
+  ]) {
+    assert.equal(patchSharedSettings(patch, opts).code, 'INVALID_VALUE');
+  }
+  assert.equal(fs.existsSync(paths.settingsFile), false);
+  const view = resolveSettingsView({ overrides: { [key]: true }, pinnedKeys: [key] }, {}, { codex: true });
+  assert.doesNotMatch(JSON.stringify(view), /codex|三端/i);
+});
+
 /* ------------------------------------------------------------------ *
  * 1. presets
  * ------------------------------------------------------------------ */
@@ -146,7 +163,7 @@ test('C1 view: 4 daily groups + collapsible diagnostics, exact field shape, unkn
 
   // A1 snapshot shape stays backward compatible (only tokenUsageMode in the dual snapshot).
   const snapshot = JSON.parse(fs.readFileSync(paths.snapshotFile, 'utf8'));
-  assert.deepEqual(snapshot.values, { tokenUsageMode: 'step' });
+  assert.deepEqual(snapshot.values, { tokenUsageMode: 'step', softWarnTokens: 65000, hardStopTokens: 120000, readGuardDedup: true });
 
   const view = resolveSettingsView(doc, opts.env, { dsh: true, agy: true, codex: true });
   assert.deepEqual(view.groups.map((group) => group.id), GROUP_IDS);
@@ -174,7 +191,7 @@ test('C1 view: 4 daily groups + collapsible diagnostics, exact field shape, unkn
   assert.equal(byKey['endpointQuota.agy.tokenBudget'].savedValue, 111);
   assert.equal(byKey['endpointQuota.agy.tokenBudget'].pinned, true);
   assert.equal(byKey['endpointQuota.agy.tokenBudget'].appliesWhen, 'immediate');
-  assert.equal(byKey['endpointQuota.codex.tokenBudget'].savedValue, 0);
+  assert.equal(byKey['endpointQuota.codex.tokenBudget'], undefined);
   assert.equal(byKey['modeBudget.maxRounds'].savedValue, 6);
   assert.equal(byKey['modeBudget.maxRounds'].source, 'preset');
   assert.equal(byKey.tokenUsageMode.savedValue, 'step');
@@ -357,10 +374,10 @@ test('C1 view resolves env precedence, appliesWhen, panel-local metrics, and ind
 
   assert.equal(byKey['diagnostics.dshStatus'].effectiveValue, 'not_installed');
   assert.equal(byKey['diagnostics.agyStatus'].effectiveValue, 'installed');
-  assert.equal(byKey['diagnostics.codexStatus'].effectiveValue, 'unauthorized');
+  assert.equal(byKey['diagnostics.codexStatus'], undefined);
   assert.equal(byKey['diagnostics.dualModeCopy'].effectiveValue, true);
   assert.equal(view.dualModeCopy, true);
-  assert.equal(view.endpoints.codex.status, 'unauthorized');
+  assert.equal(view.endpoints.codex, undefined);
 
   assert.deepEqual(byKey.progressRules.savedValue, { text: 'keep', nested: { a: 1 } });
   assert.deepEqual(doc.progressRules, { text: 'keep', nested: { a: 1 } });
@@ -405,12 +422,12 @@ test('C1 endpoint states: five strict states, endpoint adapters, dualModeCopy ma
     assert.equal(states.dualModeCopy, true);
   }
 
-  const tri = normalizeEndpointStates({ dsh: true, agy: true, codex: false });
-  assert.equal(tri.dualModeCopy, false);
-  assert.equal(tri.mode, 'tri');
-  assert.equal(tri.dsh.status, 'installed');
-  assert.equal(tri.codex.status, 'not_installed');
-  assert.equal(tri.endpoints.agy.status, 'installed');
+  const online = normalizeEndpointStates({ dsh: true, agy: true, codex: false });
+  assert.equal(online.dualModeCopy, false);
+  assert.equal(online.mode, 'dual');
+  assert.equal(online.dsh.status, 'installed');
+  assert.deepEqual(Object.keys(online.endpoints), ['dsh', 'agy']);
+  assert.equal(online.endpoints.agy.status, 'installed');
 
   const dual = normalizeEndpointStates({ dsh: { status: 'offline' }, agy: true, codex: true });
   assert.equal(dual.dualModeCopy, true);
@@ -423,7 +440,7 @@ test('C1 endpoint states: five strict states, endpoint adapters, dualModeCopy ma
 
   const wrapped = normalizeEndpointStates({ endpoints: { agy: true, codex: 'unsupported' } });
   assert.equal(wrapped.agy.status, 'installed');
-  assert.equal(wrapped.codex.status, 'unsupported');
+  assert.equal(wrapped.codex, undefined);
   assert.equal(wrapped.dsh.status, 'not_installed');
   assert.equal(wrapped.dualModeCopy, true);
 });
@@ -550,7 +567,7 @@ test('C1 UI: four daily groups + collapsible diagnostics, field metadata, endpoi
   assert.equal(/<details[^>]*data-settings-group="mode_budget"/.test(html), false);
 
   assert.ok(html.includes('data-dual-mode-copy="true"'));
-  assert.ok(html.includes('双端自适应文案'));
+  assert.match(html, /DSH/);
   assert.ok(html.includes('data-field-key="modeBudget.maxRounds"'));
   assert.ok(html.includes('data-field-pinned="true"'));
   assert.ok(html.includes('data-field-saved'));
@@ -565,14 +582,14 @@ test('C1 UI: four daily groups + collapsible diagnostics, field metadata, endpoi
   assert.ok(html.includes('data-field-action="pin"'));
   assert.ok(html.includes('恢复继承'));
   assert.ok(html.includes('固定当前值'));
-  assert.ok(html.includes('data-field-key="endpointQuota.codex.tokenBudget"'));
+  assert.doesNotMatch(html, /codex|三端/i);
 
   const hiddenView = renderFixtureView(opts.env, { dsh: true, agy: false, codex: true });
   const hiddenHtml = renderUnifiedSettingsView(hiddenView);
   assert.equal(hiddenHtml.includes('data-field-key="endpointQuota.agy.tokenBudget"'), false);
-  assert.ok(hiddenHtml.includes('data-field-key="endpointQuota.codex.tokenBudget"'));
+  assert.doesNotMatch(hiddenHtml, /codex|三端/i);
   assert.ok(hiddenHtml.includes('data-dual-mode-copy="false"'));
-  assert.ok(hiddenHtml.includes('三端完整文案'));
+  assert.match(hiddenHtml, /DSH/);
 
   const preview = previewPresetSwitch(
     { basePreset: 'economy', overrides: { 'collabWait.maxWaitMs': 1 }, pinnedKeys: ['collabWait.maxWaitMs'] },

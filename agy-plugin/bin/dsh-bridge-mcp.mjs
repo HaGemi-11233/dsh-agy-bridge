@@ -1293,7 +1293,7 @@ async function readBridgeCdpStatus(force = false) {
         : 'error';
   const targetStatus = typeof safe.targetStatus === 'string' ? safe.targetStatus : 'none';
   const targetInstance =
-    targetStatus === 'unique' ? 'matched' : targetStatus === 'ambiguous' ? 'ambiguous' : 'missing';
+    cdpService !== 'ready' ? 'missing' : safe.matched ? 'matched' : targetStatus === 'ambiguous' ? 'ambiguous' : 'missing';
   const unsupported = { status: 'unsupported', reasonCode: 'CAPSULE_INJECTOR_UNAVAILABLE' };
   const cdp = {
     cdpService: bridgeCdpState(cdpService),
@@ -1309,11 +1309,14 @@ async function readBridgeCdpStatus(force = false) {
     safe.error && typeof safe.error.code === 'string' && safe.error.code !== ''
       ? safe.error.code
       : safe.ok === true
-        ? ''
+        ? (safe.matched ? '' : 'CDP_TARGET_UNVERIFIED')
         : status;
   return sanitizeCdpValue({
     ok: true,
     action: 'cdp_status',
+    discovered: safe.discovered,
+    verified: safe.verified,
+    matched: targetInstance === 'matched',
     cached: safe.cached === true,
     checkedAt,
     overall: deriveBridgeCdpOverall(cdp),
@@ -1328,21 +1331,32 @@ async function readBridgeCdpStatus(force = false) {
   });
 }
 
+// Accept pre-upgrade hosts that encode an interrupted user prompt as a timeout.
+function normalizePromptWait(result) {
+  if (!result || typeof result !== 'object') return result;
+  const waiting = (row) => row?.blockedOnUserQuestion === true
+    || row?.status === 'waiting_for_user' || row?.taskStatus === 'waiting_input';
+  const fix = (row) => ({ ...row, waitStatus: 'waiting_for_user', timedOut: false, isNormalTimeout: false });
+  let out = result;
+  for (const key of ['results', 'items']) {
+    if (Array.isArray(result[key]) && result[key].some(waiting)) {
+      out = { ...out, [key]: result[key].map((row) => waiting(row) ? fix(row) : row) };
+    }
+  }
+  return waiting(result) || (out !== result && result.waitStatus === 'timeout') ? fix(out) : out;
+}
+
 const BRIDGE_DISPATCH_MODEL_HEAD = Object.freeze(['inherit', 'auto']);
 
 function normalizeBridgeModelsResult(source, requestedTarget = 'agy') {
   const input = source && typeof source === 'object' && !Array.isArray(source) ? source : {};
-  const targetRaw =
-    typeof input.target === 'string' && input.target.trim() !== ''
-      ? input.target.trim().toLowerCase()
-      : requestedTarget;
-  const target = targetRaw || 'agy';
+  const target = 'agy';
   const degraded = input.ok === false || input.degraded === true;
   const models = [];
   const seen = new Set();
   const push = (value) => {
     const id = typeof value === 'string' ? value.trim() : '';
-    if (id === '' || seen.has(id)) return;
+    if (!/^[a-z0-9][a-z0-9._:+-]*(?:\/[a-z0-9][a-z0-9._+-]*)?$/i.test(id) || seen.has(id)) return;
     seen.add(id);
     models.push(id);
   };
@@ -1356,27 +1370,17 @@ function normalizeBridgeModelsResult(source, requestedTarget = 'agy') {
       }
     }
   }
-  const reasonCode =
-    typeof input.reasonCode === 'string' && input.reasonCode.trim() !== ''
-      ? input.reasonCode.trim()
-      : typeof input.fallbackReason === 'string' && input.fallbackReason.trim() !== ''
-        ? input.fallbackReason.trim()
-        : typeof input.code === 'string' && input.code.trim() !== ''
-          ? input.code.trim()
-          : '';
-  const message =
-    typeof input.message === 'string'
-      ? input.message
-      : typeof input.error === 'string'
-        ? input.error
-        : degraded
-          ? `dispatch model probe degraded${reasonCode ? ` (${reasonCode})` : ''}; inherit/auto remain available`
-          : '';
+  // Never forward transport exceptions, raw HTTP bodies or nested diagnostics to the UI.
+  const reasonCode = [input.reasonCode, input.fallbackReason, input.code].find(
+    (value) => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(value),
+  ) || (degraded ? 'MODELS_CATALOG_UNAVAILABLE' : '');
+  const message = degraded ? `模型目录暂不可用（${reasonCode}），仍可使用 inherit 或 auto。` : '';
   return {
     ok: true,
     action: 'models',
     target,
     cached: input.cached === true || input.cacheHit === true,
+    ...(Number.isFinite(input.expiresAt) ? { expiresAt: input.expiresAt } : {}),
     degraded,
     reasonCode,
     message,
@@ -1400,7 +1404,6 @@ async function readBridgeDispatchModels(options = {}) {
     source = {
       ok: false,
       code: error && typeof error.code === 'string' && error.code ? error.code : 'MODELS_CATALOG_UNAVAILABLE',
-      message: error && error.message ? error.message : String(error),
     };
   }
   return normalizeBridgeModelsResult(source, target);
@@ -1706,6 +1709,7 @@ export async function handleToolCall(name, args) {
             waitError: e?.message || String(e),
           });
         }
+        waitRes = normalizePromptWait(waitRes);
         return shape({
           ...base,
           ...(waitRes && typeof waitRes === 'object' && !Array.isArray(waitRes) ? waitRes : {}),
@@ -2104,7 +2108,7 @@ export async function handleToolCall(name, args) {
         // 回包透传契约：waitStatus / taskStatus / requestedWaitMs / effectiveWaitMs / clamped /
         // clampReason / isNormalTimeout 等新增字段靠 mergeMcpTiming 的 `...result` 整包带走；
         // 此处与 mcp-stdio 的兜底 JSON.stringify 都不做字段白名单，禁止在这里挑字段重排。
-        return shape(mergeMcpTiming(res, { startedMonoMs, returnedMonoMs: monoNow() }));
+        return normalizePromptWait(shape(mergeMcpTiming(res, { startedMonoMs, returnedMonoMs: monoNow() })));
       }
       case 'dsh_settings_panel': {
         const raw = await callBridge('/bridge/settings', { method: 'GET', timeoutMs: 15_000 });

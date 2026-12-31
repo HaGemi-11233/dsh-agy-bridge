@@ -25,11 +25,11 @@ export const DEFAULT_EVIDENCE_TTL_MS = 24 * 60 * 60 * 1000;
 const TRUE_ENV_VALUES = new Set(['1', 'true', 'yes', 'on']);
 const FALSE_ENV_VALUES = new Set(['0', 'false', 'no', 'off']);
 const DUAL_PRODUCT_SCOPES = new Set(['dsh-agy-bridge', 'dual']);
-const DEFAULT_PRODUCT_SCOPE = 'dsh-agy-codex';
+const DEFAULT_PRODUCT_SCOPE = 'dsh-agy-bridge';
 const EVIDENCE_CONTEXT_KEYS = Object.freeze(['hostBuild', 'bootId', 'endpointFingerprint']);
 
 /**
- * The four independent default-off pilot switches. Each definition is shared
+ * The three independent default-off pilot switches. Each definition is shared
  * by the unified settings schema (`plugin-settings.mjs`) and the resolver.
  */
 export const PILOT_DEFINITIONS = Object.freeze([
@@ -47,21 +47,6 @@ export const PILOT_DEFINITIONS = Object.freeze([
     appliesWhen: 'restart',
     storage: 'shared',
     defaultReasonCode: 'COMPOSER_PROBE_MISSING',
-  }),
-  Object.freeze({
-    key: 'pilots.codexLongWait',
-    pilotId: 'codexLongWait',
-    group: PILOT_GROUP,
-    label: 'Codex 长等待（试点）',
-    description: '允许更长的对端等待预算；默认关闭，仅三端仓可用，需已验证能力证据。',
-    type: 'boolean',
-    default: false,
-    env: Object.freeze(['DSH_BRIDGE_PILOT_CODEX_LONG_WAIT']),
-    envVar: 'DSH_BRIDGE_PILOT_CODEX_LONG_WAIT',
-    envKind: 'pilotBoolean',
-    appliesWhen: 'restart',
-    storage: 'shared',
-    defaultReasonCode: 'HOST_BUDGET_UNPROVEN',
   }),
   Object.freeze({
     key: 'pilots.bridgeCapsule',
@@ -806,61 +791,33 @@ export function resolvePilotsState(options = {}) {
     let circuitOpen = readCircuitState(raw.circuitStates, definition);
     let capabilityResolved = false;
 
-    if (dual && definition.pilotId === 'codexLongWait') {
-      capabilityState = 'unsupported';
-      reasonCode = 'PRODUCT_NO_CODEX';
-      evidenceFresh = false;
-      verifiedAt = null;
-      expiresAt = null;
-      circuitOpen = false;
+    const capabilityOverride = readCapabilityOverride(raw.capabilityOverrides, definition, nowMs);
+    if (capabilityOverride) {
+      capabilityState = capabilityOverride.capabilityState;
+      reasonCode = capabilityOverride.reasonCode;
+      evidenceFresh = capabilityOverride.fresh;
+      verifiedAt = capabilityOverride.verifiedAt;
+      expiresAt = capabilityOverride.expiresAt;
+      circuitOpen = circuitOpen || capabilityOverride.circuitOpen;
       capabilityResolved = true;
     } else {
-      const capabilityOverride = readCapabilityOverride(raw.capabilityOverrides, definition, nowMs);
-      if (capabilityOverride) {
-        capabilityState = capabilityOverride.capabilityState;
-        reasonCode = capabilityOverride.reasonCode;
-        evidenceFresh = capabilityOverride.fresh;
-        verifiedAt = capabilityOverride.verifiedAt;
-        expiresAt = capabilityOverride.expiresAt;
-        circuitOpen = circuitOpen || capabilityOverride.circuitOpen;
-        capabilityResolved = true;
-      } else {
-        let evidence = null;
-        try {
-          evidence = readPilotEvidence({
-            runtimeDir: raw.runtimeDir,
-            productScope,
-            pilotId: definition.pilotId,
-            currentContext: raw.currentContext,
-            now: raw.now,
-          });
-        } catch {
-          evidence = null;
-        }
+      let evidence = null;
+      try {
+        evidence = readPilotEvidence({
+          runtimeDir: raw.runtimeDir,
+          productScope,
+          pilotId: definition.pilotId,
+          currentContext: raw.currentContext,
+          now: raw.now,
+        });
+      } catch {
+        evidence = null;
+      }
 
-        const dualDeferred =
-          dual && (definition.pilotId === 'asyncEventWake' || definition.pilotId === 'bridgeCapsule');
-        if (dualDeferred) {
-          if (evidence && evidence.evidence) {
-            capabilityState = evidence.capabilityState || 'unverified';
-            reasonCode =
-              evidence.reasonCode ||
-              (capabilityState === 'verified' ? 'OK' : definition.defaultReasonCode);
-            evidenceFresh = evidence.fresh === true;
-            verifiedAt = evidence.verifiedAt ?? null;
-            expiresAt = evidence.expiresAt ?? null;
-            circuitOpen = circuitOpen || evidence.circuitOpen === true;
-            capabilityResolved = true;
-          } else {
-            capabilityState = 'unsupported';
-            reasonCode = 'DUAL_REPO_PILOT_DEFERRED';
-            evidenceFresh = false;
-            verifiedAt = null;
-            expiresAt = null;
-            circuitOpen = false;
-            capabilityResolved = true;
-          }
-        } else if (evidence && evidence.evidence) {
+      const dualDeferred =
+        dual && (definition.pilotId === 'asyncEventWake' || definition.pilotId === 'bridgeCapsule');
+      if (dualDeferred) {
+        if (evidence && evidence.evidence) {
           capabilityState = evidence.capabilityState || 'unverified';
           reasonCode =
             evidence.reasonCode ||
@@ -870,7 +827,25 @@ export function resolvePilotsState(options = {}) {
           expiresAt = evidence.expiresAt ?? null;
           circuitOpen = circuitOpen || evidence.circuitOpen === true;
           capabilityResolved = true;
+        } else {
+          capabilityState = 'unsupported';
+          reasonCode = 'DUAL_REPO_PILOT_DEFERRED';
+          evidenceFresh = false;
+          verifiedAt = null;
+          expiresAt = null;
+          circuitOpen = false;
+          capabilityResolved = true;
         }
+      } else if (evidence && evidence.evidence) {
+        capabilityState = evidence.capabilityState || 'unverified';
+        reasonCode =
+          evidence.reasonCode ||
+          (capabilityState === 'verified' ? 'OK' : definition.defaultReasonCode);
+        evidenceFresh = evidence.fresh === true;
+        verifiedAt = evidence.verifiedAt ?? null;
+        expiresAt = evidence.expiresAt ?? null;
+        circuitOpen = circuitOpen || evidence.circuitOpen === true;
+        capabilityResolved = true;
       }
     }
 
@@ -882,11 +857,8 @@ export function resolvePilotsState(options = {}) {
       expiresAt = null;
     }
 
-    const fixedProductBoundary = dual && definition.pilotId === 'codexLongWait';
-    if (!fixedProductBoundary) {
-      if (invalidSetting) reasonCode = 'INVALID_SETTING_VALUE';
-      else if (invalidEnv) reasonCode = 'INVALID_ENV_VALUE';
-    }
+    if (invalidSetting) reasonCode = 'INVALID_SETTING_VALUE';
+    else if (invalidEnv) reasonCode = 'INVALID_ENV_VALUE';
 
     const effectiveActive =
       effectiveEnabled === true &&

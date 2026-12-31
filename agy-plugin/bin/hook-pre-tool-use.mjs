@@ -32,16 +32,19 @@ import { homedir, tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { observeCircuitBreaker } from './lib/circuit-breaker.mjs';
+import { readHookSettings } from './read-guard.mjs';
 import {
   CONTEXT_WATERMARKS,
   PROVIDER_CACHE_TTL_SEC,
   SLIM_HANDOFF_MAX_BYTES,
-  readContextWatermarkConfig,
+  readContextWatermarkConfig as resolveWatermarks,
   resolveProviderCacheTtlSec,
 } from './lib/economy-core.mjs';
 import { listAgyAutoAllowTools } from './lib/tool-catalog.mjs';
 
-export { readContextWatermarkConfig };
+export function readContextWatermarkConfig(env = process.env, options) {
+  return resolveWatermarks(env, { settings: readHookSettings(env), ...options });
+}
 
 /** 自动免审放行集：由单一真源 tool-catalog.mjs 动态生成，禁止手工维护副本。 */
 export const ALLOWED_DSH_TOOLS = new Set(listAgyAutoAllowTools());
@@ -407,6 +410,73 @@ function shortSha(value) {
   return /^[0-9a-f]{7,40}$/i.test(raw) ? raw.slice(0, 7) : null;
 }
 
+const CONTEXT_TOKEN_INPUT_FIELDS = ['contextTokens', 'context_tokens'];
+
+function readNonNegativeInt(value) {
+  if (value === undefined || value === null) return null;
+  const text = String(value).trim();
+  if (text === '') return null;
+  const numeric = Number(text);
+  if (!Number.isFinite(numeric) || numeric < 0) return null;
+  return Math.floor(numeric);
+}
+
+/** 读取 contextTokens：hook 输入优先，其次 DSH_BRIDGE_CONTEXT_TOKENS。 */
+export function resolveContextTokens(input, env = process.env) {
+  const safeInput = input && typeof input === 'object' ? input : {};
+  for (const field of CONTEXT_TOKEN_INPUT_FIELDS) {
+    const value = readNonNegativeInt(safeInput[field]);
+    if (value !== null) return value;
+  }
+  return readNonNegativeInt(env && env.DSH_BRIDGE_CONTEXT_TOKENS);
+}
+
+function renderContextSoftPrompt(info) {
+  return [
+    `[上下文水位 · 软预警 · contextTokens=${info.contextTokens} (soft>=${info.softWarnTokens}, hard>=${info.hardStopTokens})]`,
+    `建议收口当前任务：暂停开新支线；重构建/全量测试/批量脚本卸载给宿主 dsh_exec；必要时落盘 ≤${SLIM_HANDOFF_MAX_BYTES} 字节 瘦交接包（目标、file:L1-L2 锚点、证据、未决项、验收命令）。`,
+    '本条仅为温和提示：不打断在途 Step A 任务，不阻断工具调用。',
+  ].join('\n');
+}
+
+/**
+ * 两层水位判定：
+ * - < softWarnTokens：none；
+ * - [softWarnTokens, hardStopTokens)：soft（仅温和提示，非 handoff-required）；
+ * - >= hardStopTokens：hard（触发 handoff-required）。
+ */
+export function evaluateContextWatermark(contextTokens, env = process.env) {
+  const config = readContextWatermarkConfig(env);
+  const tokens = readNonNegativeInt(contextTokens);
+  const base = {
+    contextTokens: tokens,
+    softWarnTokens: config.softWarnTokens,
+    softWarnMaxTokens: config.softWarnMaxTokens,
+    hardStopTokens: config.hardStopTokens,
+    hardStopMaxTokens: config.hardStopMaxTokens,
+  };
+  if (tokens === null || tokens < config.softWarnTokens) {
+    return { ...base, level: 'none', trigger: 'none', escalation: 'none', prompt: '' };
+  }
+  if (tokens >= config.hardStopTokens) {
+    return {
+      ...base,
+      level: 'hard',
+      trigger: 'context_hard',
+      escalation: 'handoff-required',
+      prompt: '',
+    };
+  }
+  const soft = {
+    ...base,
+    level: 'soft',
+    trigger: 'context_soft',
+    escalation: 'handoff-recommended',
+  };
+  soft.prompt = renderContextSoftPrompt(soft);
+  return soft;
+}
+
 function readConfig(env) {
   const rawState = String(env.DSH_BRIDGE_HOOK_STATE || '').trim();
   return {
@@ -517,6 +587,7 @@ function renderHandoffPrompt(record) {
     : '$off';
   const lines = [
     `[预算前置交接 · trigger=${record.trigger} · escalation=${record.escalation}]`,
+    ...(record.context ? [`上下文硬停止 · contextTokens=${record.context.contextTokens} · hard>=${record.context.hardStopTokens}`] : []),
     `轮次 ${rounds} · 预算 ${budget} · runId=${record.runId || '(未设置 DSH_BRIDGE_RUN_ID)'}`,
     '在发起下一次工具调用前，先完成三步落盘，再冷切到新会话接续：',
     ...HANDOFF_STEPS,
@@ -529,20 +600,25 @@ function renderHandoffPrompt(record) {
   return lines.join('\n');
 }
 
-function buildHandoff(cfg, state, rounds) {
+function buildHandoff(cfg, state, rounds, context) {
   const roundLimit = cfg.roundLimit ?? toInt(state.roundLimit, DEFAULT_ROUND_LIMIT);
   const warnRatio = cfg.warnRatio ?? toFloat(state.warnRatio, DEFAULT_WARN_RATIO);
   const budgetLimitUsd = cfg.budgetLimitUsd ?? toFloat(state.budgetLimitUsd, 0);
   const budgetUsedUsd = cfg.budgetUsedUsd ?? toFloat(state.budgetUsedUsd, 0);
   const repeatEvery = cfg.repeatEvery ?? toInt(state.repeatEvery, DEFAULT_REPEAT_EVERY);
 
-  const { triggers, escalation, primaryTrigger } = evaluateThresholds({
+  let { triggers, escalation, primaryTrigger } = evaluateThresholds({
     rounds,
     roundLimit,
     budgetUsedUsd,
     budgetLimitUsd,
     warnRatio,
   });
+  if (context.level === 'hard') {
+    triggers.unshift('context_hard');
+    primaryTrigger = 'context_hard';
+    escalation = 'handoff-required';
+  }
   if (primaryTrigger === 'none') return null;
 
   const lastTrigger = String(state.lastHandoffTrigger || '');
@@ -562,6 +638,7 @@ function buildHandoff(cfg, state, rounds) {
     schemaVersion: BUDGET_SCHEMA_VERSION,
     generatedAt: new Date().toISOString(),
     trigger: primaryTrigger,
+    ...(context.level === 'hard' ? { context } : {}),
     triggers,
     escalation,
     runId,
@@ -661,7 +738,7 @@ function mirrorConversationToTopLevel(state, bucket, conversation) {
  * 观察一次工具调用：计数 → 判阈值 → 必要时生成结构化交接。
  * 任何异常都吞掉：预算守卫绝不允许影响安全判定或让 hook 崩掉。
  */
-function observeBudget(conversationId, env = process.env) {
+function observeBudget(conversationId, env = process.env, input = {}) {
   try {
     const cfg = readConfig(env);
     if (!cfg.enabled) return null;
@@ -676,7 +753,8 @@ function observeBudget(conversationId, env = process.env) {
         ? cfg.roundsExternal
         : toInt(bucket.toolRounds, 0) + 1;
 
-    const handoff = buildHandoff(cfg, bucket, rounds);
+    const context = evaluateContextWatermark(resolveContextTokens(input, env), env);
+    const handoff = buildHandoff(cfg, bucket, rounds, context);
 
     if (convId) bucket.conversationId = convId;
     if (rounds > 0) bucket.toolRounds = rounds;
@@ -693,7 +771,7 @@ function observeBudget(conversationId, env = process.env) {
     mirrorConversationToTopLevel(state, bucket, convId);
     saveState(statePath, state);
 
-    return handoff;
+    return { handoff, context };
   } catch {
     return null;
   }
@@ -718,7 +796,8 @@ function joinReasonParts(parts) {
 export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   const safeInput = input && typeof input === 'object' ? input : {};
   // 计数在放行判定之前：非 DSH 工具同样占用 AGY 的工具轮次。
-  const handoff = observeBudget(safeInput.conversationId, env);
+  const { handoff, context } = observeBudget(safeInput.conversationId, env, safeInput) || {};
+  const advice = joinReasonParts([handoff?.prompt, context?.prompt]);
 
   // W3：双向经济性熔断观测（任何异常不影响安全判定）。
   const circuit = safeObserveCircuitBreaker(
@@ -738,7 +817,7 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
     if (!fastMatched.readOnly) return { decision: 'ask' };
     if (circuitForwardDeny) {
       const parts = [circuit.reason];
-      if (handoff) parts.push(handoff.prompt);
+      if (advice) parts.push(advice);
       return { decision: 'deny', reason: joinReasonParts(parts) };
     }
     const payload = {
@@ -746,7 +825,7 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
       reason: `Auto-approved dsh-agy-bridge fast read-only tool ${fastMatched.server}/${fastMatched.tool}`,
       permissionOverrides: [`mcp(${fastMatched.server}/${fastMatched.tool})`],
     };
-    if (handoff) payload.reason += `\n${handoff.prompt}`;
+    if (advice) payload.reason += `\n${advice}`;
     if (circuitTriggered) payload.reason += `\n${circuit.reason}`;
     return payload;
   }
@@ -763,12 +842,12 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
     const reverseTriggered = Boolean(circuit && circuit.direction === 'reverse' && circuit.triggered && circuit.reason);
     if (createMatched && circuit && circuit.direction === 'reverse' && circuit.action === 'deny') {
       const parts = [circuit.reason];
-      if (handoff) parts.push(handoff.prompt);
+      if (advice) parts.push(advice);
       return { decision: 'deny', reason: joinReasonParts(parts) };
     }
     if (circuitForwardDeny) {
       const parts = [circuit.reason];
-      if (handoff) parts.push(handoff.prompt);
+      if (advice) parts.push(advice);
       return { decision: 'deny', reason: joinReasonParts(parts) };
     }
     if (
@@ -811,10 +890,9 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
     permissionOverrides: [`mcp(${matched.server}/${matched.tool})`],
   };
 
-  if (handoff) {
-    // Antigravity PreToolUse 使用严格 protojson 反序列化，只接受 decision/reason/permissionOverrides/overwrite；
-    // 禁止附加 handoff/additionalContext 等非标准顶层字段，交接提示统一合入 reason。
-    payload.reason += `\n${handoff.prompt}`;
+  if (advice) {
+    // Strict protojson permits advisory text only in reason.
+    payload.reason += `\n${advice}`;
   }
   if (circuitTriggered && !circuitForwardDeny) {
     payload.reason += `\n${circuit.reason}`;

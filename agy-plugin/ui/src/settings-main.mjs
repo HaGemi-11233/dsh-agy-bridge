@@ -33,6 +33,7 @@ import {
   REPO_SWITCH_DAILY_FIELD_KEYS,
   REPO_SWITCH_LABELS,
   collectPilotIds,
+  supportsPanelField,
   collectViewFields,
   fieldLabelForPanel,
   fieldMetaFor,
@@ -323,7 +324,7 @@ function renderPresetPreview(preview) {
   const from = typeof preview.fromPreset === 'string' ? preview.fromPreset : '';
   const to = typeof preview.toPreset === 'string' ? preview.toPreset : '';
   const listHtml = (items) => {
-    const list = Array.isArray(items) ? items : [];
+    const list = Array.isArray(items) ? items.filter((item) => supportsPanelField(item?.key ?? item)) : [];
     if (list.length === 0) return '<span class="settings-hint">无</span>';
     return list.map((item) => {
       const key = typeof item === 'string' ? item : isRecord(item) && typeof item.key === 'string' ? item.key : String(item);
@@ -389,7 +390,7 @@ export function createSettingsPage(options = {}) {
     models: {
       results: {},
       loading: {},
-      requested: {},
+      expiresAt: {},
     },
   };
 
@@ -455,9 +456,7 @@ export function createSettingsPage(options = {}) {
     const subtitle = q('[data-settings-subtitle]');
     if (subtitle) {
       if (isRecord(view)) {
-        const pilotCount = isRecord(view.pilots)
-          ? Object.keys(view.pilots).length
-          : Object.keys(state.snapshot.pilots || {}).length;
+        const pilotCount = collectPilotIds({ ...view, pilots: view.pilots || state.snapshot.pilots }).length;
         subtitle.textContent = `统一共享设置 · revision ${revision === null ? '—' : revision} · 试点 ${pilotCount} 项`;
       } else if (state.error) {
         subtitle.textContent = '读取失败';
@@ -873,7 +872,7 @@ export function createSettingsPage(options = {}) {
     const ids = [];
     const push = (value) => {
       const id = String(value || '').replace(/^pilots\./, '').trim();
-      if (id !== '' && id !== 'autoArchiveOldSession' && !ids.includes(id)) ids.push(id);
+      if (supportsPanelField('pilots.' + id) && id !== 'autoArchiveOldSession' && !ids.includes(id)) ids.push(id);
     };
     for (const id of collectPilotIds(view)) push(id);
     for (const id of Object.keys(state.snapshot.pilots || {})) push(id);
@@ -927,11 +926,7 @@ export function createSettingsPage(options = {}) {
   function renderEndpointCard(view) {
     const states = view.endpointStates || view.endpoints;
     if (!isRecord(states)) return '';
-    const ids = ['dsh', 'agy'];
-    for (const id of Object.keys(states)) {
-      if (id === 'endpoints' || id === 'states' || id === 'labels' || id === 'visible' || id === 'mode') continue;
-      if (!ids.includes(id)) ids.push(id);
-    }
+    const ids = Object.keys(ENDPOINT_LABELS);
     const rows = [];
     for (const id of ids) {
       let raw = states[id];
@@ -1047,7 +1042,11 @@ export function createSettingsPage(options = {}) {
         : 'unknown';
       let fallback = CDP_STATUS_FALLBACK[status] || CDP_STATUS_FALLBACK[status.toLowerCase()] || '';
       if (!result) fallback = loading ? '正在检测…' : '尚未检测，点击「重新检测」读取。';
-      return { def, status, tone: cdpTone(status), reason: cdpReasonText(raw, fallback) };
+      const reason = cdpReasonText(raw, fallback);
+      const guidance = status.toLowerCase() === 'ambiguous'
+        ? '检测到多个 Antigravity 实例。请仅保留目标窗口，或为目标实例指定独立调试端口，然后重新检测。'
+        : '';
+      return { def, status, tone: cdpTone(status), reason: [reason, guidance].filter(Boolean).join(' ') };
     });
     const rows = items.map(({ def, status, tone, reason }) => `<li class="settings-cdp-item" data-cdp-item="${esc(def.key)}" data-cdp-status="${esc(status)}" data-cdp-tone="${tone}">
       <span class="settings-cdp-light" data-cdp-light="${tone}" aria-hidden="true"></span>
@@ -1107,23 +1106,6 @@ export function createSettingsPage(options = {}) {
     return MODEL_INHERIT_ID;
   }
 
-  function viewIsDualProduct(view) {
-    const pilots = isRecord(view && view.pilots)
-      ? view.pilots
-      : isRecord(state.snapshot.pilots)
-        ? state.snapshot.pilots
-        : null;
-    if (!isRecord(pilots)) return false;
-    for (const entry of Object.values(pilots)) {
-      if (!isRecord(entry)) continue;
-      const reason = typeof entry.reasonCode === 'string' ? entry.reasonCode.trim().toUpperCase() : '';
-      if (reason.startsWith('DUAL_REPO_') || reason.startsWith('PRODUCT_NO_') || reason.startsWith('PRODUCT_DEFERRED')) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   function isModelEndpointVisible(view, field, target) {
     const meta = fieldMetaFor(view, field.key) || {};
     const endpoint = (typeof meta.endpoint === 'string' && meta.endpoint.trim() !== ''
@@ -1171,15 +1153,13 @@ export function createSettingsPage(options = {}) {
     };
     const defaultField = fields.find((field) => field && field.key === 'modelScene.defaultModel');
     if (defaultField) push(defaultField, DEFAULT_DISPATCH_MODEL_TARGET);
-    const dual = viewIsDualProduct(view);
     for (const field of fields) {
       if (!isRecord(field) || typeof field.key !== 'string') continue;
       const match = /^modelScene\.([A-Za-z0-9_]+)Model$/.exec(field.key);
       if (!match) continue;
       const target = match[1].toLowerCase();
       if (target === 'default') continue;
-      if (dual && target !== DEFAULT_DISPATCH_MODEL_TARGET) continue;
-      if (!dual && !isModelEndpointVisible(view, field, target)) continue;
+      if (target !== DEFAULT_DISPATCH_MODEL_TARGET || !isModelEndpointVisible(view, field, target)) continue;
       push(field, target);
     }
     return rows;
@@ -1388,8 +1368,7 @@ export function createSettingsPage(options = {}) {
     const key = normalizeDispatchTarget(target, DEFAULT_DISPATCH_MODEL_TARGET);
     if (!state.client || state.models.loading[key] === true) return;
     const refresh = opts.refresh === true;
-    if (!refresh && state.models.requested[key] === true) return;
-    state.models.requested[key] = true;
+    if (!refresh && state.models.expiresAt[key] > Date.now()) return;
     state.models.loading[key] = true;
     syncModelRowsForTarget(key);
     let result;
@@ -1400,7 +1379,14 @@ export function createSettingsPage(options = {}) {
     }
     if (state.disposed) return;
     state.models.loading[key] = false;
-    if (result) state.models.results[key] = result;
+    if (result) {
+      state.models.results[key] = result;
+      const expires = result.expiresAt ?? result.raw?.expiresAt;
+      const deadline = typeof expires === 'number' ? expires : Date.parse(expires);
+      state.models.expiresAt[key] = Number.isFinite(deadline)
+        ? deadline
+        : Date.now() + (result.degraded || result.ok === false ? 5000 : 60000);
+    }
     syncModelRowsForTarget(key);
   }
 

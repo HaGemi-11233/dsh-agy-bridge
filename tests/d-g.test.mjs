@@ -91,7 +91,7 @@ test('package.json 测试清单完整覆盖 Batch A/B/C/D 与 d-g', () => {
   }
 });
 
-test('cli-sessions.html Batch C/D 实装产物双仓一致且零 codex_', () => {
+test('会话页共享操作一致，试点按产品能力展示', () => {
   assert.ok(fs.existsSync(UI_HTML), 'agy-plugin/ui/cli-sessions.html must exist');
   const source = normalizeLf(fs.readFileSync(UI_HTML, 'utf8'));
   assert.ok(Buffer.byteLength(source, 'utf8') > 700_000, 'compiled cli-sessions.html looks truncated');
@@ -112,11 +112,14 @@ test('cli-sessions.html Batch C/D 实装产物双仓一致且零 codex_', () => 
   ]) {
     assert.ok(source.includes(marker), `compiled cli-sessions.html missing Batch C/D marker: ${marker}`);
   }
-  assert.equal(/codex_[A-Za-z0-9_]+/.test(source), false, 'compiled artifact must carry zero codex_ residue');
+  assert.doesNotMatch(source, /codex|三端/i);
 
   if (fs.existsSync(SOURCE_UI_HTML)) {
     const peer = normalizeLf(fs.readFileSync(SOURCE_UI_HTML, 'utf8'));
-    assert.equal(source, peer, 'dual-repo compiled UI artifacts must be LF-identical');
+    assert.match(peer, /codexLongWait/);
+    for (const marker of ['dsh_session_manage', 'dsh_handoff_draft', 'dsh_pilots', 'data-dispatch-history']) {
+      assert.ok(peer.includes(marker), `missing shared session action: ${marker}`);
+    }
   }
 
   for (const dir of [path.join(ROOT, 'agy-plugin', 'ui', 'src'), path.join(SOURCE, 'clients', 'agy-plugin', 'ui', 'src')]) {

@@ -9,11 +9,10 @@
 /** localStorage key shared with the legacy settings dialog. */
 export const PANEL_PREFERENCES_KEY = 'dsh-agy-bridge.panel.v1';
 
-/** modelScene.* fields hidden from the daily settings UI (5 fields). */
+/** modelScene.* fields hidden from the daily settings UI (4 fields). */
 export const HIDDEN_DAILY_MODEL_SCENE_KEYS = Object.freeze([
   'modelScene.defaultModel',
   'modelScene.agyModel',
-  'modelScene.codexModel',
   'modelScene.sceneRouting',
   'modelScene.fallbackToOtherEndpoint',
 ]);
@@ -126,6 +125,19 @@ export function fieldMetaFor(view, key) {
   return null;
 }
 
+// Accept only fields that this product can render, including older host packets.
+const PILOT_IDS = new Set(['asyncEventWake', 'bridgeCapsule', 'autoArchiveOldSession']);
+
+export function supportsPanelField(key, endpoint) {
+  if (endpoint && endpoint !== 'dsh' && endpoint !== 'agy') return false;
+  if (typeof key !== 'string') return false;
+  if (key.startsWith('pilots.')) return PILOT_IDS.has(key.slice(7));
+  if (key.startsWith('modelScene.')) return HIDDEN_DAILY_MODEL_SCENE_KEYS.includes(key);
+  if (key.startsWith('endpointQuota.')) return key.startsWith('endpointQuota.agy.');
+  if (/^diagnostics\..+Status$/.test(key)) return ['diagnostics.dshStatus', 'diagnostics.agyStatus'].includes(key);
+  return true;
+}
+
 /** Flatten `view.fields` and every `view.groups[].fields` without duplicates. */
 export function collectViewFields(view) {
   const out = [];
@@ -134,6 +146,7 @@ export function collectViewFields(view) {
     if (!Array.isArray(list)) return;
     for (const field of list) {
       if (!isRecord(field) || typeof field.key !== 'string' || field.key === '') continue;
+      if (!supportsPanelField(field.key, field.endpoint || fieldMetaFor(view, field.key)?.endpoint)) continue;
       if (seen.has(field.key)) continue;
       seen.add(field.key);
       out.push(field);
@@ -251,6 +264,7 @@ export function filterViewForPanel(view, options = {}) {
   }
   const keep = (field) => {
     if (!isRecord(field) || typeof field.key !== 'string' || field.key === '') return false;
+    if (!supportsPanelField(field.key, field.endpoint || fieldMetaFor(view, field.key)?.endpoint)) return false;
     if (excluded.has(field.key)) return false;
     if (opts.hideUnavailableEndpoints !== false) {
       const meta = fieldMetaFor(view, field.key) || field;
@@ -283,7 +297,7 @@ export function collectPilotIds(view) {
   const ids = [];
   const push = (value) => {
     const id = String(value || '').replace(/^pilots\./, '').trim();
-    if (id !== '' && !ids.includes(id)) ids.push(id);
+    if (PILOT_IDS.has(id) && !ids.includes(id)) ids.push(id);
   };
   if (isRecord(view)) {
     if (isRecord(view.pilots)) {

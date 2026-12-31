@@ -12,6 +12,7 @@ import {
   runAgy,
 } from './agy-driver.mjs';
 import { probeAgyUsage, getCachedAgyUsage } from './usage-probe.mjs';
+import { resolveAgyDispatchSelection } from './model-router.mjs';
 import { cancelAcpSession, getAcpStats } from './acp-driver.mjs';
 import { evaluateAcpPermission } from './permission-policy.mjs';
 import { pickAutoResumeConversation, sanitizeUntrustedText, wrapUntrustedAgyInbox } from './bridge-store.mjs';
@@ -953,6 +954,9 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
             cachedQuota = null;
           }
           const rawComplexity = typeof args.complexity === 'string' ? args.complexity.trim().toLowerCase() : '';
+          const selection = resolveAgyDispatchSelection({ model: args.model, settingsPath: config.settingsFile });
+          const inherit = selection.mode === 'inherit';
+          const dispatchModel = selection.mode === 'auto' ? args.model : selection.model;
           const hasCallerComplexity = rawComplexity !== '' && rawComplexity !== 'auto';
           const hasResumeConv = Boolean(String(args.conversationId || '').trim());
           // P1-2：续接会话、或调用方已显式锁档/锁模型时，路由结果不再影响本次执行，
@@ -960,14 +964,17 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
           const skipRouterLlm = shouldSkipRouterLlm({
             conversationId: args.conversationId,
             complexity: args.complexity,
-            model: args.model,
+            model: dispatchModel,
           });
 
-          const routing = await routeTaskAsync({
+          const routing = inherit ? {
+            target: 'agy', steps: ['agy'], rule: 'inherit', routerSource: 'settings',
+            model: '', tier: null, complexity: null, confidence: 1,
+          } : await routeTaskAsync({
             task: args.task,
             files: args.files,
             addDirs: args.addDirs,
-            model: args.model,
+            model: dispatchModel,
             quota: cachedQuota,
             useLlm: config.routerLlm === true,
             llmMode: skipRouterLlm ? 'off' : args.llmMode || config.routerLlmMode || 'ambiguous',
@@ -989,8 +996,8 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
 
           // Phase B：热 KV Cache 自动续接（5 条护栏见 bridge-store.pickAutoResumeConversation）。
           const explicitConversationId = String(args.conversationId || '').trim();
-          const explicitModel = String(args.model || '').trim();
-          const expectedModel =
+          const explicitModel = selection.mode === 'explicit' ? selection.model : '';
+          const expectedModel = inherit ? '' :
             explicitModel ||
             (hasCallerComplexity ? agyModelForComplexity(rawComplexity) : routing.model || '');
           const autoResume = explicitConversationId
@@ -1042,8 +1049,9 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
 
           const runAgyArgs = {
             task: runTask,
-            model: args.model,
-            complexity: hasCallerComplexity ? args.complexity : routedComplexity,
+            model: dispatchModel,
+            inheritModel: inherit,
+            complexity: inherit ? undefined : hasCallerComplexity ? args.complexity : routedComplexity,
             conversationId: conversationIdForRun || undefined,
             engine: args.engine || 'auto',
             defaultEngine: config.defaultEngine || 'acp',
@@ -1136,7 +1144,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
             conversationId: res.conversationId || args.conversationId || '',
             engine: res.engine || args.engine || 'auto',
             warm: Boolean(res.warm),
-            model: res.model || args.model || '',
+            model: res.model || explicitModel,
             complexity: res.complexity || args.complexity || routedComplexity || '',
             ok: Boolean(res.ok),
             code: res.code || '',
@@ -1144,7 +1152,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
             autoResumed,
             autoResumeReason: autoResume.reason || '',
             resumeFallback: Boolean(res.resumeFallback),
-            llmMode: hasResumeConv ? 'off' : args.llmMode || config.routerLlmMode || 'ambiguous',
+            llmMode: inherit || skipRouterLlm ? 'off' : args.llmMode || config.routerLlmMode || 'ambiguous',
             elapsedMs: res.elapsedMs ?? null,
             retried: Boolean(res.retried),
             firstErrorCode: res.firstErrorCode || '',
@@ -1232,7 +1240,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
             });
           }
 
-          const routingHint = composeRoutingHint(routing);
+          const routingHint = inherit ? '' : composeRoutingHint(routing);
           // P0 可观测预算遥测：同一 AGY 会话的累计 agy_run 次数达到阈值时置位 data.budgetHintFired（不拼正文、不拦截）。
           const budgetCount = res.conversationId
             ? store.noteAgyRun({ conversationId: res.conversationId, resume: effectiveResume })
@@ -1272,7 +1280,8 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
               warm: Boolean(res.warm),
               model: res.model,
               modelConfirmed: res.modelConfirmed === true,
-              ...(res.requestedModel ? { requestedModel: res.requestedModel } : {}),
+              modelMode: selection.mode,
+              requestedModel: res.requestedModel || explicitModel,
               ...(res.fallbackFrom ? { fallbackFrom: res.fallbackFrom } : {}),
               ...(res.modelFallbackFrom ? { modelFallbackFrom: res.modelFallbackFrom } : {}),
               ...(res.modelSwitchFailed

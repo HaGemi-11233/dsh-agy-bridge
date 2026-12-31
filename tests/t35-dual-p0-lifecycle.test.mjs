@@ -607,7 +607,7 @@ test('quote: 同 ID 双宿主 409 AMBIGUOUS_SESSION_ID + candidates；显式 pro
     for (const candidate of ambiguous.json.candidates) {
       assert.equal(candidate.sessionId, SHARED_SESSION_ID);
       assert.ok(['live', 'store', 'archive'].includes(candidate.source), `unexpected source ${candidate.source}`);
-      assert.equal(typeof candidate.workspaceRoot, 'string');
+      assert.equal(candidate.workspaceRoot, undefined);
     }
 
     // 显式点名各自宿主：都能成功，且 provider 与内容都指向正确的端。
@@ -703,8 +703,9 @@ test('quote: 会话工作区不在 allowedWorkspaces 内时 403 WORKSPACE_SCOPE_
     assert.equal(denied.json.ok, false);
     assert.equal(denied.json.code, 'WORKSPACE_SCOPE_DENIED');
     assert.equal(denied.json.reason, 'NOT_IN_ALLOWED');
-    assert.equal(denied.json.sessionWorkspaceRoot.toLowerCase(), AGY_WORKSPACE.toLowerCase());
-    assert.deepEqual(denied.json.allowedWorkspaces, ['E:/repo/some-other-project']);
+    assert.equal(denied.json.sessionWorkspaceRoot, undefined);
+    assert.equal(denied.json.allowedWorkspaces, undefined);
+    assert.doesNotMatch(denied.text, /repo\/agy-alpha|some-other-project/i);
 
     // 同一个 id 显式声明 `workspaceRoot` 但不匹配 → CLAIMED_MISMATCH。
     const claimed = await h.post('/bridge/quote', {
@@ -733,7 +734,8 @@ test('quote: 会话工作区不在 allowedWorkspaces 内时 403 WORKSPACE_SCOPE_
     });
     assert.equal(dshDenied.status, 403, dshDenied.text);
     assert.equal(dshDenied.json.code, 'WORKSPACE_SCOPE_DENIED');
-    assert.equal(dshDenied.json.sessionWorkspaceRoot.toLowerCase(), DSH_WORKSPACE.toLowerCase());
+    assert.equal(dshDenied.json.sessionWorkspaceRoot, undefined);
+    assert.equal(dshDenied.text.toLowerCase().includes(DSH_WORKSPACE.toLowerCase()), false);
   });
 });
 

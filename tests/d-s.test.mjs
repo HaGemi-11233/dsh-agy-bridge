@@ -330,30 +330,26 @@ test('dispatch returns targets[].sinceSeq (0 for a fresh session)', async (t) =>
  * 4. Four new routes
  * ------------------------------------------------------------------ */
 
-test('settings / pilots routes expose the capability view and keep long-wait unsupported', async (t) => {
+test('settings / pilots routes expose the capability view and reject unknown pilots', async (t) => {
   const host = makeHost();
   const h = await startHarness(t, { ctx: host.ctx });
 
   const settings = await httpJson(h, 'GET', '/bridge/settings', h.readSecret);
   assert.equal(settings.status, 200, JSON.stringify(settings.body));
   assert.equal(settings.body.ok, true);
-  assert.equal(settings.body.pilots.codexLongWait.capabilityState, 'unsupported');
-  assert.equal(settings.body.view.pilots.codexLongWait.capabilityState, 'unsupported');
+  assert.doesNotMatch(JSON.stringify(settings.body), /codex|三端/i);
 
   const pilots = await httpJson(h, 'GET', '/bridge/pilots', h.readSecret);
   assert.equal(pilots.status, 200, JSON.stringify(pilots.body));
   assert.equal(pilots.body.ok, true);
   assert.equal(pilots.body.productScope, 'dsh-agy-bridge');
-  assert.equal(pilots.body.pilots.codexLongWait.capabilityState, 'unsupported');
-  assert.equal(pilots.body.capabilityView.codexLongWait, false);
+  assert.doesNotMatch(JSON.stringify(pilots.body), /codex|三端/i);
 
   const patched = await httpJson(h, 'POST', '/bridge/settings', h.execSecret, {
     action: 'patch',
     patch: { overrides: { 'pilots.codexLongWait': true } },
   });
-  assert.equal(patched.status, 200, JSON.stringify(patched.body));
-  assert.equal(patched.body.pilots.codexLongWait.effectiveEnabled, true);
-  assert.equal(patched.body.pilots.codexLongWait.capabilityState, 'unsupported');
+  assert.equal(patched.status, 400, JSON.stringify(patched.body));
 
   // Recording evidence must never lift the dual-repo product boundary.
   const recorded = await httpJson(h, 'POST', '/bridge/pilots', h.execSecret, {
@@ -362,10 +358,8 @@ test('settings / pilots routes expose the capability view and keep long-wait uns
     capabilityState: 'verified',
     evidenceType: 'host-budget-probe',
   });
-  assert.equal(recorded.status, 200, JSON.stringify(recorded.body));
-  assert.equal(recorded.body.ok, true);
-  assert.equal(recorded.body.pilots.codexLongWait.capabilityState, 'unsupported');
-  assert.equal(recorded.body.pilots.codexLongWait.effectiveActive, false);
+  assert.equal(recorded.status, 400, JSON.stringify(recorded.body));
+  assert.equal(recorded.body.ok, false);
 });
 
 test('sessions/manage lists sessions and persists display preferences', async (t) => {

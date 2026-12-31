@@ -312,7 +312,10 @@ test('dsh-bridge-mcp exposes MCP App resources, entrypoints, app-only tools, and
     assert.ok(settingsRes, 'Settings UI resource must be listed');
     assert.equal(settingsRes.name, 'Bridge 设置');
     assert.equal(settingsRes.mimeType, 'text/html;profile=mcp-app');
-    assert.ok(resList.result.resources.some((r) => r.uri === `cli-session://${cid}`));
+    assert.equal(resList.result.resources.some((r) => r.uri.startsWith('cli-session://')), false);
+    const templates = await client.request('resources/templates/list');
+    assert.ok(templates.result.resourceTemplates.some((item) =>
+      item.uriTemplate === 'cli-session://{conversationId}' && item.mimeType === 'text/markdown'));
 
     const htmlRead = await client.request('resources/read', { uri: 'ui://dsh-agy-bridge/cli-sessions.html' });
     const htmlContent = htmlRead.result.contents[0];
@@ -323,14 +326,12 @@ test('dsh-bridge-mcp exposes MCP App resources, entrypoints, app-only tools, and
 
     const settingsRead = await client.request('resources/read', { uri: 'ui://dsh-bridge/settings.html' });
     const settingsContent = settingsRead.result.contents[0];
-    const settingsMarker = '<script>window.__DSH_INITIAL_VIEW__="settings";</script>';
     assert.equal(settingsContent.uri, 'ui://dsh-bridge/settings.html');
     assert.equal(settingsContent.mimeType, 'text/html;profile=mcp-app');
-    assert.ok(settingsContent.text.includes(settingsMarker), 'settings resource must inject the initial view marker');
-    const settingsHeadClose = /<\/head>/i.exec(settingsContent.text);
-    assert.ok(settingsHeadClose, 'settings HTML must keep a closing head tag');
-    assert.ok(settingsContent.text.indexOf(settingsMarker) < settingsHeadClose.index);
-    assert.equal(settingsContent.text.replace(settingsMarker, ''), htmlContent.text);
+    assert.match(settingsContent.text, /<meta name="dsh-app" content="settings"/);
+    assert.match(settingsContent.text, /data-settings-content/);
+    assert.doesNotMatch(settingsContent.text, /cli_app_(?:list|usage|continue)|btn-send-cli/);
+    assert.match(htmlContent.text, /<meta name="dsh-app" content="cli-sessions"/);
 
     const mdRead = await client.request('resources/read', { uri: `cli-session://${cid}` });
     assert.equal(mdRead.result.contents[0].mimeType, 'text/markdown');

@@ -35,13 +35,11 @@ import {
 
 const PILOT_KEYS_EXPECTED = [
   'pilots.asyncEventWake',
-  'pilots.codexLongWait',
   'pilots.bridgeCapsule',
   'pilots.autoArchiveOldSession',
 ];
 const PILOT_IDS_EXPECTED = [
   'asyncEventWake',
-  'codexLongWait',
   'bridgeCapsule',
   'autoArchiveOldSession',
 ];
@@ -108,13 +106,13 @@ const STATES = { dsh: true, agy: true, codex: true };
  * 1. defaults + unified schema shape
  * ------------------------------------------------------------------ */
 
-test('D-F 1: four pilots are registered default-off with seven-key fields and five groups', (t) => {
+test('D-F 1: three pilots are registered default-off with seven-key fields and five groups', (t) => {
   const { env, settingsFile, runtimeDir } = isolate(t);
 
   assert.deepEqual(PILOT_KEYS, PILOT_KEYS_EXPECTED);
   assert.deepEqual(PILOT_IDS, PILOT_IDS_EXPECTED);
   assert.deepEqual(CAPABILITY_STATES, ['verified', 'unverified', 'unsupported', 'degraded']);
-  assert.equal(PILOT_DEFINITIONS.length, 4);
+  assert.equal(PILOT_DEFINITIONS.length, 3);
   for (const definition of PILOT_DEFINITIONS) {
     assert.equal(definition.group, 'diagnostics');
     assert.equal(definition.default, false);
@@ -174,7 +172,6 @@ test('D-F 1: four pilots are registered default-off with seven-key fields and fi
   assert.deepEqual(Object.keys(view.pilots).sort(), PILOT_IDS_EXPECTED.slice().sort());
   const expectedStates = {
     asyncEventWake: ['unsupported', 'DUAL_REPO_PILOT_DEFERRED'],
-    codexLongWait: ['unsupported', 'PRODUCT_NO_CODEX'],
     bridgeCapsule: ['unsupported', 'DUAL_REPO_PILOT_DEFERRED'],
     autoArchiveOldSession: ['unverified', 'SENT_EVIDENCE_REQUIRED'],
   };
@@ -195,7 +192,7 @@ test('D-F 1: four pilots are registered default-off with seven-key fields and fi
     assert.equal(isPilotEffectiveActive(view.pilots, id), false);
   }
   assert.equal(view.pilots.asyncEventWake.envVar, 'DSH_BRIDGE_PILOT_ASYNC_EVENT_WAKE');
-  assert.equal(view.pilots.codexLongWait.envVar, 'DSH_BRIDGE_PILOT_CODEX_LONG_WAIT');
+  assert.equal(view.pilots.codexLongWait, undefined);
   assert.equal(view.pilots.bridgeCapsule.envVar, 'DSH_BRIDGE_PILOT_BRIDGE_CAPSULE');
   assert.equal(
     view.pilots.autoArchiveOldSession.envVar,
@@ -226,7 +223,6 @@ test('D-F 2: presets never contain pilots and preset switches preserve pilot ove
     basePreset: 'economy',
     overrides: {
       'pilots.asyncEventWake': true,
-      'pilots.codexLongWait': false,
       'pilots.bridgeCapsule': true,
       'pilots.autoArchiveOldSession': true,
       'modeBudget.maxRounds': 4,
@@ -321,7 +317,6 @@ test('D-F 3: ENV overrides saved pilots without polluting disk; invalid values f
     basePreset: 'balanced',
     overrides: {
       'pilots.asyncEventWake': true,
-      'pilots.codexLongWait': true,
       'pilots.bridgeCapsule': true,
       'pilots.autoArchiveOldSession': true,
     },
@@ -335,7 +330,6 @@ test('D-F 3: ENV overrides saved pilots without polluting disk; invalid values f
   };
   const verified = {
     asyncEventWake: 'verified',
-    codexLongWait: 'verified',
     bridgeCapsule: 'verified',
     autoArchiveOldSession: 'verified',
   };
@@ -352,11 +346,7 @@ test('D-F 3: ENV overrides saved pilots without polluting disk; invalid values f
   assert.equal(view.pilots.asyncEventWake.effectiveActive, true);
   assert.equal(isPilotEffectiveActive(view, 'pilots.asyncEventWake'), true);
 
-  assert.equal(view.pilots.codexLongWait.effectiveEnabled, false);
-  assert.equal(view.pilots.codexLongWait.source, 'env');
-  assert.equal(view.pilots.codexLongWait.capabilityState, 'unsupported');
-  assert.equal(view.pilots.codexLongWait.reasonCode, 'PRODUCT_NO_CODEX');
-  assert.equal(view.pilots.codexLongWait.effectiveActive, false);
+  assert.equal(Object.hasOwn(view.pilots, 'codexLongWait'), false);
 
   assert.equal(view.pilots.bridgeCapsule.effectiveEnabled, false);
   assert.equal(view.pilots.bridgeCapsule.source, 'env');
@@ -372,8 +362,7 @@ test('D-F 3: ENV overrides saved pilots without polluting disk; invalid values f
   assert.equal(byKey['pilots.asyncEventWake'].savedValue, true);
   assert.equal(byKey['pilots.asyncEventWake'].effectiveValue, true);
   assert.equal(byKey['pilots.asyncEventWake'].source, 'env');
-  assert.equal(byKey['pilots.codexLongWait'].effectiveValue, false);
-  assert.equal(byKey['pilots.codexLongWait'].source, 'env');
+  assert.equal(byKey['pilots.codexLongWait'], undefined);
   assert.equal(byKey['pilots.bridgeCapsule'].effectiveValue, false);
   assert.equal(byKey['pilots.bridgeCapsule'].source, 'env');
   assert.equal(byKey['pilots.autoArchiveOldSession'].source, 'override');
@@ -690,7 +679,7 @@ test('D-F 5: effectiveActive requires enabled + verified + fresh + closed circui
  * 6. product boundaries
  * ------------------------------------------------------------------ */
 
-test('D-F 6: dual defaults fix long-wait as unsupported and defer dual pilots', (t) => {
+test('D-F 6: dual defaults exclude unsupported long-wait and defer dual pilots', (t) => {
   const { env, runtimeDir } = isolate(t);
   const doc = {
     basePreset: 'balanced',
@@ -715,10 +704,7 @@ test('D-F 6: dual defaults fix long-wait as unsupported and defer dual pilots', 
       runtimeDir,
       productScope: scope,
     });
-    assert.equal(deferred.pilots.codexLongWait.capabilityState, 'unsupported');
-    assert.equal(deferred.pilots.codexLongWait.reasonCode, 'PRODUCT_NO_CODEX');
-    assert.equal(deferred.pilots.codexLongWait.effectiveActive, false);
-    assert.equal(deferred.pilots.codexLongWait.enabled, true);
+    assert.equal(deferred.pilots.codexLongWait, undefined);
     for (const id of ['asyncEventWake', 'bridgeCapsule']) {
       assert.equal(deferred.pilots[id].capabilityState, 'unsupported');
       assert.equal(deferred.pilots[id].reasonCode, 'DUAL_REPO_PILOT_DEFERRED');
@@ -733,9 +719,7 @@ test('D-F 6: dual defaults fix long-wait as unsupported and defer dual pilots', 
       productScope: scope,
       capabilityOverrides: verified,
     });
-    assert.equal(lifted.pilots.codexLongWait.capabilityState, 'unsupported');
-    assert.equal(lifted.pilots.codexLongWait.reasonCode, 'PRODUCT_NO_CODEX');
-    assert.equal(lifted.pilots.codexLongWait.effectiveActive, false);
+    assert.equal(lifted.pilots.codexLongWait, undefined);
     assert.equal(lifted.pilots.asyncEventWake.capabilityState, 'verified');
     assert.equal(lifted.pilots.asyncEventWake.effectiveActive, true);
     assert.equal(lifted.pilots.bridgeCapsule.capabilityState, 'verified');
@@ -776,7 +760,7 @@ test('D-F 6: dual defaults fix long-wait as unsupported and defer dual pilots', 
   assert.equal(byEvidence.pilots.asyncEventWake.capabilityState, 'verified');
   assert.equal(byEvidence.pilots.asyncEventWake.effectiveActive, true);
   assert.equal(byEvidence.pilots.bridgeCapsule.capabilityState, 'unsupported');
-  assert.equal(byEvidence.pilots.codexLongWait.capabilityState, 'unsupported');
+  assert.equal(byEvidence.pilots.codexLongWait, undefined);
 
   const triDefault = resolvePilotsState({
     productScope: 'dsh-agy-codex',
@@ -787,7 +771,7 @@ test('D-F 6: dual defaults fix long-wait as unsupported and defer dual pilots', 
     assert.equal(triDefault[id].capabilityState, 'unverified');
     assert.equal(triDefault[id].effectiveActive, false);
   }
-  assert.equal(triDefault.codexLongWait.reasonCode, 'HOST_BUDGET_UNPROVEN');
+  assert.equal(triDefault.codexLongWait, undefined);
   assert.equal(triDefault.asyncEventWake.reasonCode, 'COMPOSER_PROBE_MISSING');
   assert.equal(triDefault.bridgeCapsule.reasonCode, 'CONVERSATION_SERVICE_UNVERIFIED');
 

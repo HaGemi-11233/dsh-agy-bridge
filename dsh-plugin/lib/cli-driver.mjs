@@ -294,7 +294,7 @@ async function withCliModelFallback({ initialModel, initialCliEffort, bin, runAt
       };
     }
 
-    if (!isInvalidModelSelectionError(res.error)) {
+    if (!requestedModel || !isInvalidModelSelectionError(res.error)) {
       return { ...res, requestedModel, modelConfirmed: false };
     }
 
@@ -606,7 +606,7 @@ async function runViaCliOneShot(opts = {}) {
   const prep = prepareWorkspaceAndPrompt({ task, cwd, files, addDirs });
   const pinned = getPinnedModel(conversationId);
   const resolved = selectModelForTask({
-    model,
+    model: opts.inheritModel ? 'inherit' : model,
     effort,
     complexity,
     engine: 'cli',
