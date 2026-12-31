@@ -12,6 +12,9 @@ import {
   formatCliSessionMarkdown,
   getCliSessionDetail,
   listCliSessions,
+  fetchWarmStatusSafe,
+  openPanel,
+  panelEntry,
 } from './lib/cli-sessions.mjs';
 import { startMcpStdioServer } from './lib/mcp-stdio.mjs';
 import { getResidentTools } from './lib/capability-manifest.mjs';
@@ -787,6 +790,7 @@ const TOOLS = [
       properties: {
         query: { type: 'string' },
         limit: { type: 'number' },
+        quick: { type: 'boolean' },
       },
       additionalProperties: false,
     },
@@ -1465,6 +1469,12 @@ export function bridgeToolFailure(error) {
 }
 
 export async function handleToolCall(name, args) {
+  const view = panelEntry(name, args);
+  if (!view) return handleToolCallImpl(name, args);
+  return openPanel(view, signal => handleToolCallImpl(name, args, signal));
+}
+
+async function handleToolCallImpl(name, args, panelSignal) {
     const requested = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
     // `verbose` 是纯客户端开关：它只决定回包要不要稀疏，绝不作为业务字段下发给桥
     // （各路由的 body 都带 additionalProperties 校验，透传会被判成非法字段）。
@@ -2118,7 +2128,7 @@ export async function handleToolCall(name, args) {
         return normalizePromptWait(shape(mergeMcpTiming(res, { startedMonoMs, returnedMonoMs: monoNow() })));
       }
       case 'dsh_settings_panel': {
-        const raw = await callBridge('/bridge/settings', { method: 'GET', timeoutMs: 15_000 });
+        const raw = await callBridge('/bridge/settings', { method: 'GET', timeoutMs: 15_000, signal: panelSignal });
         const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
         const view = source.view && typeof source.view === 'object' && !Array.isArray(source.view) ? source.view : null;
         const pilots =
@@ -2153,7 +2163,7 @@ export async function handleToolCall(name, args) {
           initialView: 'settings',
         };
         return {
-          content: [{ type: 'text', text: JSON.stringify(summary) }],
+          content: [{ type: 'text', text: `Bridge 设置 · 版本 ${revision}` }],
           structuredContent: summary,
         };
       }
@@ -2161,17 +2171,20 @@ export async function handleToolCall(name, args) {
       // 它们的 structuredContent 直接驱动 cli-sessions.html，字段属于界面契约，
       // 不属于「模型回包噪声」。
       case 'dsh_cli_sessions': {
+        const roots = discoverDefaultRoots();
+        const warm = fetchWarmStatusSafe(panelSignal);
+        const warmProvider = () => warm;
         const listRes = await listCliSessions({
           query: args.query,
           limit: args.limit ?? 40,
-          roots: discoverDefaultRoots(),
+          roots, warmProvider,
         });
         const targetCid =
           (typeof args.conversationId === 'string' && args.conversationId.trim()) ||
           listRes.sessions?.[0]?.conversationId ||
           '';
-        const selectedSession = targetCid
-          ? await getCliSessionDetail({ conversationId: targetCid, roots: discoverDefaultRoots() })
+        const selectedSession = targetCid && !panelSignal?.aborted
+          ? await getCliSessionDetail({ conversationId: targetCid, roots, warmProvider })
           : null;
         const summaryLines = [
           `共找到 ${listRes.totalCount} 个 Antigravity CLI 会话（DSH 桥状态: ${
@@ -2191,7 +2204,9 @@ export async function handleToolCall(name, args) {
             totalCount: listRes.totalCount,
             bridgeOnline: listRes.bridgeOnline,
             warmSessionIds: listRes.warmSessionIds,
-            selectedSession: selectedSession?.ok ? selectedSession : null,
+            ...(selectedSession?.ok && panelSignal && JSON.stringify(selectedSession).length > 60_000
+              ? { selectedConversationId: targetCid }
+              : { selectedSession: selectedSession?.ok ? selectedSession : null }),
             modelOptions: CLI_MODEL_OPTIONS,
           },
         };
@@ -2211,6 +2226,7 @@ export async function handleToolCall(name, args) {
         const listRes = await listCliSessions({
           query: args.query,
           limit: args.limit ?? 40,
+          quick: args.quick === true,
           roots: discoverDefaultRoots(),
         });
         return {
