@@ -91,6 +91,7 @@ export function startMcpStdioServer({
           const text = typeof result === 'string' ? result : JSON.stringify(result);
           return ok(id, {
             content: [{ type: 'text', text }],
+            ...(result && typeof result === 'object' ? { structuredContent: result } : {}),
             ...(isError ? { isError: true } : {}),
           });
         }

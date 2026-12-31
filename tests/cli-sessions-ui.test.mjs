@@ -275,11 +275,29 @@ test('dsh-bridge-mcp exposes MCP App resources, entrypoints, app-only tools, and
     const toolMap = new Map(toolsRes.result.tools.map((t) => [t.name, t]));
     const mainTool = toolMap.get('dsh_cli_sessions');
     assert.ok(mainTool, 'dsh_cli_sessions must be listed');
+    assert.equal(mainTool.title, 'Bridge 会话');
     assert.equal(mainTool._meta?.ui?.resourceUri, 'ui://dsh-agy-bridge/cli-sessions.html');
     const entrypoints = mainTool._meta?.['com.google.antigravity/ui']?.entrypoints || [];
     assert.deepEqual(
       entrypoints.map((e) => e.type),
       ['aux_pane', 'global'],
+    );
+    assert.deepEqual(
+      entrypoints.map((e) => e.title),
+      ['Bridge 会话', 'Bridge 会话'],
+    );
+    const settingsTool = toolMap.get('dsh_settings_panel');
+    assert.ok(settingsTool, 'dsh_settings_panel must be listed');
+    assert.equal(settingsTool.title, 'Bridge 设置');
+    assert.equal(settingsTool._meta?.ui?.resourceUri, 'ui://dsh-bridge/settings.html');
+    const settingsEntrypoints = settingsTool._meta?.['com.google.antigravity/ui']?.entrypoints || [];
+    assert.deepEqual(
+      settingsEntrypoints.map((e) => e.type),
+      ['aux_pane', 'global'],
+    );
+    assert.deepEqual(
+      settingsEntrypoints.map((e) => e.title),
+      ['Bridge 设置', 'Bridge 设置'],
     );
     assert.deepEqual(toolMap.get('cli_app_list')?._meta?.ui?.visibility, ['app']);
     assert.deepEqual(toolMap.get('cli_app_get')?._meta?.ui?.visibility, ['app']);
@@ -288,7 +306,12 @@ test('dsh-bridge-mcp exposes MCP App resources, entrypoints, app-only tools, and
     const resList = await client.request('resources/list');
     const appRes = resList.result.resources.find((r) => r.uri === 'ui://dsh-agy-bridge/cli-sessions.html');
     assert.ok(appRes, 'UI resource must be listed');
+    assert.equal(appRes.name, 'Bridge 会话');
     assert.equal(appRes.mimeType, 'text/html;profile=mcp-app');
+    const settingsRes = resList.result.resources.find((r) => r.uri === 'ui://dsh-bridge/settings.html');
+    assert.ok(settingsRes, 'Settings UI resource must be listed');
+    assert.equal(settingsRes.name, 'Bridge 设置');
+    assert.equal(settingsRes.mimeType, 'text/html;profile=mcp-app');
     assert.ok(resList.result.resources.some((r) => r.uri === `cli-session://${cid}`));
 
     const htmlRead = await client.request('resources/read', { uri: 'ui://dsh-agy-bridge/cli-sessions.html' });
@@ -297,6 +320,17 @@ test('dsh-bridge-mcp exposes MCP App resources, entrypoints, app-only tools, and
     assert.ok(htmlContent.text.length > 5000 && htmlContent.text.length < 10 * 1024 * 1024);
     assert.match(htmlContent.text, /updateModelContext/);
     assert.doesNotMatch(htmlContent.text, /<script[^>]+src=["']https?:\/\//i);
+
+    const settingsRead = await client.request('resources/read', { uri: 'ui://dsh-bridge/settings.html' });
+    const settingsContent = settingsRead.result.contents[0];
+    const settingsMarker = '<script>window.__DSH_INITIAL_VIEW__="settings";</script>';
+    assert.equal(settingsContent.uri, 'ui://dsh-bridge/settings.html');
+    assert.equal(settingsContent.mimeType, 'text/html;profile=mcp-app');
+    assert.ok(settingsContent.text.includes(settingsMarker), 'settings resource must inject the initial view marker');
+    const settingsHeadClose = /<\/head>/i.exec(settingsContent.text);
+    assert.ok(settingsHeadClose, 'settings HTML must keep a closing head tag');
+    assert.ok(settingsContent.text.indexOf(settingsMarker) < settingsHeadClose.index);
+    assert.equal(settingsContent.text.replace(settingsMarker, ''), htmlContent.text);
 
     const mdRead = await client.request('resources/read', { uri: `cli-session://${cid}` });
     assert.equal(mdRead.result.contents[0].mimeType, 'text/markdown');

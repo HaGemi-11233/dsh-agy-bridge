@@ -8,8 +8,9 @@
  *   1. the dual package's `scripts.test` includes every Batch A/B/C/D test;
  *   2. the compiled cli-sessions.html carries Batch C/D markers, is identical
  *      across both repos and contains zero `codex_` residue;
- *   3. the dual 24-tool catalogue includes the four Batch C/D tools, locks
- *      them as exec/stateful/non-auto-allow and mirrors the thin AGY copy;
+ *   3. the dual 25-tool catalogue includes the four Batch C/D tools and the
+ *      Bridge settings panel, locks Batch C/D as exec/stateful/non-auto-allow
+ *      and mirrors the thin AGY copy;
  *   4. Batch C/D capability flags are explicitly declared and mirrored;
  *   5. the source repo's bridge-sync manifest still passes against this repo.
  */
@@ -131,9 +132,9 @@ test('cli-sessions.html Batch C/D 实装产物双仓一致且零 codex_', () => 
   }
 });
 
-test('双端工具目录 24 工具：Batch C/D 工具锁定为 exec 且不自动放行', () => {
+test('双端工具目录 25 工具：Batch C/D 工具锁定为 exec 且不自动放行', () => {
   const names = catalog.listAllToolNames();
-  assert.equal(names.length, 24, 'dual catalog must keep 24 tools');
+  assert.equal(names.length, 25, 'dual catalog must keep 25 tools');
   assert.deepEqual(thinCatalog.listAllToolNames(), names);
 
   const coreBytes = fs.readFileSync(path.join(ROOT, 'dsh-plugin', 'lib', 'tool-catalog.mjs'));

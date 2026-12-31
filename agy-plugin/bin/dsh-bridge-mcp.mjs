@@ -27,6 +27,7 @@ import { randomUUID } from 'node:crypto';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const APP_URI = 'ui://dsh-agy-bridge/cli-sessions.html';
+const SETTINGS_APP_URI = 'ui://dsh-bridge/settings.html';
 /** Last conversation archived by track A: makes `undo` a true one-click restore. */
 let lastArchivedTrackAConversationId = '';
 const DEFAULT_APP_HTML_PATH = resolve(__dirname, '..', 'ui', 'cli-sessions.html');
@@ -47,6 +48,16 @@ const CLI_MODEL_OPTIONS =
 function readAppHtml() {
   const target = process.env.DSH_CLI_APP_HTML || DEFAULT_APP_HTML_PATH;
   return readFileSync(target, 'utf8');
+}
+
+/** Bridge 设置入口：同一份 HTML 在 `</head>` 前注入初始视图标记。 */
+function readSettingsAppHtml() {
+  const html = readAppHtml();
+  const marker = '<script>window.__DSH_INITIAL_VIEW__="settings";</script>';
+  if (html.includes(marker)) return html;
+  const headClose = /<\/head>/i.exec(html);
+  if (!headClose) return `${marker}${html}`;
+  return `${html.slice(0, headClose.index)}${marker}${html.slice(headClose.index)}`;
 }
 
 // ── P0-A：MCP 层跨层排队探针 ────────────────────────────────────────────────
@@ -644,7 +655,7 @@ const TOOLS = [
   },
   {
     name: 'dsh_cli_sessions',
-    title: 'CLI 会话 (DSH)',
+    title: 'Bridge 会话',
     description:
       'Open the Antigravity CLI Sessions viewer & @[Quote] panel to browse ~/.gemini/antigravity-cli conversations, inspect trajectories, quote into desktop chat, or continue CLI sessions.',
     inputSchema: {
@@ -660,8 +671,28 @@ const TOOLS = [
       ui: { resourceUri: APP_URI },
       'com.google.antigravity/ui': {
         entrypoints: [
-          { type: 'aux_pane', title: 'CLI 会话 (DSH)' },
-          { type: 'global', title: 'CLI 会话 (DSH)' },
+          { type: 'aux_pane', title: 'Bridge 会话' },
+          { type: 'global', title: 'Bridge 会话' },
+        ],
+      },
+    },
+  },
+  {
+    name: 'dsh_settings_panel',
+    title: 'Bridge 设置',
+    description:
+      'Open the Bridge Settings panel: unified shared settings, preset switching, and gray-release pilot switches.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { resourceUri: SETTINGS_APP_URI },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: 'Bridge 设置' },
+          { type: 'global', title: 'Bridge 设置' },
         ],
       },
     },
@@ -1079,8 +1110,15 @@ if (isMainModule()) startMcpStdioServer({
     const base = [
       {
         uri: APP_URI,
-        name: 'CLI 会话 (DSH)',
+        name: 'Bridge 会话',
         description: 'Antigravity CLI 会话浏览器与 @[Quote] 引用面板',
+        mimeType: 'text/html;profile=mcp-app',
+        _meta: { ui: { prefersBorder: false } },
+      },
+      {
+        uri: SETTINGS_APP_URI,
+        name: 'Bridge 设置',
+        description: 'Bridge 统一设置面板：共享设置、预设切换与灰度开关',
         mimeType: 'text/html;profile=mcp-app',
         _meta: { ui: { prefersBorder: false } },
       },
@@ -1109,6 +1147,18 @@ if (isMainModule()) startMcpStdioServer({
             uri: APP_URI,
             mimeType: 'text/html;profile=mcp-app',
             text: html,
+            _meta: { ui: { prefersBorder: false } },
+          },
+        ],
+      };
+    }
+    if (uri === SETTINGS_APP_URI) {
+      return {
+        contents: [
+          {
+            uri: SETTINGS_APP_URI,
+            mimeType: 'text/html;profile=mcp-app',
+            text: readSettingsAppHtml(),
             _meta: { ui: { prefersBorder: false } },
           },
         ],
@@ -1789,8 +1839,19 @@ export async function handleToolCall(name, args) {
         // 此处与 mcp-stdio 的兜底 JSON.stringify 都不做字段白名单，禁止在这里挑字段重排。
         return shape(mergeMcpTiming(res, { startedMonoMs, returnedMonoMs: monoNow() }));
       }
-      // UI 面板类工具（dsh_cli_sessions / cli_app_*）刻意不裁剪：它们的 structuredContent
-      // 直接驱动 cli-sessions.html，字段属于界面契约，不属于「模型回包噪声」。
+      case 'dsh_settings_panel': {
+        const payloadOut = shape(
+          await callBridge('/bridge/settings', { method: 'GET', timeoutMs: 15_000 }),
+        );
+        const summary = { ...payloadOut, initialView: 'settings' };
+        return {
+          content: [{ type: 'text', text: JSON.stringify(summary) }],
+          structuredContent: summary,
+        };
+      }
+      // UI 面板类工具（dsh_cli_sessions / cli_app_* / dsh_settings_panel）刻意不裁剪：
+      // 它们的 structuredContent 直接驱动 cli-sessions.html，字段属于界面契约，
+      // 不属于「模型回包噪声」。
       case 'dsh_cli_sessions': {
         const listRes = await listCliSessions({
           query: args.query,

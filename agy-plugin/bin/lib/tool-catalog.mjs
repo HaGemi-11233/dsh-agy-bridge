@@ -81,6 +81,7 @@ const RAW_TOOLS = [
   ['dsh_handoff_draft', 'session', 'exec', 'stateful', [false, false, false, false], false],
   ['dsh_pilots', 'status', 'exec', 'stateful', [false, false, false, false], false],
   ['dsh_cli_sessions', 'read', 'read', 'none', [true, false, true, false], true],
+  ['dsh_settings_panel', 'read', 'read', 'none', [true, false, true, false], true],
   ['cli_app_usage', 'status', 'read', 'none', [true, false, true, false], true],
   ['cli_app_stats', 'status', 'read', 'none', [true, false, true, false], true],
   ['cli_app_list', 'read', 'read', 'none', [true, false, true, false], true],

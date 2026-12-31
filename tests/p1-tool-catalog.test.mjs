@@ -2,8 +2,9 @@
  * P1-0: 双端工具目录契约测试。
  *
  * 验证：
- *   - 双端 MCP 全部 24 个工具名均在册，且包含 dsh_exec_status 与 Batch C/D
- *     工具 dsh_settings / dsh_session_manage / dsh_handoff_draft / dsh_pilots；
+ *   - 双端 MCP 全部 25 个工具名均在册，且包含 dsh_exec_status、Batch C/D
+ *     工具 dsh_settings / dsh_session_manage / dsh_handoff_draft / dsh_pilots
+ *     与 Bridge 设置面板 dsh_settings_panel；
  *   - 11 类副作用分级与 5 级副作用取值完整合法；
  *   - dsh_exec 不在 auto-allow，dsh_exec_status 为只读 auto-allow；
  *   - 无双端之外的对端专属工具、字段或字符串残留；
@@ -40,9 +41,9 @@ function extractToolNames(filePath) {
   return [...block.matchAll(/\bname:\s*'([a-z][a-z0-9_]*)'/g)].map((match) => match[1]);
 }
 
-test('双端 MCP 全部 24 个工具名均在册，且包含 Batch C/D 工具', () => {
+test('双端 MCP 全部 25 个工具名均在册，且包含 Batch C/D 工具', () => {
   const discovered = extractToolNames(DUAL_MCP);
-  assert.equal(discovered.length, 24, 'dual MCP should expose 24 tools (including dsh_exec_status and Batch C/D)');
+  assert.equal(discovered.length, 25, 'dual MCP should expose 25 tools (including dsh_exec_status, Batch C/D and dsh_settings_panel)');
   assert.equal(new Set(discovered).size, discovered.length);
 
   const catalogNames = catalog.listAllToolNames();
@@ -56,11 +57,12 @@ test('双端 MCP 全部 24 个工具名均在册，且包含 Batch C/D 工具', 
     'dsh_session_manage',
     'dsh_handoff_draft',
     'dsh_pilots',
+    'dsh_settings_panel',
   ]) {
     assert.ok(discovered.includes(name), `${name} must be exposed by the dual MCP`);
     assert.ok(catalogNames.includes(name), `${name} must be in the dual tool catalog`);
   }
-  assert.equal(catalogNames.length, 24, 'dual projection should keep 24 tools');
+  assert.equal(catalogNames.length, 25, 'dual projection should keep 25 tools');
 });
 
 test('11 类分级与字段投影合法：无对端专属工具/字段', () => {
@@ -69,7 +71,7 @@ test('11 类分级与字段投影合法：无对端专属工具/字段', () => {
   assert.ok(Object.isFrozen(catalog.TOOL_CATEGORIES));
 
   const specs = catalog.TOOL_CATALOG;
-  assert.equal(specs.length, 24);
+  assert.equal(specs.length, 25);
   const expectedKeys = ['agyAutoAllow', 'annotations', 'category', 'name', 'scope', 'sideEffect'];
   const annotationKeys = ['destructiveHint', 'idempotentHint', 'openWorldHint', 'readOnlyHint'];
   const forbiddenField = PEER_WORD + 'AutoAllow';
