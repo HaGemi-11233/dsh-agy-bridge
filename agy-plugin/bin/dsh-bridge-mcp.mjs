@@ -484,7 +484,7 @@ const TOOLS = [
         scope: {
           type: 'string',
           enum: ['current', 'allowed', 'all'],
-          description: 'Workspace visibility scope (default allowed when no currentWorkspace is given).',
+          description: 'Defaults to the current workspace. Select allowed to include other authorized workspaces.',
         },
         currentWorkspace: { type: 'string', description: 'Workspace to scope the query to.' },
         callerRoots: { type: 'array', items: { type: 'string' }, description: 'Narrow (never widen) the caller view.' },
@@ -1150,7 +1150,7 @@ function isMainModule() {
 
 if (isMainModule()) startMcpStdioServer({
   name: 'dsh-agy-bridge-mcp',
-  version: '0.2.0',
+  version: JSON.parse(readFileSync(resolve(__dirname, '../plugin.json'), 'utf8')).version,
   tools: ACTIVE_MCP_TOOLS,
   resourceTemplates: [
     {
@@ -2257,6 +2257,11 @@ export async function handleToolCall(name, args) {
         const action = payload.action === 'search' || payload.action === 'status' ? payload.action : 'list';
         const body = { ...payload };
         delete body.action;
+        if (action !== 'status') {
+          if ((!body.scope || body.scope === 'current') && !body.currentWorkspace?.trim()) {
+            body.currentWorkspace = process.cwd();
+          }
+        }
         if (action === 'search') {
           const query = typeof body.query === 'string' ? body.query.trim() : '';
           // fail-closed 在本地：缺 query 的空搜索既无意义又会让服务端白扫全库。

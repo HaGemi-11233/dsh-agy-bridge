@@ -251,6 +251,67 @@ test('t25-3 已有 bundles 数组时追加到 bundles；mount 模式写 plugins.
   assert.equal(JSON.parse(readFileSync(pluginsFile, 'utf8')).entries.length, 1, '重复 mount 必须幂等');
 });
 
+test('install preflights link, copy and mount conflicts without modifying either product', () => {
+  for (const kind of ['link', 'copy', 'mount']) {
+    const box = makeSandbox();
+    const profile = join(addProfile(box, 'desktop', { dependencies: {} }), 'package.json');
+    const before = readFileSync(profile);
+    const link = linkPathFor(box, 'desktop');
+    const config = join(box.agyHome, 'config', 'config.json');
+    writeFileSync(config, '{}');
+    const target = join(box.agyHome, 'config', 'plugins', 'dsh-agy-bridge');
+    if (kind === 'link') mkdirSync(link, { recursive: true });
+    if (kind === 'copy') mkdirSync(join(target, 'bin', 'dsh-bridge-mcp.mjs'), { recursive: true });
+    if (kind === 'mount') writeFileSync(join(box.agyHome, 'config', 'plugins.json'), 'invalid');
+    for (const flags of [['--dry-run'], []]) {
+      const out = runScript(box, 'install.mjs', [kind === 'mount' ? '--agy-mode=mount' : '--agy-mode=copy', ...flags]);
+      assert.equal(out.status, 1, out.out);
+      assert.doesNotMatch(out.out, /生效动作|重启 DeepSeek/);
+      assert.deepEqual(readFileSync(profile), before);
+      assert.equal(backupFiles(box, 'desktop').length, 0);
+      assert.equal(readFileSync(config, 'utf8'), '{}');
+      assert.equal(existsSync(join(target, 'hooks.json')), false);
+      assert.equal(existsSync(link), kind === 'link');
+    }
+  }
+});
+
+test('a late AGY copy error restores profile, link, permissions and prior client files', () => {
+  const box = makeSandbox();
+  const profile = join(addProfile(box, 'desktop', { dependencies: {} }), 'package.json');
+  const original = readFileSync(profile);
+  const link = linkPathFor(box, 'desktop');
+  const old = join(box.root, 'prior-plugin');
+  mkdirSync(old);
+  assert.equal(ensureDirLink({ linkPath: link, targetPath: old }).status, 'created');
+  const config = join(box.agyHome, 'config', 'config.json');
+  writeFileSync(config, '{}');
+  const target = join(box.agyHome, 'config', 'plugins', 'dsh-agy-bridge');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(join(target, 'hooks.json'), 'prior hooks');
+  writeFileSync(join(target, 'keep'), 'unrelated');
+  const fault = join(box.root, 'fail-copy.cjs');
+  writeFileSync(fault, `
+    const fs = require('node:fs');
+    const copy = fs.copyFileSync;
+    fs.copyFileSync = function(source, dest, ...args) {
+      if (require('node:path').basename(dest) === 'plugin.json') throw new Error('simulated copy failure');
+      return copy(source, dest, ...args);
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const out = runScript(box, 'install.mjs', ['--agy-mode=copy'], { NODE_OPTIONS: '--require="' + toPosix(fault) + '"' });
+  assert.equal(out.status, 1, out.out);
+  assert.match(out.out, /simulated copy failure/);
+  assert.doesNotMatch(out.out, /回滚失败|生效动作|重启 DeepSeek/);
+  assert.deepEqual(readFileSync(profile), original);
+  assert.equal(realpathSync(link), realpathSync(old));
+  assert.equal(readFileSync(config, 'utf8'), '{}');
+  assert.equal(existsSync(join(box.agyHome, 'dsh-agy-bridge', 'permissions-ledger.json')), false);
+  assert.deepEqual(readdirSync(target).sort(), ['hooks.json', 'keep']);
+  assert.equal(readFileSync(join(target, 'hooks.json'), 'utf8'), 'prior hooks');
+});
+
 test('t25-4 --dry-run 零落盘', () => {
   const sandbox = makeSandbox();
   const profileDir = addProfile(sandbox, 'desktop', { name: 'p', private: true, dependencies: {} });

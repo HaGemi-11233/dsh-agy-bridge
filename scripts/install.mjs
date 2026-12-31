@@ -14,7 +14,10 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import {
+  existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync,
+  rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -32,7 +35,6 @@ import {
   describeProfileFailure,
   dshHome,
   ensureDirLink,
-  indentBlock,
   lstatOrNull,
   nodeMajor,
   pathKey,
@@ -40,13 +42,13 @@ import {
   readJsonSafe,
   removeDirLink,
   resolveProfile,
-  runNodeScript,
   sameContent,
   syncGlobalPermissions,
   toPosix,
   validateUiArtifact,
   writeJsonVerified,
 } from './lib/bridge-install.mjs';
+import { syncInstalledAgyPlugin } from './sync-installed-agy-plugin.mjs';
 
 const HELP = `用法:
   node scripts/install.mjs [选项]
@@ -360,7 +362,7 @@ function reportLinkResult(link) {
 }
 
 /** mount 模式：把仓库路径写进 <agyHome>/config/plugins.json 的 entries（幂等）。 */
-function installMount({ dryRun }) {
+function installMount({ dryRun, beforeWrite }) {
   const pluginsFile = join(agyHome(), 'config', 'plugins.json');
   let data = { entries: [] };
   if (existsSync(pluginsFile)) {
@@ -408,6 +410,7 @@ function installMount({ dryRun }) {
     return true;
   }
   try {
+    beforeWrite?.(pluginsFile);
     mkdirSync(dirname(pluginsFile), { recursive: true });
     const backup = writeJsonVerified(pluginsFile, data);
     console.log(`  ✓ ${change}`);
@@ -564,8 +567,6 @@ function install(opts) {
   if (agy.ok) console.log(`\n✓ [0/4] agy CLI ${agy.version}`);
   else console.log(`\n⚠ [0/4] 未检测到可用的 agy CLI（${agy.detail}）；AGY 侧插件暂时无法运行，但文件写入照常继续。`);
 
-  let exitCode = 0;
-
   console.log(`\n[1/4] 注册 DSH profile：${toPosix(profile.packageFile)}`);
   const pkgRead = readJsonSafe(profile.packageFile);
   if (!pkgRead.ok) {
@@ -579,51 +580,91 @@ function install(opts) {
     console.error(`✗ ${err.message}`);
     return 2;
   }
-  if (changes.length === 0) {
-    console.log('  = 依赖与 bundle 均已注册，无需改动');
-  } else if (opts.dryRun) {
-    printChanges(changes, { dryRun: true, prefix: '  ' });
-  } else {
-    try {
+  const linkPath = linkPathFor(profile.dir);
+  const linkPlan = ensureDirLink({ linkPath, targetPath: PLUGIN_SOURCE, dryRun: true });
+  if (!reportLinkResult(linkPlan)) return 1;
+  const permissions = syncGlobalPermissions({
+    agyHome: agyHome(), dryRun: true, skipPermissions: opts.skipPermissions, revertPermissions: opts.revertPermissions,
+  });
+  if (!permissions.ok) {
+    console.error(`✗ 权限预检失败：${permissions.error || permissions.code}`);
+    return 1;
+  }
+  const installClient = (dryRun, beforeWrite) => opts.agyMode === 'copy'
+    ? syncInstalledAgyPlugin({ dryRun, install: true, checkOnly: dryRun && !opts.dryRun, beforeWrite }) === 0
+    : installMount({ dryRun, beforeWrite });
+
+  const undo = [];
+  const createdDirs = new Set();
+  function trackParents(file) {
+    for (let dir = dirname(file); !existsSync(dir) && dir !== dirname(dir); dir = dirname(dir)) createdDirs.add(dir);
+  }
+  // Only restore paths selected for this installation. Never replace a plugin directory wholesale.
+  function rememberFile(file) {
+    const prior = existsSync(file) ? readFileSync(file) : null;
+    if (prior === null) trackParents(file);
+    undo.push(() => {
+      if (prior === null) {
+        if (lstatOrNull(file)?.isFile()) unlinkSync(file);
+      } else if (!existsSync(file) || !prior.equals(readFileSync(file))) {
+        writeFileSync(file, prior);
+      }
+    });
+  }
+  try {
+    if (!installClient(true)) return 1;
+    if (opts.dryRun) {
+      printChanges(changes, { dryRun: true, prefix: '  ' });
+      console.log(`  权限配置${permissions.changed ? '需要更新' : '无需改动'}，预检未写入文件。`);
+      return 0;
+    }
+    if (changes.length) {
+      rememberFile(profile.packageFile);
       const backup = writeJsonVerified(profile.packageFile, pkgRead.value);
       printChanges(changes, { prefix: '  ' });
       if (backup) console.log(`  ↳ 已备份：${backup}`);
-    } catch (err) {
-      console.error(`  ✗ 写入 ${profile.packageFile} 失败：${err.message}`);
-      return 1;
     }
-  }
-
-  console.log(`\n[2/4] 创建免联网链接（node_modules/${DEP_NAME}）`);
-  if (!reportLinkResult(ensureDirLink({ linkPath: linkPathFor(profile.dir), targetPath: PLUGIN_SOURCE, dryRun: opts.dryRun }))) {
-    exitCode = 1;
-  }
-
-  if (!runPermissionsStep(opts)) exitCode = 1;
-
-  console.log(`\n[4/4] 安装 AGY 插件（${opts.agyMode} 模式）`);
-  if (opts.agyMode === 'copy') {
-    const res = runNodeScript(join(REPO_ROOT, 'scripts', 'sync-installed-agy-plugin.mjs'), [
-      '--install',
-      ...(opts.dryRun ? ['--dry-run'] : []),
-    ]);
-    if (res.stdout.trim()) console.log(indentBlock(res.stdout));
-    if (res.stderr.trim()) console.error(indentBlock(res.stderr));
-    if (!res.ok) {
-      console.error(`  ✗ AGY 插件同步失败（退出码 ${res.status === null ? 'spawn-error' : res.status}）`);
-      exitCode = 1;
+    console.log(`\n[2/4] 创建免联网链接（node_modules/${DEP_NAME}）`);
+    if (linkPlan.status !== 'unchanged') {
+      const prior = linkPlan.status === 'would-replace' ? readlinkSync(linkPath) : null;
+      trackParents(linkPath);
+      undo.push(() => {
+        if (lstatOrNull(linkPath)) {
+          if (prior && readlinkSync(linkPath) === prior) return;
+          if (pathKey(realpathSync(linkPath)) !== pathKey(realpathSync(PLUGIN_SOURCE))) throw new Error('链接已被外部修改');
+          if (removeDirLink(linkPath).status !== 'removed') throw new Error('未能恢复插件链接');
+        }
+        if (prior) symlinkSync(prior, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+      });
+      if (!reportLinkResult(ensureDirLink({ linkPath, targetPath: PLUGIN_SOURCE }))) throw new Error('链接安装失败');
     }
-  } else if (!installMount({ dryRun: opts.dryRun })) {
-    exitCode = 1;
+    if (!opts.skipPermissions) {
+      for (const file of permissions.files || []) {
+        if (file.changed || file.status === 'would-change') rememberFile(file.file);
+      }
+      if (permissions.ledgerFile) rememberFile(permissions.ledgerFile);
+    }
+    if (!runPermissionsStep(opts)) throw new Error('权限同步失败');
+    console.log(`\n[4/4] 安装 AGY 插件（${opts.agyMode} 模式）`);
+    if (!installClient(false, rememberFile)) throw new Error('AGY 插件同步失败');
+  } catch (error) {
+    console.error(`✗ 安装失败，正在回滚本次改动：${error.message}`);
+    for (const restore of undo.reverse()) {
+      try { restore(); } catch (failure) { console.error(`✗ 回滚失败：${failure.message}`); }
+    }
+    for (const dir of [...createdDirs].sort((a, b) => b.length - a.length)) {
+      try { rmdirSync(dir); } catch (failure) {
+        if (!['ENOENT', 'ENOTEMPTY'].includes(failure.code)) console.error(`✗ 清理空目录失败：${failure.message}`);
+      }
+    }
+    return 1;
   }
-
-  console.log(`\n[install] ${exitCode === 0 ? '完成' : '部分步骤失败（见上方 ✗）'}`);
+  console.log('\n[install] 完成');
   console.log('  生效动作：');
   console.log('    1) 重启 DeepSeek Harness（桌面端退出后重新打开）');
   console.log('    2) 重载 Antigravity 窗口 / 新开一轮对话，让插件与 hooks 重新加载');
-  console.log('    3) node scripts/doctor.mjs    # 5 项自检');
-  if (opts.dryRun) console.log('  （本次为 dry-run，以上文件均未真正写入）');
-  return exitCode;
+  console.log('    3) node scripts/doctor.mjs');
+  return 0;
 }
 
 function uninstall(opts) {

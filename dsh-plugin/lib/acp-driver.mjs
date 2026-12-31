@@ -562,7 +562,20 @@ export class AcpClient {
     };
     const existing = key ? this.sessions.get(key) : null;
     if (existing) {
-      if (existing.running) {
+      if (existing.draining) {
+        // ACP updates carry only a sessionId. Do not start a new prompt before the old RPC ends.
+        let timer;
+        try {
+          await Promise.race([
+            existing.draining,
+            new Promise((resolve) => { timer = setTimeout(resolve, CANCEL_ACK_GRACE_MS); }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+        if (this.sessions.get(key) !== existing) throw rpcError('ACP session closed during cancellation');
+      }
+      if (existing.running || existing.draining) {
         throw rpcError(`ACP session ${existing.sessionId} is busy`, 'ACP_RPC_ERROR');
       }
       if (cwd) existing.cwd = cwd;
@@ -799,6 +812,7 @@ export class AcpClient {
       });
     }
 
+    if (signal?.aborted) return this.#failure('CANCELLED', 'cancelled before session setup', { startedAt, conversationId, model });
     let session;
     try {
       session = await this.#acquireSession({
@@ -843,6 +857,10 @@ export class AcpClient {
       /* ignore */
     }
 
+    if (signal?.aborted) return this.#failure('CANCELLED', 'cancelled before prompt', { startedAt, conversationId, model });
+    if (session.running || session.draining) {
+      return this.#failure('ACP_RPC_ERROR', 'ACP session is busy', { startedAt, conversationId, model });
+    }
     return await this.#promptTurn({
       session,
       promptText,
@@ -953,11 +971,8 @@ export class AcpClient {
           clearTimeout(session.cancelTimer);
           session.cancelTimer = null;
         }
-        // 本地收口时清掉可能永不返回的 prompt RPC，避免 pending 泄漏。
-        if (session.promptRequestId) {
-          this.pending.delete(session.promptRequestId);
-          session.promptRequestId = 0;
-        }
+        // Early local settlement must not make this session reusable until the agent acknowledges.
+        session.promptRequest = null;
         if (session.cancelTurn) session.cancelTurn = null;
         if (signal && abortHandler) {
           try {
@@ -986,7 +1001,7 @@ export class AcpClient {
         signal.addEventListener('abort', abortHandler, { once: true });
       }
 
-      this.#request(
+      session.promptRequest = this.#request(
         'session/prompt',
         { sessionId: session.sessionId, prompt: [{ type: 'text', text: promptText }] },
         {
@@ -995,7 +1010,8 @@ export class AcpClient {
             session.promptRequestId = id;
           },
         },
-      ).then(
+      );
+      session.promptRequest.then(
         (result) => {
           if (turn.done) return;
           if (turn.timedOut) {
@@ -1061,8 +1077,11 @@ export class AcpClient {
   }
 
   #sendCancel(session) {
-    this.#notify('session/cancel', { sessionId: session.sessionId });
-    session.running = false;
+    if (session.promptRequest && !session.draining) {
+      const done = () => { session.draining = null; };
+      session.draining = session.promptRequest.then(done, done);
+    }
+    return this.#notify('session/cancel', { sessionId: session.sessionId });
   }
 
   #failure(code, error, { startedAt = Date.now(), conversationId = '', model = '', extra } = {}) {
@@ -1103,10 +1122,8 @@ export class AcpClient {
         error: `unknown ACP session: ${key}`,
       };
     }
-    const written = this.#notify('session/cancel', { sessionId: session.sessionId });
-    session.running = false;
-    // 竞态兜底：AGY 在模型启动窗口内可能吞掉 cancel 且不回 session/prompt 结果；
-    // 宽限期内没有正常收口就本地结算为 CANCELLED（并清掉挂起 RPC），避免无限挂起。
+    const written = this.#sendCancel(session);
+    // Bound the caller's wait even if the agent never acknowledges session/cancel.
     if (session.turn && typeof session.cancelTurn === 'function') {
       if (session.cancelTimer) clearTimeout(session.cancelTimer);
       session.cancelTimer = setTimeout(() => {
@@ -1133,6 +1150,7 @@ export class AcpClient {
       return { ok: false, engine: 'acp', conversationId: key, error: `unknown ACP session: ${key}` };
     }
     this.sessions.delete(key);
+    if (session.draining && !session.running) this.pending.delete(session.promptRequestId);
     if (!this.child) {
       return {
         ok: false,

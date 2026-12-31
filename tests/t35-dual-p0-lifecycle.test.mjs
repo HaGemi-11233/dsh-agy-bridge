@@ -675,7 +675,10 @@ test('cold dialogue reads consult only the host registry and keep every session 
     assert.equal((await quote('one')).status, 200);
     assert.equal((await quote('multi', { allowedWorkspaces: [trusted, second] })).status, 403);
     assert.equal((await quote('one', { allowedWorkspaces: [second] })).status, 403);
-    assert.equal((await quote('one', { callerSessionId: 'no-intent-grant' })).status, 403);
+    const blocked = await quote('one', { callerSessionId: 'no-intent-grant' });
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.json.code, 'USER_INTENT_GRANT_REQUIRED');
+    assert.match(blocked.json.hint, /用户.*完整 sessionId/);
     mode = 'list';
     assert.equal((await lookup('list', trusted)).denied, false);
     assert.equal((await quote('one')).status, 200);
@@ -981,7 +984,7 @@ function makeAgyStub() {
 }
 
 /** 注册 dsh 工具表；store 用最小桩，避免碰真实磁盘上的桥存储。 */
-function registerTools({ sandbox, runAgy, jobRuntime }) {
+function registerTools({ sandbox, runAgy, jobRuntime, retryBackoffMs = 0 }) {
   const tools = new Map();
   const ctx = {
     tools: {
@@ -1018,7 +1021,7 @@ function registerTools({ sandbox, runAgy, jobRuntime }) {
     serverInfo: () => ({ host: '127.0.0.1', port: 1, discoveryFile: 'mock' }),
     config: {
       routerLlm: false,
-      retryBackoffMs: 0,
+      retryBackoffMs,
       outputDir: path.join(sandbox, 'out'),
     },
     deps: { runAgy, jobRuntime },
@@ -1026,6 +1029,84 @@ function registerTools({ sandbox, runAgy, jobRuntime }) {
   const exec = { agent: { session: { id: 'sess-t35', cwd: sandbox } } };
   return { tools, store, dispose, exec };
 }
+
+test('agy_run propagates driver errors and rejects changed inputs on retry', async (t) => {
+  const sandbox = tempSandbox('async-failure');
+  const jobRuntime = createJobRuntime({ jobsRoot: path.join(sandbox, 'jobs') });
+  runtimes.push(jobRuntime);
+  let calls = 0;
+  const { tools, dispose, exec } = registerTools({
+    sandbox, jobRuntime, runAgy: async () => {
+      calls++;
+      return { ok: false, engine: 'mock', code: 'DRIVER_REJECTED', error: 'rejected' };
+    },
+  });
+  t.after(dispose);
+  const args = { async: true, cwd: sandbox, requestId: 'same', task: 'try', conversationId: 'initial' };
+  const run = async (extra) => (await tools.get('agy_run').execute({ ...args, ...extra }, exec)).data;
+  const first = await run();
+  const result = await jobRuntime.waitJob(first.jobId, { timeoutMs: 2000 });
+  assert.equal(result.taskStatus, 'failed');
+  assert.equal(result.error.code, 'DRIVER_REJECTED');
+  assert.match(fs.readFileSync(result.resultPath, 'utf8'), /DRIVER_REJECTED/);
+  assert.equal((await run()).jobId, first.jobId);
+  for (const extra of [{ conversationId: 'other' }, { files: ['other'] }, { model: 'other' }]) {
+    assert.equal((await run(extra)).code, 'IDEMPOTENCY_CONFLICT');
+  }
+  assert.equal(calls, 1);
+});
+
+test('agy_run uses the calling session workspace for execution, receipts and replay', async (t) => {
+  const sandbox = tempSandbox('async-caller');
+  const jobRuntime = createJobRuntime({ jobsRoot: path.join(sandbox, 'jobs') });
+  runtimes.push(jobRuntime);
+  const calls = [];
+  const { tools, dispose, exec } = registerTools({
+    sandbox, jobRuntime, runAgy: async ({ cwd }) => {
+      calls.push(cwd);
+      return { ok: true, engine: 'mock', code: 'OK', text: 'done' };
+    },
+  });
+  t.after(dispose);
+  const run = async (extra) => (await tools.get('agy_run').execute({
+    task: 'same task', async: true, requestId: 'implicit-workspace', ...extra,
+  }, exec)).data;
+  const first = await run();
+  const result = await jobRuntime.waitJob(first.jobId, { timeoutMs: 2000 });
+  assert.equal(result.taskStatus, 'completed');
+  assert.equal(result.job.workspaceRoot, sandbox);
+  assert.deepEqual(calls, [sandbox]);
+  exec.agent.session.cwd = path.join(sandbox, 'other');
+  assert.equal((await run()).code, 'IDEMPOTENCY_CONFLICT');
+  assert.equal((await run({ cwd: sandbox })).jobId, first.jobId);
+  assert.equal(calls.length, 1);
+});
+
+test('agy_cancel during retry backoff prevents another driver call', async (t) => {
+  const sandbox = tempSandbox('async-backoff');
+  const killed = [];
+  const jobRuntime = createJobRuntime({ jobsRoot: path.join(sandbox, 'jobs'), killPid: (pid) => killed.push(pid) });
+  runtimes.push(jobRuntime);
+  const calls = [];
+  const { tools, dispose, exec } = registerTools({
+    sandbox, jobRuntime, retryBackoffMs: 100, runAgy: async (opts) => {
+      calls.push(opts);
+      opts.registerPid(12345);
+      return { ok: false, engine: 'mock', code: 'UPSTREAM_ERROR', error: 'transient' };
+    },
+  });
+  t.after(dispose);
+  const { data } = await tools.get('agy_run').execute({ async: true, cwd: sandbox, task: 'retry' }, exec);
+  await new Promise(setImmediate);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].signal.aborted, false);
+  await tools.get('agy_cancel').execute({ jobId: data.jobId }, exec);
+  assert.equal(calls[0].signal.aborted, true);
+  assert.deepEqual(killed, [12345]);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(calls.length, 1);
+  assert.equal(jobRuntime.getJob(data.jobId).status, 'cancelled');
+});
 
 test('agy_run(async): 立即回 jobId、requestId 幂等复用、短 wait 不取消、status/wait/cancel 全链路', async () => {
   const sandbox = tempSandbox('job-lifecycle');

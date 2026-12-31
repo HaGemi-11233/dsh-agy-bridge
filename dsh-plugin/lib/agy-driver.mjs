@@ -174,6 +174,7 @@ export function mergeAcpCliFallback(fallback, acpFailure = {}) {
 }
 
 async function runAgyDispatch(opts = {}) {
+  opts.signal?.throwIfAborted();
   const { engine } = resolveDispatchEngine({
     engine: opts.engine,
     visible: opts.visible,
@@ -249,6 +250,7 @@ async function runAgyDispatch(opts = {}) {
       }
     }
     if (res && res.ok === false && res.code === 'PRE_STREAM_ERROR') {
+      opts.signal?.throwIfAborted();
       const fallback = await runViaCli(opts);
       return mergeAcpCliFallback(fallback, res);
     }

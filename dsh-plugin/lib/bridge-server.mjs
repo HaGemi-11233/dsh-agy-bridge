@@ -25,7 +25,7 @@ import { formatBridgeStatsLine, parseWindowMs, summarizeBridgeAudit } from './au
 import { checkPluginCodeFreshness } from './code-freshness.mjs';
 import { readonlyReadBatch, readonlySearch } from './readonly-io.mjs';
 import { loadReadonlyWorkspaceRoots } from './readonly-roots.mjs';
-import { WaitReceiptStore, resolveWaitId } from './wait-receipt.mjs';
+import { WaitReceiptStore, buildTargetCursor, resolveWaitId } from './wait-receipt.mjs';
 import { planChunks } from './chunk-planner.mjs';
 import { parseAllowRoots, ALLOW_ROOTS_ENV } from './dialogue-workspace-policy.mjs';
 import {
@@ -3465,7 +3465,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
       } catch {
         /* RunStore 是旁路，登记失败不影响建会话结果 */
       }
-      result = { ...out, _run: { ...dispatchedChunk } };
+      result = { ...result, _run: { ...dispatchedChunk }, baselineSinceSeq: dispatchedChunk.baselineSeq };
     }
     if (out && out.ok === true && leaseInfo && leaseInfo.leaseId) {
       result = {
@@ -3559,7 +3559,11 @@ export async function startBridgeServer(ctx, store, config = {}) {
     const hasExplicitLimit = limit !== undefined && limit !== null && limit !== '';
     const hasExplicitMaxTextChars = maxTextChars !== undefined && maxTextChars !== null && maxTextChars !== '';
     const effectiveLimit = hasExplicitLimit ? limit : compactDiscovery ? 3 : 8;
-    const effectiveMaxTextChars = hasExplicitMaxTextChars ? maxTextChars : compactDiscovery ? 600 : 4000;
+    const wantFull = parseBoolParam(full, false);
+    const messageCap = normalizeMessageCap(maxMessageChars);
+    const effectiveMaxTextChars = hasExplicitMaxTextChars
+      ? maxTextChars
+      : wantFull ? 50_000 : Math.max(messageCap, compactDiscovery ? 600 : 4000);
     const workspaceRegistry = getService(ctx, 'workspaceRegistry');
     const sessionQuery = getService(ctx, 'sessionQuery');
     const agents = getService(ctx, 'agents');
@@ -3626,13 +3630,11 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
     // ── 显式 maxMessageChars：只裁超长 assistant 文本 ──────────────────────────
     // 不传时保持全量（旧行为零变化）；full:true 时跳过截断与去重。
-    const messageCap = normalizeMessageCap(maxMessageChars);
-    const wantFull = parseBoolParam(full, false);
     if (messageCap > 0 && !wantFull) {
       recentMessages = recentMessages.map((message) => {
         const text = typeof message?.text === 'string' ? message.text : '';
         if (message?.role !== 'assistant' || text.length <= messageCap) return message;
-        return { ...message, text: text.slice(0, messageCap), truncated: true, originalChars: text.length };
+        return { ...message, text: text.slice(0, messageCap), truncated: true, originalChars: message.totalChars ?? text.length };
       });
     }
 
@@ -4913,7 +4915,11 @@ export async function startBridgeServer(ctx, store, config = {}) {
           // B4：统一等待契约字段（增量；旧字段 unchanged）。
           ...describeWaitContract(out, hasTargetReply, batchContract),
           lastSeq: out?.lastSeq ?? null,
-          nextSeq: Number.isFinite(Number(out?.lastSeq)) ? Number(out.lastSeq) : null,
+          nextSeq: buildTargetCursor({
+            running: out?.running === true || out?.sessionRunning === true,
+            sinceSeq: out?._timing?.sinceSeqUsed ?? target.sinceSeq,
+            messages: capped.messages,
+          }).nextSeq,
           hasTargetReply,
           elapsedSec: Number.isFinite(Number(out?.elapsedSec)) ? Number(out.elapsedSec) : elapsed(),
           messages: capped.messages,
@@ -5075,6 +5081,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
       ? store.waitReceipts
       : fallbackWaitReceipts;
   const fallbackSessionCreateIdempotency = new Map();
+  const pendingSessionCreates = new Map();
 
   /** Session facts for receipt/cursor building; degrades for custom stores. */
   function resolveSessionWaitInfo(targetSessionId) {
@@ -5109,6 +5116,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
       base.replyReceived =
         base.status === 'completed' && messages.length > 0 && base.sessionRunning !== true;
     }
+    base.sinceSeqUsed ??= base._timing?.sinceSeqUsed;
     return base;
   }
 
@@ -5147,6 +5155,9 @@ export async function startBridgeServer(ctx, store, config = {}) {
     const base = body && typeof body === 'object' ? body : {};
     return {
       ...base,
+      ...(!Array.isArray(base.results) && base.ok !== false && receipt.targetCursors[0]
+        ? { nextSeq: receipt.targetCursors[0].nextSeq }
+        : {}),
       waitId: receipt.waitId,
       receiptStatus: receipt.receiptStatus,
       exitReason: receipt.exitReason,
@@ -5188,6 +5199,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
       agentPreset: trimStr(body.agentPreset),
       permissionMode: trimStr(body.permissionMode),
       approvalPolicy: trimStr(body.approvalPolicy),
+      forceNew: body.forceNew === true,
     };
     return createHash('sha256').update(JSON.stringify(material), 'utf8').digest('hex');
   }
@@ -5411,52 +5423,41 @@ export async function startBridgeServer(ctx, store, config = {}) {
     const effectiveWaitSec = Math.min(waitCapSec, requestedWaitSec);
     const waitClamped = requestedWaitSec > waitCapSec;
 
-    let baseResult = null;
+    // Share only creation and prompt delivery. Each caller owns its wait budget and receipt.
+    const create = () => createSession({ ...body, wait: false, timeoutSec: undefined });
+    const existing = requestId && (pendingSessionCreates.get(requestId) || readSessionCreateIdempotency(requestId));
+    let baseResult;
     let idempotentHit = false;
-
-    // 1) requestId idempotency is checked BEFORE creating or prompting anything.
-    if (requestId !== '') {
-      const existing = readSessionCreateIdempotency(requestId);
-      if (existing) {
-        if (existing.fingerprint !== fingerprint) {
-          return {
-            status: 409,
-            body: {
-              ok: false,
-              code: 'IDEMPOTENCY_CONFLICT',
-              error: `requestId ${requestId} was already used with different parameters`,
-              requestId,
-            },
-          };
-        }
-        idempotentHit = true;
-        baseResult = {
-          ...(existing.baseResult && typeof existing.baseResult === 'object' ? existing.baseResult : {}),
-          ok: true,
-          sessionId: existing.sessionId,
+    if (existing) {
+      if (existing.fingerprint !== fingerprint) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            code: 'IDEMPOTENCY_CONFLICT',
+            error: `requestId ${requestId} was already used with different parameters`,
+            requestId,
+          },
         };
       }
-    }
-
-    // 2) First creation: never let createSession run its own wait; the receipt
-    //    path below must remain the only wait implementation.
-    if (!idempotentHit) {
-      baseResult = await createSession({ ...body, wait: false, timeoutSec: undefined });
-      if (
-        requestId !== '' &&
-        baseResult &&
-        baseResult.ok === true &&
-        trimStr(baseResult.sessionId) !== ''
-      ) {
-        // Persist BEFORE any wait so a retry (or concurrent retry) reuses the
-        // same session and never sends the prompt twice.
-        writeSessionCreateIdempotency(requestId, {
-          fingerprint,
-          sessionId: trimStr(baseResult.sessionId),
-          baseResult,
-          createdAt: Date.now(),
-        });
+      baseResult = existing.pending
+        ? await existing.pending
+        : { ...existing.baseResult, ok: true, sessionId: existing.sessionId };
+      idempotentHit = baseResult?.ok === true;
+    } else if (requestId) {
+      const pending = Promise.resolve().then(create);
+      pendingSessionCreates.set(requestId, { fingerprint, pending });
+      try {
+        baseResult = await pending;
+        const sessionId = trimStr(baseResult?.sessionId);
+        if (baseResult?.ok === true && sessionId) {
+          writeSessionCreateIdempotency(requestId, { fingerprint, sessionId, baseResult, createdAt: Date.now() });
+        }
+      } finally {
+        pendingSessionCreates.delete(requestId);
       }
+    } else {
+      baseResult = await create();
     }
 
     const sessionId = trimStr(baseResult && baseResult.sessionId);
@@ -5483,7 +5484,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     const waitStartedAt = Date.now();
     const waitResult = await waitForTurn({
       sessionId,
-      sinceSeq: 0,
+      sinceSeq: baseResult.baselineSinceSeq ?? 0,
       timeoutSec: effectiveWaitSec,
       // 亚秒预算只在建会话直等里放开；正常 >=1s 的调用完全不受影响。
       minWaitMs: 20,
@@ -6262,20 +6263,18 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
   /**
    * 工作区可见性入参：`registeredRoots` 恒为服务端自己的清单、`env` 恒为进程环境，
-   * 调用方只能通过 `callerRoots` 收窄。**无显式 `scope` 且无 `currentWorkspace`
-   * 时默认 `scope: 'allowed'`**——宁可在授权范围内多看，也不越权扫全机。
+   * 调用方只能通过 callerRoots 收窄。查询其它已授权项目需显式选择 scope="allowed"。
    *
    * @param {Record<string, unknown>} params
    * @returns {Record<string, unknown>}
    */
-  async function dialoguePolicyOptions(params) {
+  async function dialoguePolicyOptions(params, { status = false } = {}) {
     /** @type {Record<string, unknown>} */
     const options = { registeredRoots: await registeredWorkspaceRoots(), env: process.env };
     const scope = dialogueText(params.scope);
     const currentWorkspace = dialogueText(params.currentWorkspace);
     const callerRoots = dialogueList(params.callerRoots);
-    if (scope !== undefined) options.scope = scope;
-    else if (currentWorkspace === undefined) options.scope = 'allowed';
+    options.scope = scope ?? (status && currentWorkspace === undefined ? 'allowed' : 'current');
     if (currentWorkspace !== undefined) {
       options.currentWorkspace = currentWorkspace;
       await includeHostDialogueRoot(currentWorkspace, options.registeredRoots);
@@ -6337,10 +6336,20 @@ export async function startBridgeServer(ctx, store, config = {}) {
   }
 
   /** `GET|POST /bridge/dialogue-library/list` */
+  function missingDialogueWorkspace(request) {
+    if (request.scope !== 'current' || request.currentWorkspace) return null;
+    return {
+      ok: false, code: 'WORKSPACE_UNKNOWN',
+      error: 'Provide currentWorkspace for this project or explicitly select scope="allowed" to search authorized workspaces.',
+    };
+  }
+
   async function handleDialogueList(params) {
     await ensureDialogueLibrary();
     if (!dialogueLibrary) return dialogueUnavailable('list');
     const request = await dialoguePolicyOptions(params);
+    const missing = missingDialogueWorkspace(request);
+    if (missing) return { httpStatus: 400, body: missing };
     putDialogueFilter(request, 'providers', dialogueList(params.providers));
     putDialogueFilter(request, 'status', dialogueList(params.status));
     putDialogueFilter(request, 'searchableOnly', dialogueBoolean(params.searchableOnly));
@@ -6367,6 +6376,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
     await ensureDialogueLibrary();
     if (!dialogueLibrary) return dialogueUnavailable('search');
     const request = await dialoguePolicyOptions(params);
+    const missing = missingDialogueWorkspace(request);
+    if (missing) return { httpStatus: 400, body: missing };
     putDialogueFilter(request, 'query', dialogueText(params.query));
     putDialogueFilter(request, 'providers', dialogueList(params.providers));
     putDialogueFilter(request, 'sessionIds', dialogueList(params.sessionIds));
@@ -6399,7 +6410,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
     let libraryStatus;
     try {
-      libraryStatus = await dialogueLibrary.status(await dialoguePolicyOptions(params));
+      libraryStatus = await dialogueLibrary.status(await dialoguePolicyOptions(params, { status: true }));
     } catch (error) {
       return dialogueFailure('status', error);
     }
@@ -7535,7 +7546,12 @@ export async function startBridgeServer(ctx, store, config = {}) {
               view: requestedView,
             });
             if (!grantVerdict.ok) {
-              return sendJson(res, 403, policyFailure(grantVerdict));
+              const failure = policyFailure(grantVerdict);
+              if (failure.code === 'USER_INTENT_GRANT_REQUIRED') {
+                failure.hint = '请用户在下一条消息中亲自写出要引用的完整 sessionId，然后重试 dsh_quote_session。搜索结果不能代替用户授权。';
+                failure.error = failure.hint;
+              }
+              return sendJson(res, 403, failure);
             }
             dialogueGrant = grantVerdict;
             // D1 直通：只授权该单个 sessionId 的 dialogue/evidence 只读视图，

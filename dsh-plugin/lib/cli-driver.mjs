@@ -349,7 +349,11 @@ async function runViaCliOneShotAttempt({
   autoAllowBridgeTools = true,
   onInit,
   onDelta,
+  signal,
+  registerPid,
+  unregisterPid,
 } = {}) {
+  signal?.throwIfAborted();
   const safeExtra = stripCustomAgentArgs(extraArgs, allowCustomAgent === true);
   const effectiveMode = mode || (safeExtra.includes('--mode') ? '' : 'accept-edits');
   const args = [
@@ -389,8 +393,14 @@ async function runViaCliOneShotAttempt({
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
       env: sanitizeAgySpawnEnv(),
+      // A job owns its process tree. Standalone calls use Node's abort handling.
+      signal: registerPid ? undefined : signal,
     });
     activeCliChildren.add(child);
+    if (child.pid && registerPid) {
+      registerPid(child.pid);
+      child.once('exit', () => unregisterPid?.(child.pid));
+    }
 
     const timer = setTimeout(() => {
       timedOut = true;

@@ -7,7 +7,7 @@
  *      - list/search 支持 GET + POST，入参白名单化；
  *      - status 回库健康 + 调度器状态 + 单 Job；
  *      - sync 返回 `202 + jobId`，且**外部 force 绝不透传**；
- *      - 无显式 `scope` 且无 `currentWorkspace` 时默认 `scope: 'allowed'`；
+ *      - list/search 默认限定当前工作区，跨工作区查询显式传 scope="allowed"；
  *      - 默认稀疏回传，`verbose: true` 原样返回。
  *   2. `/bridge/cli-sessions` 的轻量 `hostSessionsSummary`：只读索引、受鉴权过滤、
  *      绝不隐式触发 sync。
@@ -207,8 +207,13 @@ test('HTTP 对话库 4 条路由：鉴权、GET/POST、默认稀疏、verbose、
     const anonSync = await callBridgeHttp(server, '/bridge/dialogue-library/sync', { body: {}, secret: '' });
     assert.equal(anonSync.status, 401);
 
-    /* ── list（GET）：默认 scope=allowed + 默认稀疏 ── */
-    const listed = await callBridgeHttp(server, '/bridge/dialogue-library/list');
+    for (const route of ['list', 'search?query=x']) {
+      const missing = await callBridgeHttp(server, `/bridge/dialogue-library/${route}`);
+      assert.equal(missing.status, 400);
+      assert.equal(missing.json.code, 'WORKSPACE_UNKNOWN');
+      assert.match(missing.json.error, /currentWorkspace/);
+    }
+    const listed = await callBridgeHttp(server, '/bridge/dialogue-library/list?currentWorkspace=' + encodeURIComponent(REPO_ROOT));
     assert.equal(listed.status, 200);
     assert.equal(Array.isArray(listed.json.entries), true);
     assert.equal(listed.json.entries.length, 1);
@@ -216,24 +221,26 @@ test('HTTP 对话库 4 条路由：鉴权、GET/POST、默认稀疏、verbose、
     assert.equal(listed.json._timing, undefined, '内部计时诊断默认不回传');
     assert.equal(listed.json.stalled, undefined, '否定布尔默认省略');
     const listRequest = library.calls.list.at(-1);
-    assert.equal(listRequest.scope, 'allowed', '无 scope 且无 currentWorkspace 时默认 allowed');
+    assert.equal(listRequest.scope, 'current');
+    assert.equal(listRequest.currentWorkspace, REPO_ROOT);
     assert.deepEqual(listRequest.registeredRoots, [REPO_ROOT], '服务端权威根清单');
     assert.equal(listRequest.env, process.env);
 
     /* ── list（POST）：body 白名单化 + verbose 原样 ── */
     const listedVerbose = await callBridgeHttp(server, '/bridge/dialogue-library/list', {
-      body: { providers: 'dsh,agy', limit: 5, verbose: true },
+      body: { scope: 'allowed', providers: 'dsh,agy', limit: 5, verbose: true },
     });
     assert.equal(listedVerbose.status, 200);
     assert.equal(typeof listedVerbose.json._timing, 'object', 'verbose 必须还原完整字段');
     assert.equal(listedVerbose.json.stalled, false);
     const listVerboseRequest = library.calls.list.at(-1);
+    assert.equal(listVerboseRequest.scope, 'allowed');
     assert.deepEqual(listVerboseRequest.providers, ['dsh', 'agy']);
     assert.equal(listVerboseRequest.limit, 5);
     assert.equal(listVerboseRequest.verbose, undefined, 'verbose 是回包姿态，不进请求袋');
 
     /* ── search（GET）：query 透传 + 稀疏 ── */
-    const searched = await callBridgeHttp(server, '/bridge/dialogue-library/search?query=%E7%99%BB%E5%BD%95&limit=3');
+    const searched = await callBridgeHttp(server, '/bridge/dialogue-library/search?scope=allowed&query=%E7%99%BB%E5%BD%95&limit=3');
     assert.equal(searched.status, 200);
     assert.equal(searched.json.query, '登录');
     assert.equal(searched.json._timing, undefined);
@@ -243,7 +250,7 @@ test('HTTP 对话库 4 条路由：鉴权、GET/POST、默认稀疏、verbose、
 
     /* ── search（POST）：sessionIds/providers 数组化 ── */
     const searchedPost = await callBridgeHttp(server, '/bridge/dialogue-library/search', {
-      body: { query: 'cache', sessionIds: ['dsh-1', 'agy-1'], caseSensitive: true },
+      body: { currentWorkspace: REPO_ROOT, query: 'cache', sessionIds: ['dsh-1', 'agy-1'], caseSensitive: true },
     });
     assert.equal(searchedPost.status, 200);
     const searchPostRequest = library.calls.search.at(-1);
@@ -284,7 +291,7 @@ test('HTTP 对话库 4 条路由：鉴权、GET/POST、默认稀疏、verbose、
     /* ── 未开启 verbose 时环境变量也能全局打开 ── */
     process.env.DSH_BRIDGE_VERBOSE_RESPONSE = '1';
     try {
-      const envVerbose = await callBridgeHttp(server, '/bridge/dialogue-library/list');
+      const envVerbose = await callBridgeHttp(server, '/bridge/dialogue-library/list?scope=allowed');
       assert.equal(envVerbose.status, 200);
       assert.equal(typeof envVerbose.json._timing, 'object', 'DSH_BRIDGE_VERBOSE_RESPONSE=1 必须绕开稀疏');
     } finally {
@@ -597,11 +604,13 @@ async function withAgyMcp(fn, options = {}) {
     });
 
   try {
-    await request('initialize', {
+    const initialized = await request('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
       clientInfo: { name: 'p1-dialogue-dual-http-mcp', version: '1.0.0' },
     });
+    const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'agy-plugin', 'plugin.json'), 'utf8'));
+    assert.equal(initialized.result.serverInfo.version, manifest.version);
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
     await fn({ request, state });
     return { skipped: null };
@@ -649,6 +658,7 @@ test('AGY MCP：dsh_dialogue_library / dsh_dialogue_sync 对 mock 桥（含 202�
     assert.equal(listPayload.stalled, undefined, '否定布尔默认省略');
     const listSeen = state.seen.at(-1);
     assert.equal(listSeen.url, '/bridge/dialogue-library/list');
+    assert.equal(listSeen.body.currentWorkspace, process.cwd());
     assert.equal(listSeen.method, 'POST');
     assert.equal(listSeen.secret, 'test-secret', '沿用 discovery 文件里的 secret');
     assert.equal('verbose' in (listSeen.body || {}), false, 'verbose 绝不下发给桥');
@@ -671,6 +681,7 @@ test('AGY MCP：dsh_dialogue_library / dsh_dialogue_sync 对 mock 桥（含 202�
     assert.equal(searchPayload.query, '登录');
     const searchSeen = state.seen.at(-1);
     assert.equal(searchSeen.url, '/bridge/dialogue-library/search');
+    assert.equal(searchSeen.body.currentWorkspace, process.cwd());
     assert.equal(searchSeen.body.query, '登录');
     assert.equal('action' in searchSeen.body, false, 'action 只是路由判别符，不下发');
 

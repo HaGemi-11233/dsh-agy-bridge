@@ -235,6 +235,17 @@ function handlePrompt(id, params) {
     replyError(prompt.id, -32000, process.env.MOCK_ACP_ERROR_MESSAGE || 'mock: upstream failed');
     return;
   }
+  if (MODE === 'delayed-cancel') {
+    if (params.prompt[0].text === 'old') {
+      updateChunk(sessionId, 'old-start');
+    } else {
+      setTimeout(() => {
+        updateChunk(sessionId, 'new-answer');
+        finishPrompt(prompt);
+      }, 120);
+    }
+    return;
+  }
   if (MODE === 'slow') {
     updateChunk(sessionId, 'slow-0 ');
     let tick = 1;
@@ -250,6 +261,14 @@ function handlePrompt(id, params) {
 function handleCancel(params) {
   const sessionId = String(params?.sessionId || '');
   if (activePrompt && activePrompt.sessionId === sessionId && !activePrompt.done) {
+    if (MODE === 'delayed-cancel') {
+      const previous = activePrompt;
+      setTimeout(() => {
+        updateChunk(sessionId, 'old-tail');
+        finishPrompt(previous, 'cancelled');
+      }, Number(process.env.MOCK_CANCEL_DELAY || 50));
+      return;
+    }
     finishPrompt(activePrompt, 'cancelled');
   } else {
     record({ event: 'cancel-ignored', sessionId });

@@ -55,10 +55,6 @@ const ITEMS = [
  * 所以必须在写入前拦住。`bin` 是递归收集，这两个文件正常情况下必然在清单里。
  */
 const REQUIRED_CLIENT_FILES = ['bin/dsh-bridge-mcp.mjs', 'bin/lib/sparse-response.mjs'];
-const dryRun = process.argv.includes('--dry-run');
-const install = process.argv.includes('--install');
-const force = process.argv.includes('--force');
-const help = process.argv.includes('--help') || process.argv.includes('-h');
 
 const USAGE = `用法: node scripts/sync-installed-agy-plugin.mjs [--dry-run] [--install] [--force]
 
@@ -82,8 +78,6 @@ function resolveTarget() {
   if (existsSync(legacy)) return { target: legacy, legacyFallback: true };
   return { target: primary, legacyFallback: false };
 }
-
-const { target: TARGET, legacyFallback: LEGACY_FALLBACK } = resolveTarget();
 
 function collectFiles(rel) {
   const abs = join(SOURCE, rel);
@@ -114,16 +108,14 @@ function sameContent(a, b) {
   }
 }
 
-function main() {
-  if (help) {
-    printUsage();
-    return 0;
-  }
-  console.log(`${dryRun ? '[dry-run] ' : ''}同步 AGY 全局插件副本`);
-  console.log(`源:   ${SOURCE}`);
-  console.log(`目标: ${TARGET}`);
+export function syncInstalledAgyPlugin({ dryRun = false, install = false, force = false, beforeWrite, checkOnly = false } = {}) {
+  const { target: TARGET, legacyFallback: LEGACY_FALLBACK } = resolveTarget();
+  const log = checkOnly ? () => {} : console.log;
+  log(`${dryRun ? '[dry-run] ' : ''}同步 AGY 全局插件副本`);
+  log(`源:   ${SOURCE}`);
+  log(`目标: ${TARGET}`);
   if (LEGACY_FALLBACK) {
-    console.log(
+    log(
       `\n⚠ 未检测到正式目录 ${join(PLUGINS_ROOT, PRIMARY_NAME)}，本次写入旧目录 ${LEGACY_NAME}。\n` +
         `  迁移建议：把该目录改名为 ${PRIMARY_NAME}（或删掉后重新在 AGY 插件页安装），再重载 AGY。`,
     );
@@ -138,27 +130,22 @@ function main() {
 
   if (!targetStat) {
     if (!install) {
-      console.log(`\n- 目标不存在，跳过同步。`);
-      console.log(`  AGY 侧尚未安装该插件（${TARGET}）；DSH 侧用 link: 指向仓库，不需要同步。`);
-      console.log(`  如需首次安装，重跑时加 --install。`);
+      log(`\n- 目标不存在，跳过同步。`);
+      log(`  AGY 侧尚未安装该插件（${TARGET}）；DSH 侧用 link: 指向仓库，不需要同步。`);
+      log(`  如需首次安装，重跑时加 --install。`);
       return 0;
     }
-    if (dryRun) {
-      console.log(`\n[dry-run] 目标目录不存在，--install 将新建：${TARGET}`);
-    } else {
-      mkdirSync(TARGET, { recursive: true });
-      console.log(`\n+ 已创建目标目录：${TARGET}`);
-    }
+    if (dryRun) log(`[dry-run] 将创建目标目录：${TARGET}`);
   } else if (targetStat.isSymbolicLink()) {
-    console.log(`\n- 目标是符号链接，AGY 会直接读取仓库内容，无需覆盖，跳过。`);
+    log(`\n- 目标是符号链接，AGY 会直接读取仓库内容，无需覆盖，跳过。`);
     return 0;
   } else if (!targetStat.isDirectory()) {
     console.error(`\n✗ 目标存在但不是目录：${TARGET}`);
     return 1;
   } else if (!force && existsSync(join(TARGET, 'bin', 'tri-agy-mcp.mjs'))) {
-    console.log(`\n- 检测到目标目录已安装三端统一桥（存在 bin/tri-agy-mcp.mjs），拒绝覆盖并跳过。`);
-    console.log(`  目标: ${TARGET}`);
-    console.log(`  如需强制回退为双端桥，请显式传入 --force。`);
+    log(`\n- 检测到目标目录已安装三端统一桥（存在 bin/tri-agy-mcp.mjs），拒绝覆盖并跳过。`);
+    log(`  目标: ${TARGET}`);
+    log(`  如需强制回退为双端桥，请显式传入 --force。`);
     return 0;
   }
 
@@ -181,6 +168,21 @@ function main() {
     console.error('  bin/ 采用整目录递归收集；出现该错误说明源树被裁剪或清单被改成了白名单。');
     return 1;
   }
+  // Validate the entire copy set before touching the first file.
+  for (const rel of files) {
+    let dest = TARGET;
+    const parts = rel.split('/');
+    for (const [index, part] of parts.entries()) {
+      dest = join(dest, part);
+      const stat = lstatSync(dest, { throwIfNoEntry: false });
+      if (!stat) break;
+      if (index === parts.length - 1 ? !stat.isFile() : !stat.isDirectory()) {
+        console.error(`✗ AGY 安装目标冲突：${dest}`);
+        return 1;
+      }
+    }
+  }
+  if (checkOnly) return 0;
   console.log(`  含稀疏回传模块 bin/lib/sparse-response.mjs（默认稀疏；DSH_BRIDGE_VERBOSE_RESPONSE=1 可关闭）`);
 
   let copied = 0;
@@ -202,6 +204,7 @@ function main() {
     if (dryRun) {
       console.log(`  ${destExists ? '~' : '+'} ${rel} (${size} B) 将${verb}`);
     } else {
+      beforeWrite?.(dest);
       mkdirSync(dirname(dest), { recursive: true });
       copyFileSync(src, dest);
       console.log(`  ${destExists ? '~' : '+'} ${rel} (${size} B) 已${verb}`);
@@ -232,8 +235,15 @@ function main() {
     /* ignore */
   }
 
-  console.log('提示：AGY 桌面端/CLI 需重载插件或新开一轮才会读到新的 hooks 与工具声明。');
+  if (!dryRun && !beforeWrite) console.log('提示：AGY 桌面端/CLI 需重载插件或新开一轮才会读到新的 hooks 与工具声明。');
   return 0;
 }
 
-process.exitCode = main();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv.includes('--help') || process.argv.includes('-h')) printUsage();
+  else process.exitCode = syncInstalledAgyPlugin({
+    dryRun: process.argv.includes('--dry-run'),
+    install: process.argv.includes('--install'),
+    force: process.argv.includes('--force'),
+  });
+}

@@ -310,6 +310,26 @@ test('t8-3 cancel：session/cancel 通知让阻塞回合在 100ms 量级结束',
   assert.ok(h.methods().includes('session/cancel'), 'cancel must be sent as a notification');
 });
 
+for (const reason of ['abort', 'timeout']) {
+  test(`ACP ${reason}: a late chunk cannot enter the next turn on the same session`, async (t) => {
+    const h = makeHarness({ mode: 'delayed-cancel', env: { MOCK_CANCEL_DELAY: reason === 'timeout' ? '260' : '50' } });
+    t.after(h.cleanup);
+    const conversationId = randomUUID();
+    const controller = new AbortController();
+    const old = await h.client.runTurn({
+      prompt: 'old', cwd: h.dir, conversationId, signal: controller.signal,
+      timeoutMs: reason === 'timeout' ? 100 : 5_000,
+      onEvent: (event) => {
+        if (reason === 'abort' && event.type === 'text_delta') controller.abort();
+      },
+    });
+    assert.equal(old.code, reason === 'timeout' ? 'TIMEOUT' : 'CANCELLED');
+    const next = await h.client.runTurn({ prompt: 'new', cwd: h.dir, conversationId, timeoutMs: 5_000 });
+    assert.equal(next.ok, true, next.error);
+    assert.equal(next.text, 'new-answer');
+  });
+}
+
 // ---------------------------------------------------------------------------
 // 4. session/request_permission: allow continues, deny ends as cancelled
 // ---------------------------------------------------------------------------

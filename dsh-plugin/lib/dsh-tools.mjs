@@ -2,6 +2,7 @@ import { mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'nod
 import { homedir } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   MODEL_CATALOG,
   TIER_NAMES,
@@ -489,7 +490,7 @@ export const RETRYABLE_AGY_CODES = Object.freeze(['EMPTY_RESULT', 'UPSTREAM_ERRO
 export const DEFAULT_RETRY_BACKOFF_MS = 1500;
 export const DEFAULT_RETRY_ELAPSED_CEILING_MS = 60_000;
 
-const defaultRetrySleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const defaultRetrySleep = (ms, signal) => delay(ms, undefined, { signal });
 
 /** 判断一次失败的 agy_run 结果是否属于白名单可重试失败（纯函数，便于单测）。 */
 export function isRetryableAgyFailure(
@@ -516,22 +517,27 @@ export async function runAgyWithRetry(
   {
     retryBackoffMs = DEFAULT_RETRY_BACKOFF_MS,
     sleep = defaultRetrySleep,
+    signal,
     elapsedCeilingMs = DEFAULT_RETRY_ELAPSED_CEILING_MS,
     maxRetries = 1,
   } = {},
 ) {
   if (typeof runFn !== 'function') throw new TypeError('runAgyWithRetry: runFn 必须是函数');
+  signal?.throwIfAborted();
   const first = await runFn();
+  signal?.throwIfAborted();
   const retries = Math.max(0, Math.floor(Number(maxRetries) || 0));
   if (retries < 1 || !isRetryableAgyFailure(first, { elapsedCeilingMs })) {
     return { ...(first || {}), retried: false, firstErrorCode: '' };
   }
   try {
-    await sleep(Math.max(0, Number(retryBackoffMs) || 0));
+    await sleep(Math.max(0, Number(retryBackoffMs) || 0), signal);
   } catch {
     /* 退避失败也继续重试：重试本身比等待更重要 */
   }
+  signal?.throwIfAborted();
   const second = await runFn();
+  signal?.throwIfAborted();
   return {
     ...(second || { ok: false, code: 'RETRY_NO_RESULT' }),
     retried: true,
@@ -855,9 +861,11 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
           title: { type: 'string', description: '桌面可见会话标题。' },
         },
         required: ['task'],
-        async execute(args, exec) {
+        async execute(args, exec, jobCtx) {
           const dshSessionId = callerSessionId(exec);
           if (dshSessionId) store.noteSessionActivity(dshSessionId, true);
+          const effectiveCwd = (typeof args.cwd === 'string' && args.cwd.trim())
+            || await resolveCallerCwd(ctx, exec, dshSessionId) || process.cwd();
 
           // ── B4：异步 Job 分支 ──────────────────────────────────────────────
           // 只有显式 `async === true` 才走这里；否则一路同步，行为与旧版 100% 一致。
@@ -865,7 +873,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
             const submitted = jobRuntime.submitJob({
               provider: 'agy',
               action: 'run',
-              workspaceRoot: (typeof args.cwd === 'string' && args.cwd.trim()) || process.cwd(),
+              workspaceRoot: effectiveCwd,
               // 同一 AGY 会话只允许一个非终态 Job（物理线程锁），避免并发续接互相踩踏。
               ...(typeof args.conversationId === 'string' && args.conversationId.trim()
                 ? { threadId: args.conversationId.trim() }
@@ -874,6 +882,13 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
                 ? { requestId: args.requestId.trim() }
                 : {}),
               prompt: typeof args.task === 'string' ? args.task : '',
+              files: args.files,
+              addDirs: args.addDirs,
+              runOptions: {
+                engine: args.engine || 'auto', mode: args.mode, effort: args.effort,
+                resume: args.resume !== false, permissionProfile: args.permissionProfile,
+                timeoutSec: args.timeoutSec, llmMode: args.llmMode,
+              },
               metadata: {
                 sessionId: dshSessionId,
                 complexity: typeof args.complexity === 'string' ? args.complexity : '',
@@ -893,13 +908,14 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
               },
               // 后台跑的就是同一套同步逻辑：强制 async:false，不会再进本分支。
               run: async (jobCtx) => {
-                const inner = await agyRunTool.execute({ ...args, async: false }, exec);
-                try {
-                  jobCtx?.touchActivity?.('agy_run 已完成');
-                } catch {
-                  /* 进度回写是旁路 */
-                }
-                return { ok: true, text: inner?.text || '', data: inner?.data || null };
+                const inner = await agyRunTool.execute({ ...args, cwd: effectiveCwd, async: false }, exec, jobCtx);
+                const data = inner?.data;
+                return {
+                  ok: data?.ok === true,
+                  ...(data?.ok === true ? {} : { code: data?.code || 'RUN_FAILED', message: data?.error || inner?.text }),
+                  text: inner?.text || '',
+                  data: data || null,
+                };
               },
             });
 
@@ -945,7 +961,6 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
           if (args.conversationId && dshSessionId) {
             store.bindConversation(args.conversationId, dshSessionId);
           }
-          const effectiveCwd = (typeof args.cwd === 'string' && args.cwd.trim()) || (await resolveCallerCwd(ctx, exec, dshSessionId));
 
           let cachedQuota = null;
           try {
@@ -1048,6 +1063,9 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
           );
 
           const runAgyArgs = {
+            signal: jobCtx?.signal,
+            registerPid: jobCtx?.registerPid,
+            unregisterPid: jobCtx?.unregisterPid,
             task: runTask,
             model: dispatchModel,
             inheritModel: inherit,
@@ -1113,6 +1131,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
             // 任何异常都吞掉——心跳是遥测，绝不能打断回合。
             onEvent(event) {
               if (!event || event.type !== 'heartbeat') return;
+              jobCtx?.touchActivity?.(event.phase || 'running');
               const text = `[agy ${event.phase || 'running'}] ${Number(event.toolCount) || 0} 次工具调用${
                 event.lastToolName ? ` · 最近 ${event.lastToolName}` : ''
               } · ${(Math.max(0, Number(event.elapsedMs) || 0) / 1000).toFixed(1)}s`;
@@ -1135,7 +1154,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, ge
           const retryBackoffMs = Number.isFinite(Number(config.retryBackoffMs))
             ? Math.max(0, Number(config.retryBackoffMs))
             : DEFAULT_RETRY_BACKOFF_MS;
-          const res = await runAgyWithRetry(() => runAgyFn(runAgyArgs), { retryBackoffMs });
+          const res = await runAgyWithRetry(() => runAgyFn(runAgyArgs), { retryBackoffMs, signal: jobCtx?.signal });
 
           const usage = normalizeUsage(res.usage);
           store.recordAudit({

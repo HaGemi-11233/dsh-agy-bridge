@@ -651,6 +651,62 @@ test('c) batch targetCursors advance delivered targets, hold running targets, an
  * d) /bridge/session/create idempotency + optional short wait
  * ------------------------------------------------------------------ */
 
+test('turn_end continuation observes completion without a new message', async (t) => {
+  const fixture = await startFixture(t);
+  const { store, host } = fixture;
+  const sessionId = 'streaming';
+  const state = seedSession(store, host, sessionId, { running: true });
+  host.appendEvent(sessionId, 'assistant/message', 'final text');
+  const wait = (sinceSeq) => postWait(fixture, { sessionId, sinceSeq, timeoutSec: 0, waitMode: 'turn_end' });
+  const { json: partial } = await wait(0);
+  assert.equal(partial.messages[0].text, 'final text');
+  const cursor = partial.targetCursors[0];
+  assert.equal(cursor.running, true);
+  assert.equal(cursor.nextSeq, 0);
+  assert.equal(partial.nextSeq, cursor.nextSeq);
+  state.running = false;
+  store.noteSessionActivity(sessionId, false);
+  const { json: complete } = await wait(cursor.nextSeq);
+  assert.equal(complete.receiptStatus, 'completed');
+  assert.equal(complete.targetCursors[0].nextSeq, 1);
+  assert.equal(complete.nextSeq, complete.targetCursors[0].nextSeq);
+  assert.equal(complete.messages[0].text, 'final text');
+});
+
+test('concurrent retries share creation, reject conflicts and keep separate wait budgets', async (t) => {
+  const { host, base, headers } = await startFixture(t);
+  const controller = host.ctx.get('sessionController');
+  const create = controller.create.bind(controller);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  controller.create = async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return create(...args);
+  };
+  const post = (params = {}) => requestJson(`${base}/bridge/session/create`, {
+    method: 'POST', headers,
+    body: { cwd: wsA, requestId: 'race', prompt: 'once', forceNew: true, ...params },
+  });
+  const first = post();
+  await entered.promise;
+  const second = post({ waitTimeoutSec: 2 });
+  try {
+    const conflict = await post({ prompt: 'different' });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.json.code, 'IDEMPOTENCY_CONFLICT');
+  } finally {
+    release.resolve();
+  }
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.json.ok, true);
+  assert.equal(b.json.sessionId, a.json.sessionId);
+  assert.equal(b.json.idempotentHit, true);
+  assert.equal(b.json.waitCompleted, true);
+  assert.equal(host.calls.create, 1);
+  assert.equal(host.calls.prompt, 1);
+});
+
 test('d) create-session requestId idempotency, waitTimeoutSec completion/timeout/clamp', async (t) => {
   const fixture = await startFixture(t);
   const { host, base, headers } = fixture;

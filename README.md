@@ -120,8 +120,8 @@ DSH 新会话默认 `workspace-write` 与 `ask`。AGY 钩子默认只预授权�
 <details>
 <summary>按轮引用、续读与索引同步</summary>
 
-1. **找对话**。`dsh_dialogue_library` 用 `list` 或 `search` 查 DSH、AGY 索引，默认只看当前工作区。翻页用 `cursor`。
-2. **读原话**。将结果的 `provider` 和 `sessionId` 原样交给 `dsh_quote_session`，选择 `view="dialogue"`。用 `fromTurn` 和 `toTurn` 限定轮次。正文在 `content` 中只返回一次。截断时按 `nextTurn` 续读，或按 `nextLine` 读取归档文件。
+1. **找对话**。用 `dsh_dialogue_library` 的 `list` 或 `search` 查 DSH、AGY 索引，翻页用 `cursor`。默认只查 MCP 启动目录，项目根不同时请传 `currentWorkspace`。直接调用 HTTP 时缺少当前工作区会返回 `WORKSPACE_UNKNOWN`。跨项目检索需显式传 `scope: "allowed"`，仅覆盖已授权工作区。
+2. **读原话**。搜索结果可用于定位会话。请用户在下一条消息中亲自写出要引用的完整 `sessionId`，让 PreInvocation 登记授权。再将 `provider` 和 `sessionId` 原样交给 `dsh_quote_session`，选择 `view="dialogue"`。遇到 `USER_INTENT_GRANT_REQUIRED` 时也按此步骤重试。用 `fromTurn` 和 `toTurn` 限定轮次，截断时按 `nextTurn` 续读。
 3. **核实结果**。代码以当前工作区为准。需要某轮命令和输出时，用 `view="evidence"` 配合 `turn`。对话里的图片或视频链接需要另行打开，引用文字不会自动附上媒体文件。
 4. **索引缺失**。经授权调用 `dsh_dialogue_sync` 增量同步，拿到 `jobId` 后用 `dsh_dialogue_library` 的 `status` 查询。同步和查询分开，浏览侧栏不会启动全量重建。
 

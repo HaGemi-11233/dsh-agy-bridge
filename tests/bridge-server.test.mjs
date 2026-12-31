@@ -515,6 +515,16 @@ test('context 游标去重：无新消息且进度不变只回 unchanged，进�
     const fullText = await readCtx('sessionId=s-lru&sinceSeq=0&roles=assistant&maxMessageChars=10&full=true');
     assert.equal(fullText.recentMessages[0].text.length, 40);
     assert.equal(fullText.recentMessages[0].truncated, undefined);
+
+    const longAnswer = 'L'.repeat(9000) + 'END';
+    events.push({ seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: longAnswer }] } } });
+    const preview = await readCtx('sessionId=s-lru&sinceSeq=2&maxMessageChars=500');
+    assert.equal(preview.recentMessages[0].text.length, 500);
+    assert.equal(preview.recentMessages[0].originalChars, longAnswer.length);
+    const expanded = await readCtx('sessionId=s-lru&sinceSeq=2&maxMessageChars=500&full=true');
+    assert.equal(expanded.recentMessages[0].text, longAnswer);
+    const bounded = await readCtx('sessionId=s-lru&sinceSeq=2&maxTextChars=700&full=true');
+    assert.equal(bounded.recentMessages[0].text.length, 700);
   } finally {
     store.dispose();
     if (srv) await srv.close();

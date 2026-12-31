@@ -19,6 +19,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildTargetCursor as receiptCursor } from '../dsh-plugin/lib/wait-receipt.mjs';
 
 import {
   buildWaitIdOverwrite,
@@ -48,17 +49,6 @@ function clone(value) {
   } catch {
     return JSON.parse(JSON.stringify(value));
   }
-}
-
-function maxMessageSeq(messages) {
-  let max = 0;
-  if (!Array.isArray(messages)) return max;
-  for (const message of messages) {
-    if (!message || typeof message !== 'object') continue;
-    const seq = Number(message.seq);
-    if (Number.isFinite(seq) && seq > max) max = Math.floor(seq);
-  }
-  return max;
 }
 
 function urgentReasonFor(result) {
@@ -150,47 +140,7 @@ function resolveExitReason(result, receiptStatus) {
 }
 
 function buildTargetCursor(result, spec, sinceSeqFallback) {
-  const r = result && typeof result === 'object' ? result : {};
-  const specObj = spec && typeof spec === 'object' ? spec : {};
-  const sessionId = String(r.sessionId || specObj.sessionId || '').trim();
-  const chunkId = String(r.chunkId || specObj.chunkId || '').trim();
-  const messages = Array.isArray(r.messages) ? r.messages : [];
-  const requested = Number(specObj.sinceSeq ?? r.sinceSeqUsed ?? r.sinceSeq ?? sinceSeqFallback);
-  const sinceSeq = Number.isFinite(requested) ? Math.max(0, Math.floor(requested)) : 0;
-  const lastSeq = Number.isFinite(Number(r.lastSeq))
-    ? Math.max(0, Math.floor(Number(r.lastSeq)))
-    : maxMessageSeq(messages);
-  const replyReceived = r.replyReceived === true;
-  const running = r.running === true;
-  let nextSeq;
-  if (running && !replyReceived && messages.length === 0) {
-    nextSeq = sinceSeq;
-  } else if (replyReceived || messages.length > 0) {
-    nextSeq = Math.max(sinceSeq, maxMessageSeq(messages), lastSeq);
-  } else {
-    nextSeq = sinceSeq;
-  }
-  const receiptStatus = classifyReceiptStatus(r);
-  const urgentReason = urgentReasonFor(r);
-  return {
-    sessionId,
-    ...(chunkId !== '' ? { chunkId } : {}),
-    sinceSeq,
-    nextSeq,
-    lastSeq,
-    status: String(r.status || r.taskStatus || receiptStatus).trim() || receiptStatus,
-    receiptStatus,
-    replyReceived,
-    running,
-    urgent: receiptStatus === 'urgent',
-    ...(urgentReason !== null ? { urgentReason } : {}),
-    ...(r.pendingApprovalsCount !== undefined
-      ? { pendingApprovalsCount: Number(r.pendingApprovalsCount) || 0 }
-      : {}),
-    ...(r.pendingAsksCount !== undefined
-      ? { pendingAsksCount: Number(r.pendingAsksCount) || 0 }
-      : {}),
-  };
+  return receiptCursor(result, { target: spec, sinceSeq: spec?.sinceSeq ?? result?.sinceSeqUsed ?? sinceSeqFallback });
 }
 
 function mergeMessages(previous = [], incoming = []) {
@@ -849,7 +799,7 @@ test('PostToolUse: single still_running_budget continues with same waitId and me
   assert.equal(waits.length, 1);
   assert.equal(waits[0].path, '/bridge/wait-turn');
   assert.equal(waits[0].body.waitId, waitId, 'continuation must reuse the same waitId');
-  assert.equal(waits[0].body.sinceSeq, 1);
+  assert.equal(waits[0].body.sinceSeq, 0);
   assert.equal(waits[0].body.timeoutSec, 7);
   assert.equal(waits[0].body.timeoutMs, 7000);
   assert.equal(waits[0].body.sessionId, sessionId);
@@ -984,7 +934,7 @@ test('PostToolUse: batch advances only running target cursor and stops early on 
         timedOut: false,
         messages: [{ seq: 2, role: 'assistant', text: 'B needs approval' }],
         lastSeq: 2,
-        sinceSeqUsed: 1,
+        sinceSeqUsed: 0,
       },
     ],
     summary: {
@@ -1028,7 +978,7 @@ test('PostToolUse: batch advances only running target cursor and stops early on 
   assert.equal(waits[0].body.returnWhen, 'all_or_urgent');
   assert.equal(waits[0].body.targets.length, 1, 'only the unfinished target is continued');
   assert.equal(waits[0].body.targets[0].sessionId, runningSession);
-  assert.equal(waits[0].body.targets[0].sinceSeq, 1);
+  assert.equal(waits[0].body.targets[0].sinceSeq, 0);
   assert.equal(waits[0].body.targets[0].chunkId, 'chunkB');
 
   assert.equal(payload.waitId, waitId);
@@ -1346,7 +1296,7 @@ test('PostToolUse: dsh_create_session(waitTimeoutSec) çš„ still_running_budget è
   assert.equal(waits[0].path, '/bridge/wait-turn');
   assert.equal(waits[0].body.waitId, waitId);
   assert.equal(waits[0].body.sessionId, sessionId);
-  assert.equal(waits[0].body.sinceSeq, 1);
+  assert.equal(waits[0].body.sinceSeq, 0);
   assert.equal(waits[0].body.timeoutSec, 5);
   assert.equal(waits[0].body.prompt, undefined);
   assert.equal(waits[0].body.cwd, undefined);
