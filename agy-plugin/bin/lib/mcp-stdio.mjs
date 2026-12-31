@@ -79,8 +79,33 @@ export function startMcpStdioServer({
           try {
             result = await onToolCall(toolName, args);
           } catch (e) {
+            const body = e?.body && typeof e.body === 'object' && !Array.isArray(e.body) ? e.body : null;
+            const code =
+              typeof e?.code === 'string' && e.code
+                ? e.code
+                : body && typeof body.code === 'string' && body.code
+                  ? body.code
+                  : 'TOOL_ERROR';
+            const message = e?.message || String(e);
+            const revision =
+              e?.revision ?? body?.revision ?? body?.actualRevision ?? body?.currentRevision;
+            const field = e?.field ?? body?.field;
+            const detailParts = [];
+            if (typeof field === 'string' && field) detailParts.push(`field=${field}`);
+            if (revision !== undefined && revision !== null) detailParts.push(`revision=${revision}`);
+            const detailText = detailParts.length > 0 ? ` [${detailParts.join(', ')}]` : '';
             return ok(id, {
-              content: [{ type: 'text', text: `Tool error: ${e?.message || String(e)}` }],
+              content: [{ type: 'text', text: `Tool error: ${message}${detailText}` }],
+              structuredContent: {
+                ok: false,
+                code,
+                message,
+                error: message,
+                ...(e?.status !== undefined ? { status: e.status } : {}),
+                ...(revision !== undefined && revision !== null ? { revision } : {}),
+                ...(typeof field === 'string' && field ? { field } : {}),
+                ...(body ? { body } : {}),
+              },
               isError: true,
             });
           }

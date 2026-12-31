@@ -26,6 +26,7 @@ import {
   NODE_MIN_MAJOR,
   PLUGIN_SOURCE,
   REPO_ROOT,
+  UI_ARTIFACT_FILES,
   agyHome,
   collectFiles,
   describeProfileFailure,
@@ -43,6 +44,7 @@ import {
   sameContent,
   syncGlobalPermissions,
   toPosix,
+  validateUiArtifact,
   writeJsonVerified,
 } from './lib/bridge-install.mjs';
 
@@ -135,9 +137,14 @@ function preflight({ requireUi }) {
     problems.push(`Node.js 版本过低：${process.versions.node}（需要 >= ${NODE_MIN_MAJOR}）`);
   }
   if (requireUi) {
-    const html = join(AGY_PLUGIN_SOURCE, 'ui', 'cli-sessions.html');
-    if (!existsSync(html)) {
-      problems.push(`缺少 UI 产物：${html}\\n  → 在仓库根目录运行 npm run build:ui（仅贡献者需要；发行包已内置）`);
+    for (const rel of UI_ARTIFACT_FILES) {
+      const html = join(AGY_PLUGIN_SOURCE, ...rel.split('/'));
+      const checked = validateUiArtifact(html);
+      if (!checked.ok) {
+        problems.push(
+          `UI 产物检查失败：${html}（${checked.reason}）\n  → 在仓库根目录运行 npm run build:ui（仅贡献者需要；发行包已内置）`,
+        );
+      }
     }
   }
   return problems;

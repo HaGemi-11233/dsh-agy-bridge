@@ -6557,10 +6557,15 @@ export async function startBridgeServer(ctx, store, config = {}) {
   function bridgeSettingsFailure(result, status = 500) {
     const payload = result && typeof result === 'object' ? result : {};
     const code = trimStr(payload.code) || 'SETTINGS_UPDATE_FAILED';
-    return {
-      status: code === 'REVISION_CONFLICT' ? 409 : status,
-      body: { ...payload, ok: false, code },
-    };
+    const resolvedStatus =
+      code === 'REVISION_CONFLICT'
+        ? 409
+        : code === 'INVALID_PATCH' || code === 'INVALID_VALUE' || code === 'INVALID_REVISION'
+          ? 400
+          : status;
+    const body = { ...payload, ok: false, code };
+    if (payload.error instanceof Error) body.error = payload.error.message;
+    return { status: resolvedStatus, body };
   }
 
   function bridgeSettingsDerivedPatch(currentDoc, derivedDoc) {
@@ -6614,17 +6619,27 @@ export async function startBridgeServer(ctx, store, config = {}) {
     }
 
     if (action === 'patch') {
-      const patch = source.patch;
-      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-        return { status: 400, body: { ok: false, code: 'INVALID_PATCH', error: 'patch must be a JSON object' } };
+      const patch = {};
+      if (source.patch !== undefined) {
+        if (!source.patch || typeof source.patch !== 'object' || Array.isArray(source.patch)) {
+          return { status: 400, body: { ok: false, code: 'INVALID_PATCH', error: 'patch must be a JSON object' } };
+        }
+        Object.assign(patch, source.patch);
+      }
+      for (const field of ['basePreset', 'preset', 'overrides', 'unsetKeys', 'pinnedKeys', 'fieldActions']) {
+        if (Object.prototype.hasOwnProperty.call(source, field)) patch[field] = source[field];
+      }
+      if (Object.keys(patch).length === 0) {
+        return {
+          status: 400,
+          body: { ok: false, code: 'INVALID_PATCH', error: 'patch, preset, or batch fields are required' },
+        };
       }
       const result = patchSharedSettings(patch, {
         ...settingsIoOptions,
         ...(hasExpected ? { expectedRevision } : {}),
       });
-      if (result.ok !== true) {
-        return bridgeSettingsFailure(result, result.code === 'INVALID_PATCH' ? 400 : 500);
-      }
+      if (result.ok !== true) return bridgeSettingsFailure(result);
       return { status: 200, body: { ok: true, ...bridgeSettingsSnapshot(), changed: true } };
     }
 
@@ -6645,20 +6660,33 @@ export async function startBridgeServer(ctx, store, config = {}) {
       };
     }
     let derived;
+    let batchPatch;
     if (action === 'pin') {
       const key = trimStr(source.key);
       if (key === '') {
         return { status: 400, body: { ok: false, code: 'KEY_REQUIRED', error: 'key is required' } };
       }
       derived = pinSettingValue(currentDoc, key, source.value);
+      batchPatch = {
+        fieldActions: [{
+          type: 'pin',
+          key,
+          ...(source.value !== undefined ? { value: source.value } : {}),
+        }],
+      };
     } else if (action === 'restore') {
       const key = trimStr(source.key);
       if (key === '') {
         return { status: 400, body: { ok: false, code: 'KEY_REQUIRED', error: 'key is required' } };
       }
       derived = restoreSettingsInheritance(currentDoc, key);
+      batchPatch = { fieldActions: [{ type: 'inherit', key }] };
     } else {
-      const preset = (trimStr(source.preset) || trimStr(source.nextPreset)).toLowerCase();
+      const preset = (
+        trimStr(source.basePreset)
+        || trimStr(source.preset)
+        || trimStr(source.nextPreset)
+      ).toLowerCase();
       if (!['economy', 'balanced', 'turbo'].includes(preset)) {
         return {
           status: 400,
@@ -6671,18 +6699,40 @@ export async function startBridgeServer(ctx, store, config = {}) {
         };
       }
       derived = applyPresetSwitch(currentDoc, preset);
+      batchPatch = { basePreset: preset };
     }
-    const patch = bridgeSettingsDerivedPatch(currentDoc, derived);
-    if (Object.keys(patch).length === 0) {
+    const changed = bridgeSettingsDerivedPatch(currentDoc, derived);
+    if (Object.keys(changed).length === 0) {
       return { status: 200, body: { ok: true, ...bridgeSettingsSnapshot(), changed: false } };
     }
-    const result = patchSharedSettings(patch, {
+    const result = patchSharedSettings(batchPatch, {
       ...settingsIoOptions,
       expectedRevision: currentRevision,
-      replaceFields: Object.keys(patch),
     });
-    if (result.ok !== true) return bridgeSettingsFailure(result, 500);
+    if (result.ok !== true) return bridgeSettingsFailure(result);
     return { status: 200, body: { ok: true, ...bridgeSettingsSnapshot(), changed: true } };
+  }
+
+  function handleBridgeSettingsPreview(body) {
+    const source = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+    const nextPreset = (trimStr(source.nextPreset) || trimStr(source.preset)).toLowerCase();
+    if (!['economy', 'balanced', 'turbo'].includes(nextPreset)) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          code: 'INVALID_VALUE',
+          field: 'nextPreset',
+          error: 'nextPreset must be one of economy / balanced / turbo',
+        },
+      };
+    }
+    const current = readSharedSettings(settingsIoOptions);
+    const currentDoc = current && typeof current.settings === 'object' ? current.settings : {};
+    return {
+      status: 200,
+      body: { ok: true, preview: previewPresetSwitch(currentDoc, nextPreset, process.env) },
+    };
   }
 
   function bridgeSessionPreferenceView(sessionId) {
@@ -6860,7 +6910,38 @@ export async function startBridgeServer(ctx, store, config = {}) {
     return evidence;
   }
 
-  function handleBridgePilots(params) {
+  const BRIDGE_PILOT_GET_QUERY_KEYS = new Set(['action', 'pilotId', 'key', 'pilot']);
+
+  function handleBridgePilotsGet(query) {
+    const source = query && typeof query === 'object' && !Array.isArray(query) ? query : {};
+    for (const key of Object.keys(source)) {
+      if (BRIDGE_PILOT_GET_QUERY_KEYS.has(key)) continue;
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          code: 'FORBIDDEN_GET_PARAM',
+          field: key,
+          error: `GET /bridge/pilots does not accept write or unknown parameter "${key}"`,
+        },
+      };
+    }
+    const action = trimStr(source.action).toLowerCase() || 'status';
+    if (action !== 'status') {
+      return {
+        status: 405,
+        body: {
+          ok: false,
+          code: 'READ_ONLY_ROUTE',
+          field: 'action',
+          error: `GET /bridge/pilots only supports action=status (got "${action}"); use POST for writes`,
+        },
+      };
+    }
+    return handleBridgePilotsPost({ ...source, action: 'status' });
+  }
+
+  function handleBridgePilotsPost(params) {
     const source = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
     const action = trimStr(source.action).toLowerCase() || 'status';
     if (action === 'status') {
@@ -6990,10 +7071,11 @@ export async function startBridgeServer(ctx, store, config = {}) {
       // shared Tier-0 artifact): GET settings / sessions-manage / pilots need
       // only the read secret; their POST counterparts keep the exec domain.
       const isBatchDReadRoute =
-        req.method === 'GET' &&
-        (url.pathname === '/bridge/settings' ||
-          url.pathname === '/bridge/sessions/manage' ||
-          url.pathname === '/bridge/pilots');
+        (req.method === 'GET' &&
+          (url.pathname === '/bridge/settings' ||
+            url.pathname === '/bridge/sessions/manage' ||
+            url.pathname === '/bridge/pilots')) ||
+        (req.method === 'POST' && url.pathname === '/bridge/settings/preview');
       const requiredDomain =
         url.pathname === '/bridge/health' ||
         isReadonlyRoute ||
@@ -7408,6 +7490,11 @@ export async function startBridgeServer(ctx, store, config = {}) {
         const out = await handleBridgeSettingsPost(body);
         return sendJson(res, out.status, out.body);
       }
+      if (url.pathname === '/bridge/settings/preview' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = handleBridgeSettingsPreview(body);
+        return sendJson(res, out.status, out.body);
+      }
       if (url.pathname === '/bridge/sessions/manage' && req.method === 'GET') {
         const out = await handleBridgeSessionsManageGet(url);
         return sendJson(res, out.status, out.body);
@@ -7422,9 +7509,13 @@ export async function startBridgeServer(ctx, store, config = {}) {
         const out = await handleBridgeHandoffDraft(body);
         return sendJson(res, out.status, out.body);
       }
-      if (url.pathname === '/bridge/pilots' && (req.method === 'GET' || req.method === 'POST')) {
-        const params = req.method === 'GET' ? queryObject(url) : await readJsonBody(req);
-        const out = handleBridgePilots(params);
+      if (url.pathname === '/bridge/pilots' && req.method === 'GET') {
+        const out = handleBridgePilotsGet(queryObject(url));
+        return sendJson(res, out.status, out.body);
+      }
+      if (url.pathname === '/bridge/pilots' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = handleBridgePilotsPost(body);
         return sendJson(res, out.status, out.body);
       }
 

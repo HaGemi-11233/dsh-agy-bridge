@@ -26,6 +26,30 @@ export const NODE_MIN_MAJOR = 20;
 export const AGY_PLUGIN_PRIMARY = 'dsh-agy-bridge';
 export const AGY_PLUGIN_LEGACY = 'dsh-bridge';
 
+/** 随 AGY 插件一起安装 / 打包 / 体检的运行时 UI 产物（相对 agy-plugin/）。 */
+export const UI_ARTIFACT_FILES = Object.freeze(['ui/cli-sessions.html', 'ui/settings.html']);
+export const UI_ARTIFACT_MIN_BYTES = 5 * 1024;
+
+/** 校验单个单文件 UI 产物：存在、非截断、未转义的 </script 恰好一处。 */
+export function validateUiArtifact(file) {
+  if (!existsSync(file)) return { ok: false, reason: '文件缺失' };
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (err) {
+    return { ok: false, reason: `无法读取：${err.message}` };
+  }
+  const size = Buffer.byteLength(text, 'utf8');
+  if (size < UI_ARTIFACT_MIN_BYTES) {
+    return { ok: false, reason: `体积仅 ${formatBytes(size)}（应 > 5 KB，可能是被截断的产物）`, size };
+  }
+  const closers = (text.match(/<\/script/gi) || []).length;
+  if (closers !== 1) {
+    return { ok: false, reason: `出现 ${closers} 处 </script（应恰好 1 处，其余需转义）`, size };
+  }
+  return { ok: true, size, closers };
+}
+
 /** DSH 根目录（默认 ~/.dsh，可用 DSH_BRIDGE_DSH_HOME 覆盖）。 */
 export function dshHome() {
   const override = String(process.env.DSH_BRIDGE_DSH_HOME || '').trim();

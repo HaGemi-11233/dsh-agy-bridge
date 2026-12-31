@@ -340,7 +340,7 @@ const SETTINGS_META_KEYS = new Set(['revision', 'schemaVersion', 'presetVersion'
 function diffLeafFields(current, next, out = {}) {
   if (!isPlainObject(next)) return out;
   for (const key of Object.keys(next)) {
-    if (UNSAFE_KEYS.has(key) || SETTINGS_META_KEYS.has(key)) continue;
+    if (UNSAFE_KEYS.has(key) || (SETTINGS_META_KEYS.has(key) && key !== 'presetVersion')) continue;
     const nextValue = next[key];
     if (nextValue === undefined) continue;
     const currentValue = isPlainObject(current) ? current[key] : undefined;
@@ -374,8 +374,22 @@ export function updateSharedSettings(desired, opts = {}) {
     for (const field of ['overrides']) {
       if (!Object.prototype.hasOwnProperty.call(desired, field)) continue;
       if (!isPlainObject(desired[field])) continue;
-      if (deepEqualJson(current.settings[field], desired[field])) continue;
-      diff[field] = cloneJson(desired[field]);
+      const before = isPlainObject(current.settings[field]) ? current.settings[field] : {};
+      const after = desired[field];
+      const overrideDiff = {};
+      let changed = false;
+      for (const key of Object.keys(before)) {
+        if (Object.prototype.hasOwnProperty.call(after, key)) continue;
+        overrideDiff[key] = null;
+        changed = true;
+      }
+      for (const [key, value] of Object.entries(after)) {
+        if (deepEqualJson(before[key], value)) continue;
+        overrideDiff[key] = cloneJson(value);
+        changed = true;
+      }
+      if (changed) diff[field] = overrideDiff;
+      else delete diff[field];
     }
     if (Object.keys(diff).length === 0) {
       return {
@@ -421,36 +435,119 @@ export function patchSharedSettings(patch, opts = {}) {
   const paths = resolveSettingsPaths(ioOpts);
   const current = readSharedSettings(ioOpts);
   const currentRevision = current.revision;
+  const patchExpected =
+    patch.expectedRevision !== undefined && patch.expectedRevision !== null
+      ? Number(patch.expectedRevision)
+      : undefined;
+  const effectiveExpected = expectedRevision !== undefined ? expectedRevision : patchExpected;
 
-  if (expectedRevision !== undefined && expectedRevision !== currentRevision) {
-    return { ok: false, code: 'REVISION_CONFLICT', currentRevision };
+  if (effectiveExpected !== undefined && effectiveExpected !== currentRevision) {
+    return {
+      ok: false,
+      code: 'REVISION_CONFLICT',
+      currentRevision,
+    };
   }
 
   let nextSettings;
   try {
-    const merged = mergeLeafFields(current.settings, patch);
-    const replacements = new Set(['overrides']);
+    let next = cloneJson(current.settings);
+    const actions = Array.isArray(patch.fieldActions) ? patch.fieldActions : [];
+    const unsetKeys = Array.isArray(patch.unsetKeys) ? patch.unsetKeys : [];
+
+    if (Object.prototype.hasOwnProperty.call(patch, 'pinnedKeys')) {
+      unifiedWritePinnedKeys(next, unifiedNormalizePinnedKeys(patch.pinnedKeys));
+    }
+    for (const action of actions) {
+      const type = unifiedFieldActionType(action);
+      if (type === 'pin') unifiedAddPinnedKey(next, action.key);
+      else if (type === 'unpin' || type === 'inherit') unifiedRemovePinnedKey(next, action.key);
+    }
+
+    const hasBasePreset =
+      Object.prototype.hasOwnProperty.call(patch, 'basePreset')
+      || Object.prototype.hasOwnProperty.call(patch, 'preset');
+    const basePreset = Object.prototype.hasOwnProperty.call(patch, 'basePreset')
+      ? patch.basePreset
+      : patch.preset;
+    if (hasBasePreset) {
+      next = applyPresetSwitch(next, basePreset);
+    }
+
+    for (const action of actions) {
+      const type = unifiedFieldActionType(action);
+      const key = action.key;
+      if (type === 'inherit') {
+        unifiedRemoveInheritance(next, key);
+      } else if (type === 'unpin') {
+        unifiedRemovePinnedKey(next, key);
+      } else if (type === 'pin') {
+        let value = action.value;
+        if (value === undefined || value === null) {
+          const baseInfo = unifiedReadBasePreset(next);
+          value = unifiedResolveSavedValue(next, key, baseInfo).value;
+        }
+        if (value !== undefined) unifiedSetOverrideValue(next, key, value);
+        unifiedAddPinnedKey(next, key);
+      } else if (action.value === undefined || action.value === null) {
+        unifiedRemoveInheritance(next, key);
+      } else {
+        unifiedSetOverrideValue(next, key, action.value);
+      }
+    }
+
+    if (isPlainObject(patch.overrides)) unifiedApplyOverrideEntries(next, patch.overrides);
+    for (const key of unsetKeys) {
+      if (typeof key === 'string' && key.trim() !== '') unifiedRemoveInheritance(next, key.trim());
+    }
+
+    const leafPatch = {};
+    const handled = new Set([
+      'basePreset',
+      'preset',
+      'overrides',
+      'pinnedKeys',
+      'unsetKeys',
+      'fieldActions',
+      'expectedRevision',
+    ]);
+    for (const [key, value] of Object.entries(patch)) {
+      if (
+        handled.has(key)
+        || (SETTINGS_META_KEYS.has(key) && key !== 'presetVersion')
+        || UNSAFE_KEYS.has(key)
+      ) {
+        continue;
+      }
+      if (value === undefined) continue;
+      leafPatch[key] = cloneJson(value);
+    }
+    next = mergeLeafFields(next, leafPatch);
+
+    const replacements = new Set();
     if (Array.isArray(replaceFields)) {
       for (const field of replaceFields) {
         if (typeof field === 'string' && field.trim() !== '') replacements.add(field.trim());
       }
     }
     for (const field of replacements) {
+      if (field === 'overrides' || handled.has(field)) continue;
       if (!Object.prototype.hasOwnProperty.call(patch, field)) continue;
-      if (SETTINGS_META_KEYS.has(field)) continue;
-      merged[field] = cloneJson(patch[field]);
+      if (SETTINGS_META_KEYS.has(field) && field !== 'presetVersion') continue;
+      next[field] = cloneJson(patch[field]);
     }
+
     const nextRevision = currentRevision + 1;
     nextSettings = {
-      ...merged,
+      ...next,
       schemaVersion:
-        Number.isInteger(merged.schemaVersion) && merged.schemaVersion > 0
-          ? merged.schemaVersion
+        Number.isInteger(next.schemaVersion) && next.schemaVersion > 0
+          ? next.schemaVersion
           : SETTINGS_SCHEMA_VERSION,
       presetVersion:
-        merged.presetVersion === undefined || merged.presetVersion === null
+        next.presetVersion === undefined || next.presetVersion === null
           ? DEFAULT_PRESET_VERSION
-          : merged.presetVersion,
+          : next.presetVersion,
       revision: nextRevision,
     };
   } catch (error) {
@@ -2073,15 +2170,211 @@ export function restoreSettingsInheritance(doc, key) {
   return document;
 }
 
+const UNIFIED_FIELD_ACTION_TYPES = new Set(['override', 'pin', 'unpin', 'inherit', 'restore']);
+const UNIFIED_FIELD_NUMBER_RANGES = Object.freeze({
+  'modeBudget.maxRounds': { min: 1, max: 1000 },
+  'modeBudget.maxToolCallsPerTurn': { min: 1, max: 100000 },
+  'modeBudget.maxContextTokens': { min: 1000, max: 2000000 },
+  'modeBudget.softWarnTokens': { min: 1, max: 2000000 },
+  'modeBudget.rateLimitNudgeAfterCalls': { min: 1, max: 100000 },
+  'modeBudget.repoSwitchNudgeAfterTokens': { min: 1, max: 2000000 },
+  'endpointQuota.agy.tokenBudget': { min: 0, max: 1000000000000 },
+  'endpointQuota.agy.requestSoftLimit': { min: 0, max: 1000000000 },
+  'endpointQuota.codex.tokenBudget': { min: 0, max: 1000000000000 },
+  'endpointQuota.codex.requestSoftLimit': { min: 0, max: 1000000000 },
+  'collabWait.maxWaitMs': { min: 1, max: 86400000 },
+  'collabWait.pollIntervalMs': { min: 1, max: 3600000 },
+  'collabWait.userQuestionDebounceMs': { min: 0, max: 600000 },
+  'collabWait.peerReviewTimeoutMs': { min: 1, max: 86400000 },
+});
+
+/** @param {unknown} action */
+function unifiedFieldActionType(action) {
+  const raw = action && typeof action === 'object' && typeof action.type === 'string'
+    ? action.type.trim().toLowerCase()
+    : '';
+  return raw === 'restore' ? 'inherit' : raw;
+}
+
+/** @param {unknown} values */
+function unifiedNormalizePinnedKeys(values) {
+  const keys = [];
+  if (!Array.isArray(values)) return keys;
+  for (const item of values) {
+    if (typeof item !== 'string') continue;
+    const key = item.trim();
+    if (key === '' || keys.includes(key)) continue;
+    keys.push(key);
+  }
+  return keys;
+}
+
+/** @param {Record<string, any>} document @param {string[]} keys */
+function unifiedWritePinnedKeys(document, keys) {
+  document.pinnedKeys = keys.slice();
+  if (Array.isArray(document.pins)) document.pins = keys.slice();
+}
+
+/** @param {Record<string, any>} document @param {string} key */
+function unifiedAddPinnedKey(document, key) {
+  if (typeof key !== 'string' || key.trim() === '') return;
+  const keys = unifiedReadPinnedKeys(document);
+  const clean = key.trim();
+  if (!keys.includes(clean)) keys.push(clean);
+  unifiedWritePinnedKeys(document, keys);
+}
+
+/** @param {Record<string, any>} document @param {string} key */
+function unifiedRemovePinnedKey(document, key) {
+  if (typeof key !== 'string' || key.trim() === '') return;
+  const clean = key.trim();
+  const pinned = unifiedReadPinnedKeys(document).filter((item) => item !== clean);
+  if (Array.isArray(document.pinnedKeys)) document.pinnedKeys = pinned;
+  else if (Array.isArray(document.pins)) document.pins = pinned;
+}
+
+/** @param {Record<string, any>} document @param {string} key @param {unknown} value */
+function unifiedSetOverrideValue(document, key, value) {
+  if (!unifiedIsPlainObject(document.overrides)) document.overrides = {};
+  unifiedDeleteOverride(document, key);
+  document.overrides[key] = unifiedClone(value);
+}
+
+/** @param {Record<string, any>} document @param {string} key */
+function unifiedRemoveInheritance(document, key) {
+  if (typeof key !== 'string' || key.trim() === '') return;
+  const clean = key.trim();
+  unifiedDeleteOverride(document, clean);
+  if (clean !== 'basePreset') unifiedDeleteDocumentPath(document, clean);
+  unifiedRemovePinnedKey(document, clean);
+}
+
+/** @param {Record<string, any>} document @param {Record<string, any>} entries */
+function unifiedApplyOverrideEntries(document, entries) {
+  if (!unifiedIsPlainObject(entries)) return;
+  for (const [key, value] of Object.entries(entries)) {
+    if (value === undefined) continue;
+    if (value === null) {
+      unifiedRemoveInheritance(document, key);
+      continue;
+    }
+    const isContainer =
+      unifiedIsPlainObject(value)
+      && !unifiedFindFieldDefinition(key)
+      && UNIFIED_FIELD_DEFINITIONS.some((definition) => definition.key.startsWith(`${key}.`));
+    if (isContainer) unifiedApplyOverrideEntries(document, value);
+    else unifiedSetOverrideValue(document, key, value);
+  }
+}
+
+/** @param {string} key @param {unknown} value */
+function unifiedFieldValueError(key, value) {
+  const definition = unifiedFindFieldDefinition(key);
+  if (!definition) return null;
+  if (definition.key === 'tokenUsageMode') {
+    const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    if (!TOKEN_USAGE_MODE_SET.has(text) && !TOKEN_USAGE_OFF_ALIASES.has(text)) {
+      return {
+        ok: false,
+        code: 'INVALID_VALUE',
+        field: key,
+        error: `tokenUsageMode must be one of ${TOKEN_USAGE_MODES.join(' / ')}`,
+      };
+    }
+    return null;
+  }
+  if (definition.type === 'boolean') {
+    if (typeof value !== 'boolean') {
+      return { ok: false, code: 'INVALID_VALUE', field: key, error: `${key} must be a boolean` };
+    }
+    return null;
+  }
+  if (definition.type === 'number') {
+    if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value)) {
+      return { ok: false, code: 'INVALID_VALUE', field: key, error: `${key} must be an integer` };
+    }
+    const range = UNIFIED_FIELD_NUMBER_RANGES[key];
+    const min = range ? range.min : 0;
+    const max = range ? range.max : Number.MAX_SAFE_INTEGER;
+    if (value < min || value > max) {
+      return {
+        ok: false,
+        code: 'INVALID_VALUE',
+        field: key,
+        error: `${key} must be an integer between ${min} and ${max}`,
+      };
+    }
+    return null;
+  }
+  if (definition.type === 'select') {
+    if (typeof value !== 'string') {
+      return { ok: false, code: 'INVALID_VALUE', field: key, error: `${key} must be a string option` };
+    }
+    if (Array.isArray(definition.options) && !definition.options.includes(value)) {
+      return {
+        ok: false,
+        code: 'INVALID_VALUE',
+        field: key,
+        error: `${key} must be one of ${definition.options.join(' / ')}`,
+      };
+    }
+    return null;
+  }
+  if (definition.type === 'text') {
+    if (typeof value !== 'string') {
+      return { ok: false, code: 'INVALID_VALUE', field: key, error: `${key} must be a string` };
+    }
+    return null;
+  }
+  if (definition.type === 'json') {
+    if (!(value === null || typeof value === 'boolean' || Array.isArray(value) || unifiedIsPlainObject(value))) {
+      return {
+        ok: false,
+        code: 'INVALID_VALUE',
+        field: key,
+        error: `${key} must be a JSON value (boolean, null, array, or object)`,
+      };
+    }
+    return null;
+  }
+  return null;
+}
+
+/** @param {Record<string, any>} entries @param {string} [prefix] */
+function unifiedValidateOverrideEntries(entries, prefix = '') {
+  if (!unifiedIsPlainObject(entries)) return null;
+  for (const [rawKey, value] of Object.entries(entries)) {
+    if (value === undefined || value === null) continue;
+    const key = prefix === '' ? rawKey : `${prefix}.${rawKey}`;
+    if (unifiedIsPlainObject(value)) {
+      const hasNestedFields = UNIFIED_FIELD_DEFINITIONS.some((definition) =>
+        definition.key.startsWith(`${key}.`),
+      );
+      if (hasNestedFields) {
+        const nested = unifiedValidateOverrideEntries(value, key);
+        if (nested) return nested;
+        continue;
+      }
+    }
+    const error = unifiedFieldValueError(key, value);
+    if (error) return error;
+  }
+  return null;
+}
+
 /**
- * Validate the C1 fields inside a leaf patch. Unknown fields stay permitted
- * (for other ends / future fields) and are never flattened.
+ * Validate the batch fields inside a patch. Unknown leaf fields stay permitted
+ * (for other ends / future fields) and are never flattened. Known fields are
+ * validated by type and range, including values inside `overrides` and
+ * `fieldActions`.
  *
  * @param {unknown} patch
  */
 function validateUnifiedSettingsPatch(patch) {
   if (!unifiedIsPlainObject(patch)) return { ok: true };
-  if (unifiedHasOwn(patch, 'basePreset')) {
+  const hasBasePreset = unifiedHasOwn(patch, 'basePreset');
+  const hasPreset = unifiedHasOwn(patch, 'preset');
+  if (hasBasePreset) {
     const value = patch.basePreset;
     if (typeof value !== 'string' || !UNIFIED_PRESET_ORDER.includes(value)) {
       return {
@@ -2092,13 +2385,36 @@ function validateUnifiedSettingsPatch(patch) {
       };
     }
   }
-  if (unifiedHasOwn(patch, 'overrides') && !unifiedIsPlainObject(patch.overrides)) {
-    return {
-      ok: false,
-      code: 'INVALID_VALUE',
-      field: 'overrides',
-      error: 'overrides must be a JSON object (sparse override map)',
-    };
+  if (hasPreset) {
+    const value = patch.preset;
+    if (typeof value !== 'string' || !UNIFIED_PRESET_ORDER.includes(value)) {
+      return {
+        ok: false,
+        code: 'INVALID_VALUE',
+        field: 'preset',
+        error: `preset must be one of ${UNIFIED_PRESET_ORDER.join(' / ')}`,
+      };
+    }
+    if (hasBasePreset && patch.basePreset !== value) {
+      return {
+        ok: false,
+        code: 'INVALID_VALUE',
+        field: 'basePreset',
+        error: 'basePreset and preset must not disagree',
+      };
+    }
+  }
+  if (unifiedHasOwn(patch, 'overrides')) {
+    if (!unifiedIsPlainObject(patch.overrides)) {
+      return {
+        ok: false,
+        code: 'INVALID_VALUE',
+        field: 'overrides',
+        error: 'overrides must be a JSON object (sparse override map)',
+      };
+    }
+    const overrideError = unifiedValidateOverrideEntries(patch.overrides);
+    if (overrideError) return overrideError;
   }
   if (unifiedHasOwn(patch, 'pinnedKeys')) {
     const keys = patch.pinnedKeys;
@@ -2110,6 +2426,103 @@ function validateUnifiedSettingsPatch(patch) {
         error: 'pinnedKeys must be an array of field key strings',
       };
     }
+  }
+  if (unifiedHasOwn(patch, 'unsetKeys')) {
+    const keys = patch.unsetKeys;
+    if (!Array.isArray(keys) || keys.some((item) => typeof item !== 'string' || item.trim() === '')) {
+      return {
+        ok: false,
+        code: 'INVALID_VALUE',
+        field: 'unsetKeys',
+        error: 'unsetKeys must be an array of non-empty field key strings',
+      };
+    }
+  }
+  if (unifiedHasOwn(patch, 'fieldActions')) {
+    const actions = patch.fieldActions;
+    if (!Array.isArray(actions)) {
+      return {
+        ok: false,
+        code: 'INVALID_VALUE',
+        field: 'fieldActions',
+        error: 'fieldActions must be an array of { type, key, value? } objects',
+      };
+    }
+    for (const action of actions) {
+      if (!unifiedIsPlainObject(action)) {
+        return {
+          ok: false,
+          code: 'INVALID_VALUE',
+          field: 'fieldActions',
+          error: 'fieldActions entries must be objects',
+        };
+      }
+      const rawType = typeof action.type === 'string' ? action.type.trim().toLowerCase() : '';
+      if (!UNIFIED_FIELD_ACTION_TYPES.has(rawType)) {
+        return {
+          ok: false,
+          code: 'INVALID_VALUE',
+          field: 'fieldActions',
+          error: `fieldActions type must be one of ${[...UNIFIED_FIELD_ACTION_TYPES].join(' / ')}`,
+        };
+      }
+      if (typeof action.key !== 'string' || action.key.trim() === '') {
+        return {
+          ok: false,
+          code: 'INVALID_VALUE',
+          field: 'fieldActions',
+          error: 'fieldActions key must be a non-empty field key string',
+        };
+      }
+      if (action.value !== undefined && action.value !== null) {
+        const valueError = unifiedFieldValueError(action.key.trim(), action.value);
+        if (valueError) return valueError;
+      }
+    }
+  }
+  if (unifiedHasOwn(patch, 'expectedRevision')) {
+    const expected = Number(patch.expectedRevision);
+    if (!Number.isInteger(expected) || expected < 0) {
+      return {
+        ok: false,
+        code: 'INVALID_REVISION',
+        field: 'expectedRevision',
+        error: 'expectedRevision must be a non-negative integer',
+      };
+    }
+  }
+  if (unifiedHasOwn(patch, 'presetVersion')) {
+    const presetVersion = patch.presetVersion;
+    if (!Number.isInteger(presetVersion) || presetVersion < 0) {
+      return {
+        ok: false,
+        code: 'INVALID_VALUE',
+        field: 'presetVersion',
+        error: 'presetVersion must be a non-negative integer',
+      };
+    }
+  }
+
+  const skipped = new Set([
+    'basePreset',
+    'preset',
+    'overrides',
+    'pinnedKeys',
+    'unsetKeys',
+    'fieldActions',
+    'expectedRevision',
+    'tokenUsageMode',
+    'progressRules',
+  ]);
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined || skipped.has(key) || SETTINGS_META_KEYS.has(key)) continue;
+    if (unifiedIsPlainObject(value)) {
+      const nestedError = unifiedValidateOverrideEntries(value, key);
+      if (nestedError) return nestedError;
+      continue;
+    }
+    const valueError = unifiedFieldValueError(key, value);
+    if (valueError) return valueError;
   }
   return { ok: true };
 }

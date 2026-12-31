@@ -1,50 +1,168 @@
-import esbuild from 'esbuild';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, '..');
-const entryJs = resolve(rootDir, 'agy-plugin', 'ui', 'src', 'main.mjs');
-const entryCss = resolve(rootDir, 'agy-plugin', 'ui', 'src', 'styles.css');
-const outHtml = resolve(rootDir, 'agy-plugin', 'ui', 'cli-sessions.html');
+const uiDir = join(rootDir, 'agy-plugin', 'ui');
+const srcDir = join(uiDir, 'src');
 
-const jsResult = await esbuild.build({
-  entryPoints: [entryJs],
-  bundle: true,
-  format: 'esm',
-  platform: 'browser',
-  target: ['es2022'],
-  minify: true,
-  write: false,
-});
-
-const rawJs = jsResult.outputFiles[0].text;
 // 双端仓（无对端 CLI）的 UI 产物严禁夹带对端工具调用前缀。
 const forbiddenToolPrefix = ['co', 'dex'].join('') + '_';
-if (rawJs.includes(forbiddenToolPrefix)) {
-  throw new Error(`UI bundle must not contain ${forbiddenToolPrefix} tool calls`);
-}
-// Prevent closing </script> inside bundled strings from breaking HTML parsing
-const safeJs = rawJs.replace(/<\/script/gi, '<\\/script');
-const css = readFileSync(entryCss, 'utf8');
 
-const html = `<!doctype html>
+// 会话控制台专属 DOM 标记：设置页产物中绝不允许出现。
+const SESSION_ONLY_MARKERS = Object.freeze([
+  'data-manager-action',
+  'data-attention-session',
+  'data-toggle-archived',
+  'data-dispatch-history',
+  'data-handoff-action',
+  'data-quote-card',
+  'data-billing-notice',
+]);
+
+/**
+ * Resolve esbuild from this repo first, then from the sibling repo's
+ * node_modules. The tri repo keeps esbuild as a devDependency; the fallback
+ * keeps `npm run build:ui` usable when only one side has installed deps.
+ */
+async function loadEsbuild() {
+  const tried = [];
+  const candidates = [
+    process.env.DSH_ESBUILD_ENTRY || '',
+    join(rootDir, 'node_modules', 'esbuild'),
+    resolve(rootDir, '..', 'dsh-agy-bridge', 'node_modules', 'esbuild'),
+    resolve(rootDir, '..', 'dsh-agy-codex', 'node_modules', 'esbuild'),
+  ].filter((value) => typeof value === 'string' && value !== '');
+
+  try {
+    const mod = await import('esbuild');
+    const api = mod && mod.default ? mod.default : mod;
+    if (api && typeof api.build === 'function') return api;
+  } catch (error) {
+    tried.push(`esbuild: ${error.message}`);
+  }
+
+  for (const candidate of candidates) {
+    const packageFile = join(candidate, 'package.json');
+    if (!existsSync(packageFile)) continue;
+    let entry = join(candidate, 'lib', 'main.js');
+    try {
+      const pkg = JSON.parse(readFileSync(packageFile, 'utf8'));
+      if (typeof pkg.main === 'string' && pkg.main) entry = join(candidate, pkg.main);
+    } catch {
+      /* fall back to lib/main.js */
+    }
+    if (!existsSync(entry)) continue;
+    try {
+      const mod = await import(pathToFileURL(entry).href);
+      const api = mod && mod.default ? mod.default : mod;
+      if (api && typeof api.build === 'function') return api;
+    } catch (error) {
+      tried.push(`${entry}: ${error.message}`);
+    }
+  }
+
+  throw new Error(
+    `esbuild is required to build the UI. Run "npm install" in the repo root. Tried: ${tried.join('; ') || candidates.join(', ') || '(none)'}`,
+  );
+}
+
+const esbuild = await loadEsbuild();
+
+function escapeClosingTag(text, tag) {
+  return text.replace(new RegExp(`</${tag}`, 'gi'), `<\\/${tag}`);
+}
+
+function assertNoPeerToolCalls(text, label) {
+  if (text.includes(forbiddenToolPrefix)) {
+    throw new Error(`${label} bundle must not contain ${forbiddenToolPrefix} tool calls`);
+  }
+}
+
+async function bundle(entryFile, label) {
+  const result = await esbuild.build({
+    entryPoints: [entryFile],
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    target: ['es2022'],
+    minify: true,
+    write: false,
+    metafile: true,
+  });
+  const output = result.outputFiles && result.outputFiles[0];
+  if (!output) throw new Error(`${label} bundle produced no output`);
+  assertNoPeerToolCalls(output.text, label);
+  return { text: output.text, metafile: result.metafile || {} };
+}
+
+function assertSettingsIsolation(settingsBundle) {
+  const inputs = Object.keys(settingsBundle.metafile.inputs || {}).map((entry) =>
+    String(entry).replace(/\\/g, '/'),
+  );
+  const forbiddenInputs = inputs.filter((entry) => /(?:^|\/)(?:main\.mjs|styles\.css)$/.test(entry));
+  if (forbiddenInputs.length) {
+    throw new Error(`settings page must not bundle session entries: ${forbiddenInputs.join(', ')}`);
+  }
+  for (const marker of SESSION_ONLY_MARKERS) {
+    if (settingsBundle.text.includes(marker)) {
+      throw new Error(`settings page must not contain session-only marker: ${marker}`);
+    }
+  }
+}
+
+function renderHtml({ app, title, rootId, css, js }) {
+  const safeCss = escapeClosingTag(css, 'style');
+  const safeJs = escapeClosingTag(js, 'script');
+  return `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="dsh-app" content="cli-sessions" />
-  <title>CLI 会话 (DSH)</title>
-  <style>${css}</style>
+  <meta name="dsh-app" content="${app}" />
+  <title>${title}</title>
+  <style>${safeCss}</style>
 </head>
 <body>
-  <div id="app"></div>
+  <div id="${rootId}"></div>
   <script type="module">${safeJs}</script>
 </body>
 </html>
 `;
+}
 
-mkdirSync(dirname(outHtml), { recursive: true });
-writeFileSync(outHtml, html, 'utf8');
-console.log(`Built ${outHtml} (${Buffer.byteLength(html, 'utf8')} bytes)`);
+const session = await bundle(join(srcDir, 'main.mjs'), 'cli-sessions');
+const sessionCss = readFileSync(join(srcDir, 'styles.css'), 'utf8');
+const sessionHtml = renderHtml({
+  app: 'cli-sessions',
+  title: 'CLI 会话 (DSH)',
+  rootId: 'app',
+  css: sessionCss,
+  js: session.text,
+});
+
+const settings = await bundle(join(srcDir, 'settings-main.mjs'), 'settings');
+assertSettingsIsolation(settings);
+const settingsCss = readFileSync(join(srcDir, 'settings.css'), 'utf8');
+const settingsHtml = renderHtml({
+  app: 'settings',
+  title: 'Bridge 设置 (DSH)',
+  rootId: 'settings-app',
+  css: settingsCss,
+  js: settings.text,
+});
+
+if (!settingsHtml.includes('<div id="settings-app"></div>')) {
+  throw new Error('settings HTML must expose the settings-app mount point');
+}
+
+mkdirSync(uiDir, { recursive: true });
+const outputs = [
+  [join(uiDir, 'cli-sessions.html'), sessionHtml],
+  [join(uiDir, 'settings.html'), settingsHtml],
+];
+for (const [file, html] of outputs) {
+  writeFileSync(file, html, 'utf8');
+  console.log(`Built ${file} (${Buffer.byteLength(html, 'utf8')} bytes)`);
+}

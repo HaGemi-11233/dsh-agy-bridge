@@ -16,7 +16,8 @@
  * 目标根目录可用 DSH_BRIDGE_AGY_HOME 覆盖（默认 ~/.gemini），便于沙箱单测。
  *
  * 同步清单（保留目录结构）：
- *   hooks.json、mcp_config.json、plugin.json、bin/（递归）、rules/（递归）、ui/cli-sessions.html
+ *   hooks.json、mcp_config.json、plugin.json、bin/（递归）、rules/（递归）、
+ *   ui/cli-sessions.html、ui/settings.html
  *
  * `bin/` 走**整目录递归**收集，因此 `bin/lib/` 下的客户端模块（如
  * `bin/lib/sparse-response.mjs` 稀疏回传、`bin/lib/bridge-client.mjs`、
@@ -40,7 +41,15 @@ const AGY_HOME = process.env.DSH_BRIDGE_AGY_HOME
 const PLUGINS_ROOT = join(AGY_HOME, 'config', 'plugins');
 const PRIMARY_NAME = 'dsh-agy-bridge';
 const LEGACY_NAME = 'dsh-bridge';
-const ITEMS = ['hooks.json', 'mcp_config.json', 'plugin.json', 'bin', 'rules', 'ui/cli-sessions.html'];
+const ITEMS = [
+  'hooks.json',
+  'mcp_config.json',
+  'plugin.json',
+  'bin',
+  'rules',
+  'ui/cli-sessions.html',
+  'ui/settings.html',
+];
 /**
  * 客户端硬依赖：缺任何一个，AGY 侧 MCP 进程都会在 import 阶段直接崩（而不是降级），
  * 所以必须在写入前拦住。`bin` 是递归收集，这两个文件正常情况下必然在清单里。

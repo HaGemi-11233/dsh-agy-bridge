@@ -31,6 +31,7 @@ import {
   NODE_MIN_MAJOR,
   PLUGIN_SOURCE,
   REPO_ROOT,
+  UI_ARTIFACT_FILES,
   agyHome,
   collectFiles,
   dshHome,
@@ -44,6 +45,7 @@ import {
   realpathOrNull,
   isDirLink,
   toPosix,
+  validateUiArtifact,
 } from './lib/bridge-install.mjs';
 import { probeCapabilities } from '../dsh-plugin/lib/capability-handshake.mjs';
 import { computePluginBuildId } from '../dsh-plugin/lib/code-freshness.mjs';
@@ -499,20 +501,7 @@ function checkBuiltinFastShell(checks, ctx) {
 
 /** UI 产物合法性：存在、> 5 KB、且除收尾标签外没有未转义的 </script。 */
 function validateUiHtml(file) {
-  if (!existsSync(file)) return { ok: false, reason: '文件缺失' };
-  let text;
-  try {
-    text = readFileSync(file, 'utf8');
-  } catch (err) {
-    return { ok: false, reason: `无法读取：${err.message}` };
-  }
-  const size = Buffer.byteLength(text, 'utf8');
-  if (size < 5 * 1024) return { ok: false, reason: `体积仅 ${formatBytes(size)}（应 > 5 KB，可能是被截断的产物）`, size };
-  const closers = (text.match(/<\/script/gi) || []).length;
-  if (closers !== 1) {
-    return { ok: false, reason: `出现 ${closers} 处 </script（应恰好 1 处，其余需转义）`, size };
-  }
-  return { ok: true, size };
+  return validateUiArtifact(file);
 }
 
 function readMountEntry(pluginsFile) {
@@ -751,18 +740,27 @@ function checkAgyPlugin(checks, ctx) {
   ctx.installed = installed;
 
   const repoUi = validateUiHtml(join(AGY_PLUGIN_SOURCE, 'ui', 'cli-sessions.html'));
+  const repoSettingsUi = validateUiHtml(join(AGY_PLUGIN_SOURCE, 'ui', 'settings.html'));
+  const repoUiOk = repoUi.ok && repoSettingsUi.ok;
+  const repoUiReason = !repoUi.ok
+    ? `cli-sessions.html: ${repoUi.reason}`
+    : !repoSettingsUi.ok
+      ? `settings.html: ${repoSettingsUi.reason}`
+      : '';
 
   if (installed.length) {
     const problems = [];
     for (const item of installed) {
-      const required = ['plugin.json', 'hooks.json', 'mcp_config.json', 'bin/dsh-bridge-mcp.mjs', 'ui/cli-sessions.html'];
+      const required = ['plugin.json', 'hooks.json', 'mcp_config.json', 'bin/dsh-bridge-mcp.mjs', ...UI_ARTIFACT_FILES];
       const missing = required.filter((rel) => !existsSync(join(item.dir, rel)));
       if (missing.length) {
         problems.push(`${item.name}: 缺 ${missing.join(', ')}`);
         continue;
       }
-      const ui = validateUiHtml(join(item.dir, 'ui', 'cli-sessions.html'));
-      if (!ui.ok) problems.push(`${item.name}/ui: ${ui.reason}`);
+      for (const rel of UI_ARTIFACT_FILES) {
+        const ui = validateUiHtml(join(item.dir, ...rel.split('/')));
+        if (!ui.ok) problems.push(`${item.name}/${rel}: ${ui.reason}`);
+      }
     }
     if (problems.length) {
       checks.push({
@@ -773,12 +771,15 @@ function checkAgyPlugin(checks, ctx) {
         hint: 'node scripts/sync-installed-agy-plugin.mjs --install   # 重新同步副本',
       });
     } else {
-      const uiSize = validateUiHtml(join(installed[0].dir, 'ui', 'cli-sessions.html')).size;
+      const uiSize = UI_ARTIFACT_FILES.reduce(
+        (total, rel) => total + (validateUiHtml(join(installed[0].dir, ...rel.split('/'))).size || 0),
+        0,
+      );
       checks.push({
         id: 'agy-plugin',
         label: 'AGY Plugin',
         status: 'ok',
-        detail: `${installed.map((item) => (item.legacy ? `${item.name}（旧名）` : item.name)).join(', ')} · UI ${formatBytes(uiSize)} · 文件齐全`,
+        detail: `${installed.map((item) => (item.legacy ? `${item.name}（旧名）` : item.name)).join(', ')} · UI ${formatBytes(uiSize)}（${UI_ARTIFACT_FILES.length} 个产物）· 文件齐全`,
       });
     }
     const legacyOnly = installed.every((item) => item.legacy);
@@ -797,11 +798,11 @@ function checkAgyPlugin(checks, ctx) {
       checks.push({
         id: 'agy-plugin',
         label: 'AGY Plugin',
-        status: repoUi.ok ? 'ok' : 'fail',
-        detail: repoUi.ok
-          ? `以 mount 方式挂载：${mount.path} · 仓库 UI ${formatBytes(repoUi.size)}`
-          : `mount 已挂载 ${mount.path}，但仓库 UI 产物异常：${repoUi.reason}`,
-        hint: repoUi.ok ? '' : 'npm run build:ui',
+        status: repoUiOk ? 'ok' : 'fail',
+        detail: repoUiOk
+          ? `以 mount 方式挂载：${mount.path} · 仓库 UI ${formatBytes((repoUi.size || 0) + (repoSettingsUi.size || 0))}（${UI_ARTIFACT_FILES.length} 个产物）`
+          : `mount 已挂载 ${mount.path}，但仓库 UI 产物异常：${repoUiReason}`,
+        hint: repoUiOk ? '' : 'npm run build:ui',
       });
     } else {
       checks.push({
@@ -910,19 +911,21 @@ function checkFreshness(checks, ctx) {
     join(AGY_PLUGIN_SOURCE, 'ui', 'src', rel),
   );
   const uiSourceNewest = newestMtimeMs(uiSourceFiles);
-  const uiHtml = join(AGY_PLUGIN_SOURCE, 'ui', 'cli-sessions.html');
-  let uiHtmlMtime = 0;
-  try {
-    uiHtmlMtime = statSync(uiHtml).mtimeMs;
-  } catch {
-    uiHtmlMtime = 0;
+  const staleUiArtifacts = [];
+  for (const rel of UI_ARTIFACT_FILES) {
+    try {
+      const artifact = join(AGY_PLUGIN_SOURCE, ...rel.split('/'));
+      if (uiSourceNewest > statSync(artifact).mtimeMs + 500) staleUiArtifacts.push(rel);
+    } catch {
+      /* 缺失产物由 checkAgyPlugin 负责报告 */
+    }
   }
 
   const notes = [];
   const hints = [];
 
-  if (uiHtmlMtime > 0 && uiSourceNewest > uiHtmlMtime + 500) {
-    notes.push('UI 源码比产物新');
+  if (staleUiArtifacts.length > 0) {
+    notes.push(`UI 产物落后源码（${staleUiArtifacts.join('、')}）`);
     hints.push('npm run build:ui');
   }
 

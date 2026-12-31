@@ -31,6 +31,7 @@ const SETTINGS_APP_URI = 'ui://dsh-bridge/settings.html';
 /** Last conversation archived by track A: makes `undo` a true one-click restore. */
 let lastArchivedTrackAConversationId = '';
 const DEFAULT_APP_HTML_PATH = resolve(__dirname, '..', 'ui', 'cli-sessions.html');
+const DEFAULT_SETTINGS_APP_HTML_PATH = resolve(__dirname, '..', 'ui', 'settings.html');
 
 // B 组负责在 cli-sessions.mjs 导出 CLI_MODEL_OPTIONS；暂缺时按契约 §5.3 的权威列表回退。
 const CLI_MODEL_OPTIONS =
@@ -50,14 +51,10 @@ function readAppHtml() {
   return readFileSync(target, 'utf8');
 }
 
-/** Bridge 设置入口：同一份 HTML 在 `</head>` 前注入初始视图标记。 */
+/** Bridge 设置入口：读取 Chunk B 产出的独立 settings.html，不再复用 cli-sessions.html。 */
 function readSettingsAppHtml() {
-  const html = readAppHtml();
-  const marker = '<script>window.__DSH_INITIAL_VIEW__="settings";</script>';
-  if (html.includes(marker)) return html;
-  const headClose = /<\/head>/i.exec(html);
-  if (!headClose) return `${marker}${html}`;
-  return `${html.slice(0, headClose.index)}${marker}${html.slice(headClose.index)}`;
+  const target = process.env.DSH_SETTINGS_APP_HTML || DEFAULT_SETTINGS_APP_HTML_PATH;
+  return readFileSync(target, 'utf8');
 }
 
 // ── P0-A：MCP 层跨层排队探针 ────────────────────────────────────────────────
@@ -543,12 +540,47 @@ const TOOLS = [
       properties: {
         action: { type: 'string', enum: ['get', 'preview', 'patch'], description: 'get / preview / patch.' },
         expectedRevision: { type: 'number', description: 'Optimistic concurrency revision for writes.' },
-        patch: { type: 'object', description: 'Leaf patch for action=patch (e.g. { overrides, pinnedKeys, basePreset }).' },
+        basePreset: {
+          type: 'string',
+          enum: ['economy', 'balanced', 'turbo'],
+          description: 'For action=patch: switch the base preset atomically (preset is accepted as an alias).',
+        },
         preset: {
           type: 'string',
           enum: ['economy', 'balanced', 'turbo'],
           description: 'For action=patch: switch the base preset atomically.',
         },
+        overrides: {
+          type: 'object',
+          description: 'For action=patch: sparse override map merged server-side.',
+        },
+        unsetKeys: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'For action=patch: field keys to restore to preset inheritance.',
+        },
+        pinnedKeys: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'For action=patch: complete pinned-key list.',
+        },
+        fieldActions: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              type: {
+                type: 'string',
+                enum: ['override', 'pin', 'unpin', 'inherit', 'restore'],
+              },
+              key: { type: 'string' },
+              value: {},
+            },
+            required: ['type', 'key'],
+          },
+          description: 'For action=patch: per-field override/pin/unpin/inherit actions.',
+        },
+        patch: { type: 'object', description: 'Leaf patch for action=patch (e.g. { overrides, pinnedKeys, basePreset }).' },
         key: {
           type: 'string',
           description: 'For action=patch: pin key with value, or restore inheritance when value is omitted.',
@@ -1107,7 +1139,9 @@ if (isMainModule()) startMcpStdioServer({
     },
   ],
   async listResources() {
-    const base = [
+    // 只返回静态 UI 资源声明；CLI 会话属于按需模板（cli-session://{id}），
+    // 列资源时不再扫描磁盘预枚举会话，避免高延迟 I/O。
+    return [
       {
         uri: APP_URI,
         name: 'Bridge 会话',
@@ -1123,20 +1157,6 @@ if (isMainModule()) startMcpStdioServer({
         _meta: { ui: { prefersBorder: false } },
       },
     ];
-    try {
-      const list = await listCliSessions({ limit: 20, roots: discoverDefaultRoots() });
-      for (const s of list.sessions || []) {
-        base.push({
-          uri: s.resourceUri,
-          name: `CLI: ${s.title}`,
-          description: `${s.workspaceName || 'CLI'} · ${s.turnCount} 轮 · ${s.shortId}`,
-          mimeType: 'text/markdown',
-        });
-      }
-    } catch {
-      /* ignore */
-    }
-    return base;
   },
   async onReadResource(uri) {
     if (uri === APP_URI) {
@@ -1190,9 +1210,28 @@ if (isMainModule()) startMcpStdioServer({
 });
 
 export function bridgeToolFailure(error) {
-  const code = typeof error?.code === 'string' && error.code ? error.code : 'BRIDGE_ERROR';
+  const body = error?.body && typeof error.body === 'object' && !Array.isArray(error.body) ? error.body : null;
+  const code =
+    typeof error?.code === 'string' && error.code
+      ? error.code
+      : body && typeof body.code === 'string' && body.code
+        ? body.code
+        : 'BRIDGE_ERROR';
   const message = error?.message || String(error);
+  const bodyMessage =
+    body && typeof body.message === 'string' && body.message
+      ? body.message
+      : body && typeof body.error === 'string' && body.error
+        ? body.error
+        : message;
   const status = error?.status;
+  const revision =
+    error?.revision ?? body?.revision ?? body?.actualRevision ?? body?.currentRevision;
+  const field = error?.field ?? body?.field;
+  const detailParts = [];
+  if (typeof field === 'string' && field) detailParts.push(`field=${field}`);
+  if (revision !== undefined && revision !== null) detailParts.push(`revision=${revision}`);
+  const detailText = detailParts.length > 0 ? ` [${detailParts.join(', ')}]` : '';
   const reconnect = error?.reconnected === true
     ? {
         reconnected: true,
@@ -1202,14 +1241,17 @@ export function bridgeToolFailure(error) {
       }
     : {};
   return {
-    content: [{ type: 'text', text: `❌ ${code}${status ? ` (HTTP ${status})` : ''}: ${message}` }],
+    content: [{ type: 'text', text: `❌ ${code}${status ? ` (HTTP ${status})` : ''}: ${message}${detailText}` }],
     structuredContent: {
       ok: false,
       code,
       error: message,
+      message: bodyMessage,
       ...(status !== undefined ? { status } : {}),
+      ...(revision !== undefined && revision !== null ? { revision } : {}),
+      ...(typeof field === 'string' && field ? { field } : {}),
       ...reconnect,
-      ...(error?.body && typeof error.body === 'object' ? { body: error.body } : {}),
+      ...(body ? { body } : {}),
     },
     isError: true,
   };
@@ -1544,16 +1586,30 @@ export async function handleToolCall(name, args) {
         if (action === 'patch') {
           const expected = payload.expectedRevision;
           const revision = expected === undefined ? {} : { expectedRevision: expected };
+          const batchFields = ['basePreset', 'preset', 'overrides', 'unsetKeys', 'pinnedKeys', 'fieldActions'];
+          const batch = {};
+          for (const field of batchFields) {
+            if (payload[field] !== undefined) batch[field] = payload[field];
+          }
+          const hasKey = payload.key !== undefined;
+          const key = hasKey && typeof payload.key === 'string' ? payload.key.trim() : '';
+          if (hasKey && key === '') {
+            throw Object.assign(new Error('key must be a non-empty string'), { code: 'KEY_REQUIRED' });
+          }
+          const hasPatch = payload.patch !== undefined;
+          if (hasPatch && (!payload.patch || typeof payload.patch !== 'object' || Array.isArray(payload.patch))) {
+            throw Object.assign(new Error('patch must be a JSON object'), { code: 'PATCH_REQUIRED' });
+          }
+          if (Object.keys(batch).length === 0 && !hasKey && !hasPatch) {
+            throw Object.assign(
+              new Error('action="patch" requires patch, preset, key, or batch fields'),
+              { code: 'PATCH_REQUIRED' },
+            );
+          }
           let backendAction = 'patch';
           let body;
-          if (payload.preset !== undefined) {
-            backendAction = 'switchPreset';
-            body = { ...revision, preset: payload.preset };
-          } else if (payload.key !== undefined) {
-            const key = typeof payload.key === 'string' ? payload.key.trim() : '';
-            if (key === '') {
-              throw Object.assign(new Error('key must be a non-empty string'), { code: 'KEY_REQUIRED' });
-            }
+          if (hasKey && Object.keys(batch).length === 0 && !hasPatch) {
+            // Backward-compatible single-key route: action=pin / restore.
             if (payload.value !== undefined) {
               backendAction = 'pin';
               body = { ...revision, key, value: payload.value };
@@ -1562,12 +1618,20 @@ export async function handleToolCall(name, args) {
               body = { ...revision, key };
             }
           } else {
-            if (!payload.patch || typeof payload.patch !== 'object' || Array.isArray(payload.patch)) {
-              throw Object.assign(new Error('action="patch" requires patch, preset, or key'), {
-                code: 'PATCH_REQUIRED',
-              });
+            if (hasKey) {
+              const actions = Array.isArray(batch.fieldActions) ? [...batch.fieldActions] : [];
+              actions.push(
+                payload.value !== undefined
+                  ? { type: 'pin', key, value: payload.value }
+                  : { type: 'inherit', key },
+              );
+              batch.fieldActions = actions;
             }
-            body = { ...revision, patch: payload.patch };
+            body = {
+              ...revision,
+              ...(hasPatch ? { patch: payload.patch } : {}),
+              ...batch,
+            };
           }
           body.action = backendAction;
           return shape(
@@ -1840,10 +1904,38 @@ export async function handleToolCall(name, args) {
         return shape(mergeMcpTiming(res, { startedMonoMs, returnedMonoMs: monoNow() }));
       }
       case 'dsh_settings_panel': {
-        const payloadOut = shape(
-          await callBridge('/bridge/settings', { method: 'GET', timeoutMs: 15_000 }),
-        );
-        const summary = { ...payloadOut, initialView: 'settings' };
+        const raw = await callBridge('/bridge/settings', { method: 'GET', timeoutMs: 15_000 });
+        const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+        const view = source.view && typeof source.view === 'object' && !Array.isArray(source.view) ? source.view : null;
+        const pilots =
+          source.pilots && typeof source.pilots === 'object'
+            ? source.pilots
+            : view && view.pilots && typeof view.pilots === 'object'
+              ? view.pilots
+              : {};
+        const pilotCapability =
+          source.pilotCapability && typeof source.pilotCapability === 'object'
+            ? source.pilotCapability
+            : source.capabilityView && typeof source.capabilityView === 'object'
+              ? source.capabilityView
+              : view && view.pilotCapability && typeof view.pilotCapability === 'object'
+                ? view.pilotCapability
+                : {};
+        const revision = Number.isInteger(source.revision)
+          ? source.revision
+          : view && Number.isInteger(view.revision)
+            ? view.revision
+            : 0;
+        // 首包必须完整：字段 source/env 元信息与 view.meta 都要留给可编辑表单，
+        // 因此这里刻意不做 compactResponse 稀疏化，也不查询会话/配额/外派历史。
+        const summary = {
+          ...source,
+          view,
+          revision,
+          pilots,
+          pilotCapability,
+          initialView: 'settings',
+        };
         return {
           content: [{ type: 'text', text: JSON.stringify(summary) }],
           structuredContent: summary,

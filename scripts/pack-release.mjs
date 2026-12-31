@@ -27,7 +27,16 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 
-import { REPO_ROOT, collectFiles, formatBytes, readJsonSafe, removeDirSafe, toPosix } from './lib/bridge-install.mjs';
+import {
+  REPO_ROOT,
+  UI_ARTIFACT_FILES,
+  collectFiles,
+  formatBytes,
+  readJsonSafe,
+  removeDirSafe,
+  toPosix,
+  validateUiArtifact,
+} from './lib/bridge-install.mjs';
 
 const HELP = `用法: node scripts/pack-release.mjs [选项]
 
@@ -141,13 +150,15 @@ function readVersions(repoRoot) {
 
 /** UI 产物：开发机（有 esbuild）先重建，再校验体积与闭合标签转义。 */
 function prepareUi(repoRoot, opts) {
-  const htmlFile = join(repoRoot, 'agy-plugin', 'ui', 'cli-sessions.html');
+  const artifacts = UI_ARTIFACT_FILES.map((rel) => join(repoRoot, 'agy-plugin', ...rel.split('/')));
   const buildScript = join(repoRoot, 'scripts', 'build-mcp-app.mjs');
   const hasEsbuild = existsSync(join(repoRoot, 'node_modules', 'esbuild', 'package.json'));
   let rebuilt = false;
 
   if (opts.dryRun) {
-    info(`  · UI 重建：${hasEsbuild ? '开发机可重建（dry-run 跳过实际执行）' : '未安装 esbuild，将使用已提交产物'}`);
+    info(
+      `  · UI 重建：${hasEsbuild ? '开发机可重建（dry-run 跳过实际执行）' : '未安装 esbuild，将使用已提交产物'}（${UI_ARTIFACT_FILES.length} 个产物）`,
+    );
   } else if (existsSync(buildScript)) {
     const res = spawnSync(process.execPath, [buildScript], {
       cwd: repoRoot,
@@ -167,15 +178,27 @@ function prepareUi(repoRoot, opts) {
     info('  · 未找到 scripts/build-mcp-app.mjs，跳过 UI 重建');
   }
 
-  if (!existsSync(htmlFile)) {
-    return { ok: false, problems: [`缺少 UI 产物：${toPosix(htmlFile)}\n  → 在仓库根目录运行 npm run build:ui`] };
+  const missing = artifacts.filter((file) => !existsSync(file));
+  if (missing.length) {
+    return {
+      ok: false,
+      problems: missing.map(
+        (file) => `缺少 UI 产物：${toPosix(file)}\n  → 在仓库根目录运行 npm run build:ui`,
+      ),
+    };
   }
-  const text = readFileSync(htmlFile, 'utf8');
-  const size = Buffer.byteLength(text, 'utf8');
-  const closers = (text.match(/<\/script/gi) || []).length;
   const problems = [];
-  if (size < 5 * 1024) problems.push(`UI 产物仅 ${formatBytes(size)}（应 > 5 KB，可能是被截断的产物）`);
-  if (closers !== 1) problems.push(`UI 产物含 ${closers} 处 </script（应恰好 1 处，其余需转义）`);
+  let size = 0;
+  let closers = 0;
+  for (const file of artifacts) {
+    const checked = validateUiArtifact(file);
+    if (!checked.ok) {
+      problems.push(`${toPosix(file)}：${checked.reason}`);
+      continue;
+    }
+    size += checked.size;
+    closers += checked.closers || 0;
+  }
   if (problems.length) return { ok: false, problems };
   return { ok: true, size, closers, rebuilt, hasEsbuild };
 }
@@ -237,7 +260,6 @@ function buildWhitelist(repoRoot) {
     'agy-plugin/plugin.json',
     'agy-plugin/mcp_config.json',
     'agy-plugin/hooks.json',
-    'agy-plugin/ui/cli-sessions.html',
     'README.md',
     'README.en.md',
     'LICENSE',
@@ -245,6 +267,8 @@ function buildWhitelist(repoRoot) {
   ]) {
     add(rel);
   }
+
+  for (const rel of UI_ARTIFACT_FILES) add(`agy-plugin/${rel}`);
 
   for (const module of ['host-progress.mjs','wait-contract.mjs','progress-rules/index.mjs']) {
     const rel = 'dsh-plugin/lib/' + module;
@@ -404,7 +428,13 @@ function main() {
     for (const problem of ui.problems) fail(problem);
     return 2;
   }
-  result.ui = { file: 'agy-plugin/ui/cli-sessions.html', size: ui.size, closers: ui.closers, rebuilt: ui.rebuilt };
+  result.ui = {
+    files: UI_ARTIFACT_FILES.map((rel) => `agy-plugin/${rel}`),
+    file: `agy-plugin/${UI_ARTIFACT_FILES[0]}`,
+    size: ui.size,
+    closers: ui.closers,
+    rebuilt: ui.rebuilt,
+  };
   info(`[2/4] UI 产物校验通过：${formatBytes(ui.size)}${ui.rebuilt ? '（已重建）' : '（使用现有产物）'}`);
 
   // 3) 单测 + 隐私门禁
