@@ -671,6 +671,8 @@ test('turn_end continuation observes completion without a new message', async (t
   assert.equal(complete.targetCursors[0].nextSeq, 1);
   assert.equal(complete.nextSeq, complete.targetCursors[0].nextSeq);
   assert.equal(complete.messages[0].text, 'final text');
+});
+
 test('final_only waits ignore explicit drafts and preserve the cursor until a final answer arrives', async (t) => {
   const fixture = await startFixture(t);
   const sessionId = 'draft';
@@ -697,14 +699,18 @@ test('final_only waits ignore explicit drafts and preserve the cursor until a fi
   assert.deepEqual(final.messages.map(m => m.text), ['answer']);
 });
 
-});
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 test('concurrent retries share creation, reject conflicts and keep separate wait budgets', async (t) => {
   const { host, base, headers } = await startFixture(t);
   const controller = host.ctx.get('sessionController');
   const create = controller.create.bind(controller);
-  const entered = Promise.withResolvers();
-  const release = Promise.withResolvers();
+  const entered = deferred();
+  const release = deferred();
   controller.create = async (...args) => {
     entered.resolve();
     await release.promise;

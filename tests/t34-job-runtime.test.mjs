@@ -1064,6 +1064,21 @@ test('终态事件：eventId/eventSeq 幂等 ack、按 jobId 过滤、跨重启�
  * 10. shutdownAll 与共享运行时
  * ------------------------------------------------------------------ */
 
+test('shared runtime key survives creation of a jobs directory under an aliased parent', () => {
+  const { jobsRoot } = tempJobsRoot('alias');
+  const parent = path.dirname(jobsRoot);
+  const real = path.join(parent, 'real');
+  const alias = path.join(parent, 'alias');
+  fs.mkdirSync(real);
+  fs.symlinkSync(real, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const options = { jobsRoot: path.join(alias, 'nested', 'jobs') };
+  const before = getSharedRuntime(options);
+  fs.mkdirSync(options.jobsRoot, { recursive: true });
+  assert.equal(getSharedRuntime(options), before);
+  assert.equal(getSharedRuntime({ jobsRoot: path.join(real, 'nested', 'jobs') }), before);
+  resetSharedRuntimes();
+});
+
 test('shutdownAll 取消全部活跃 Job；共享运行时按 jobsRoot 缓存', async () => {
   const { jobsRoot, workspaceRoot } = tempJobsRoot('shutdown');
   const runtime = createJobRuntime({ jobsRoot, bootId: 'boot-shutdown' });

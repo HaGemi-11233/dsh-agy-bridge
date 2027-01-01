@@ -1095,13 +1095,19 @@ test('agy_run uses the calling session workspace for execution, receipts and rep
   assert.equal(calls.length, 1);
 });
 
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 test('agy_run isolates replay by caller and locks the conversation selected by auto-resume', async (t) => {
   const sandbox = tempSandbox('auto-resume');
   const jobRuntime = createJobRuntime({ jobsRoot: path.join(sandbox, 'jobs') });
   runtimes.push(jobRuntime);
   const calls = [];
-  const start = Promise.withResolvers();
-  const finish = Promise.withResolvers();
+  const start = deferred();
+  const finish = deferred();
   const { tools, store, dispose } = registerTools({
     sandbox, jobRuntime, runAgy: async ({ task, conversationId }) => {
       calls.push([task, conversationId]);

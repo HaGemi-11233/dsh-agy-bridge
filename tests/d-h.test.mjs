@@ -733,7 +733,7 @@ test('D-H handoff: archive result and user restore permanently block auto archiv
  * 3. cross-repo portability and forbidden-literal contract
  * ------------------------------------------------------------------ */
 
-test('D-H portability: archive-policy.mjs is LF-identical across both repos with no forbidden literal', () => {
+test('D-H portability: archive-policy.mjs is LF-identical across both repos with no forbidden literal', t => {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const localPath = path.join(here, '..', 'dsh-plugin', 'lib', 'archive-policy.mjs');
   const peerPath = path.join(
@@ -747,10 +747,14 @@ test('D-H portability: archive-policy.mjs is LF-identical across both repos with
     'archive-policy.mjs',
   );
   const local = fs.readFileSync(localPath, 'utf8').replace(/\r\n/g, '\n');
-  const peer = fs.readFileSync(peerPath, 'utf8').replace(/\r\n/g, '\n');
-  assert.equal(local, peer, 'archive-policy.mjs must be LF-normalized byte-identical');
   assert.equal(local.includes('codex_'), false);
   assert.equal(local.includes('/bridge/peer/codex'), false);
+  if (!fs.existsSync(path.join(here, '..', '..', 'dsh-agy-codex'))) {
+    t.diagnostic('Standalone checkout. Only local portability checks apply.');
+  } else {
+    const peer = fs.readFileSync(peerPath, 'utf8').replace(/\r\n/g, '\n');
+    assert.equal(local, peer, 'archive-policy.mjs must be LF-normalized byte-identical');
+  }
 
   const ownHandoffPath = path.join(here, '..', 'dsh-plugin', 'lib', 'handoff-draft.mjs');
   const ownHandoff = fs.readFileSync(ownHandoffPath, 'utf8');

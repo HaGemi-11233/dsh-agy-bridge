@@ -2023,12 +2023,21 @@ const sharedRuntimes = new Map();
  */
 function canonicalJobsRootKey(jobsRoot) {
   const resolved = resolveJobsRoot(jobsRoot);
+  // Before the first submission the leaf directory may not exist. Resolve
+  // its nearest existing parent so junctions and Windows short paths give
+  // the same key both before and after the first job creates the directory.
   let actual = resolved;
-  try {
-    actual =
-      typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
-  } catch {
-    /* 目录可能尚未创建：退回 path.resolve 结果 */
+  let parent = resolved;
+  for (;;) {
+    try {
+      const real = (fs.realpathSync.native || fs.realpathSync)(parent);
+      actual = path.join(real, path.relative(parent, resolved));
+      break;
+    } catch (error) {
+      const next = path.dirname(parent);
+      if (error.code !== 'ENOENT' || next === parent) break;
+      parent = next;
+    }
   }
   const normalized = actual.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
