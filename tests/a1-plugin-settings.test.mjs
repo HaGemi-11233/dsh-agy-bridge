@@ -277,7 +277,7 @@ test('A2 effective snapshot carries metadata, is rebuildable, and never persists
   assert.equal(snapshot.scope, 'dsh-agy-bridge');
   assert.equal(typeof snapshot.updatedAt, 'string');
   assert.equal(Number.isNaN(Date.parse(snapshot.updatedAt)), false);
-  assert.deepEqual(snapshot.values, { tokenUsageMode: 'step', softWarnTokens: 65000, hardStopTokens: 120000, readGuardDedup: true });
+  assert.deepEqual(snapshot.values, { tokenUsageMode: 'step', softWarnTokens: 65000, hardStopTokens: 120000, roundLimit: 20, advisoryHeavyIoStreak: 4, readGuardDedup: true });
 
   const rawSettings = readFileSync(paths.settingsFile, 'utf8');
   const rawSnapshot = readFileSync(paths.snapshotFile, 'utf8');

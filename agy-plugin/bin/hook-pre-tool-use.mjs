@@ -445,8 +445,8 @@ function renderContextSoftPrompt(info) {
  * - [softWarnTokens, hardStopTokens)：soft（仅温和提示，非 handoff-required）；
  * - >= hardStopTokens：hard（触发 handoff-required）。
  */
-export function evaluateContextWatermark(contextTokens, env = process.env) {
-  const config = readContextWatermarkConfig(env);
+export function evaluateContextWatermark(contextTokens, env = process.env, settings = readHookSettings(env)) {
+  const config = resolveWatermarks(env, { settings });
   const tokens = readNonNegativeInt(contextTokens);
   const base = {
     contextTokens: tokens,
@@ -601,7 +601,7 @@ function renderHandoffPrompt(record) {
 }
 
 function buildHandoff(cfg, state, rounds, context) {
-  const roundLimit = cfg.roundLimit ?? toInt(state.roundLimit, DEFAULT_ROUND_LIMIT);
+  const roundLimit = cfg.roundLimit ?? toInt(state.roundLimit, cfg.presetRoundLimit ?? DEFAULT_ROUND_LIMIT);
   const warnRatio = cfg.warnRatio ?? toFloat(state.warnRatio, DEFAULT_WARN_RATIO);
   const budgetLimitUsd = cfg.budgetLimitUsd ?? toFloat(state.budgetLimitUsd, 0);
   const budgetUsedUsd = cfg.budgetUsedUsd ?? toFloat(state.budgetUsedUsd, 0);
@@ -738,9 +738,10 @@ function mirrorConversationToTopLevel(state, bucket, conversation) {
  * 观察一次工具调用：计数 → 判阈值 → 必要时生成结构化交接。
  * 任何异常都吞掉：预算守卫绝不允许影响安全判定或让 hook 崩掉。
  */
-function observeBudget(conversationId, env = process.env, input = {}, canShowAdvice = true) {
+function observeBudget(conversationId, env = process.env, input = {}, canShowAdvice, settings) {
   try {
     const cfg = readConfig(env);
+    cfg.presetRoundLimit = settings.roundLimit;
     if (!cfg.enabled) return null;
 
     const convId =
@@ -753,7 +754,7 @@ function observeBudget(conversationId, env = process.env, input = {}, canShowAdv
         ? cfg.roundsExternal
         : toInt(bucket.toolRounds, 0) + 1;
 
-    const context = evaluateContextWatermark(resolveContextTokens(input, env), env);
+    const context = evaluateContextWatermark(resolveContextTokens(input, env), env, settings);
     const handoff = buildHandoff(cfg, bucket, rounds, context);
 
     // Only consume the first soft warning on a response that can display it.
@@ -807,11 +808,12 @@ function joinReasonParts(parts) {
 export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   const safeInput = input && typeof input === 'object' ? input : {};
   // 计数在放行判定之前：非 DSH 工具同样占用 AGY 的工具轮次。
+  const usageSettings = readHookSettings(env);
   const fastMatched = matchFastTool(safeInput.toolCall);
   const matched = fastMatched ? null : matchDshTool(safeInput.toolCall);
   const canShowAdvice = fastMatched ? fastMatched.readOnly : Boolean(matched);
   const { handoff, context } = observeBudget(
-    safeInput.conversationId || safeInput.conversation_id, env, safeInput, canShowAdvice,
+    safeInput.conversationId || safeInput.conversation_id, env, safeInput, canShowAdvice, usageSettings,
   ) || {};
   const advice = joinReasonParts([handoff?.prompt, context?.prompt]);
 
@@ -822,7 +824,7 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
       toolCall: safeInput.toolCall,
     },
     env,
-    deps,
+    { ...deps, usageSettings },
   );
   const circuitTriggered = Boolean(circuit && circuit.triggered && circuit.reason);
   const circuitForwardDeny = Boolean(circuit && circuit.action === 'deny' && circuit.direction === 'forward');

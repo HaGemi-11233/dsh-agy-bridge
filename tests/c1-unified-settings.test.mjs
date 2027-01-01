@@ -102,16 +102,18 @@ test('C1 presets: economy/balanced/turbo, forced cost basics, relaxed high prese
 
   for (const presetId of ['economy', 'balanced', 'turbo']) {
     const values = SETTINGS_PRESETS[presetId].values;
-    assert.equal(values['modeBudget.readDedupe'], true, `${presetId}: read dedupe must stay on`);
-    assert.equal(values['modeBudget.toolPacking'], true, `${presetId}: tool packing must stay on`);
-    assert.equal(
-      values['modeBudget.reduceThinkingRounds'],
-      true,
-      `${presetId}: thinking rounds must stay reduced`,
-    );
-    assert.equal(values['securityPerms.approvalPolicy'], 'never');
-    assert.equal(values['securityPerms.sandboxMode'], 'read-only');
-    assert.equal(values['securityPerms.allowWriteOutsideWorkspace'], false);
+    assert.deepEqual(Object.keys(values).sort(), [
+      'modeBudget.maxContextTokens', 'modeBudget.maxRounds',
+      'modeBudget.rateLimitNudgeAfterCalls', 'modeBudget.softWarnTokens',
+    ]);
+    const view = resolveSettingsView({ basePreset: presetId }, {}, { agy: true });
+    const effective = Object.fromEntries(view.fields.map(f => [f.key, f.effectiveValue]));
+    assert.equal(effective['modeBudget.readDedupe'], true);
+    assert.equal(effective['modeBudget.toolPacking'], true);
+    assert.equal(effective['modeBudget.reduceThinkingRounds'], true);
+    assert.equal(effective['securityPerms.approvalPolicy'], 'never');
+    assert.equal(effective['securityPerms.sandboxMode'], 'read-only');
+    assert.equal(effective['securityPerms.allowWriteOutsideWorkspace'], false);
     assert.equal(
       Object.prototype.hasOwnProperty.call(values, 'endpointQuota.agy.tokenBudget'),
       false,
@@ -125,10 +127,7 @@ test('C1 presets: economy/balanced/turbo, forced cost basics, relaxed high prese
     turbo['modeBudget.rateLimitNudgeAfterCalls'] > economy['modeBudget.rateLimitNudgeAfterCalls'],
     'turbo must relax the rate-limit nudge threshold',
   );
-  assert.ok(
-    turbo['modeBudget.repoSwitchNudgeAfterTokens'] > economy['modeBudget.repoSwitchNudgeAfterTokens'],
-    'turbo must relax the repo-switch nudge threshold',
-  );
+  assert.ok(turbo['modeBudget.softWarnTokens'] > economy['modeBudget.softWarnTokens']);
   assert.ok(turbo['modeBudget.maxRounds'] > economy['modeBudget.maxRounds']);
 });
 
@@ -163,7 +162,7 @@ test('C1 view: 4 daily groups + collapsible diagnostics, exact field shape, unkn
 
   // A1 snapshot shape stays backward compatible (only tokenUsageMode in the dual snapshot).
   const snapshot = JSON.parse(fs.readFileSync(paths.snapshotFile, 'utf8'));
-  assert.deepEqual(snapshot.values, { tokenUsageMode: 'step', softWarnTokens: 65000, hardStopTokens: 120000, readGuardDedup: true });
+  assert.deepEqual(snapshot.values, { tokenUsageMode: 'step', softWarnTokens: 65000, hardStopTokens: 120000, roundLimit: 20, advisoryHeavyIoStreak: 4, readGuardDedup: true });
 
   const view = resolveSettingsView(doc, opts.env, { dsh: true, agy: true, codex: true });
   assert.deepEqual(view.groups.map((group) => group.id), GROUP_IDS);
@@ -192,7 +191,7 @@ test('C1 view: 4 daily groups + collapsible diagnostics, exact field shape, unkn
   assert.equal(byKey['endpointQuota.agy.tokenBudget'].pinned, true);
   assert.equal(byKey['endpointQuota.agy.tokenBudget'].appliesWhen, 'immediate');
   assert.equal(byKey['endpointQuota.codex.tokenBudget'], undefined);
-  assert.equal(byKey['modeBudget.maxRounds'].savedValue, 6);
+  assert.equal(byKey['modeBudget.maxRounds'].savedValue, 20);
   assert.equal(byKey['modeBudget.maxRounds'].source, 'preset');
   assert.equal(byKey.tokenUsageMode.savedValue, 'step');
   assert.equal(byKey.tokenUsageMode.source, 'override');
@@ -219,7 +218,7 @@ test('C1 pin keeps value equal to preset; restore deletes override and pin; swit
   };
 
   const pinned = pinSettingValue(baseDoc, 'modeBudget.maxRounds');
-  assert.equal(pinned.overrides['modeBudget.maxRounds'], 3, 'pin writes the value even when it equals the preset');
+  assert.equal(pinned.overrides['modeBudget.maxRounds'], 12, 'pin writes the value even when it equals the preset');
   assert.deepEqual(pinned.pinnedKeys, ['modeBudget.maxRounds']);
   assert.equal(
     Object.prototype.hasOwnProperty.call(baseDoc.overrides, 'modeBudget.maxRounds'),
@@ -230,8 +229,8 @@ test('C1 pin keeps value equal to preset; restore deletes override and pin; swit
 
   const view = resolveSettingsView(pinned, opts.env, { dsh: true, agy: true, codex: true });
   const field = view.fields.find((item) => item.key === 'modeBudget.maxRounds');
-  assert.equal(field.savedValue, 3);
-  assert.equal(field.effectiveValue, 3);
+  assert.equal(field.savedValue, 12);
+  assert.equal(field.effectiveValue, 12);
   assert.equal(field.source, 'override');
   assert.equal(field.pinned, true);
 
@@ -243,7 +242,7 @@ test('C1 pin keeps value equal to preset; restore deletes override and pin; swit
 
   const switched = applyPresetSwitch(pinned, 'turbo');
   assert.equal(switched.basePreset, 'turbo');
-  assert.equal(switched.overrides['modeBudget.maxRounds'], 3);
+  assert.equal(switched.overrides['modeBudget.maxRounds'], 12);
   assert.deepEqual(switched.progressRules, { enforce: true, nested: { a: 1 } });
   assert.deepEqual(switched.otherEnd, { keep: 'me' });
   assert.equal(switched.tokenUsageMode, 'both');
@@ -251,7 +250,7 @@ test('C1 pin keeps value equal to preset; restore deletes override and pin; swit
   const switchedView = resolveSettingsView(switched, opts.env, { dsh: true, agy: true, codex: true });
   assert.equal(
     switchedView.fields.find((item) => item.key === 'modeBudget.maxRounds').savedValue,
-    3,
+    12,
   );
 
   const restored = restoreSettingsInheritance(switched, 'modeBudget.maxRounds');
@@ -266,7 +265,7 @@ test('C1 pin keeps value equal to preset; restore deletes override and pin; swit
 
   const restoredView = resolveSettingsView(restored, opts.env, { dsh: true, agy: true, codex: true });
   const restoredField = restoredView.fields.find((item) => item.key === 'modeBudget.maxRounds');
-  assert.equal(restoredField.savedValue, 10);
+  assert.equal(restoredField.savedValue, 32);
   assert.equal(restoredField.source, 'preset');
   assert.equal(restoredField.pinned, false);
 
@@ -276,12 +275,9 @@ test('C1 pin keeps value equal to preset; restore deletes override and pin; swit
     pinnedKeys: [],
   };
   const unpinnedPreview = previewPresetSwitch(unpinnedDoc, 'balanced', opts.env);
-  assert.ok(unpinnedPreview.willChange.includes('collabWait.maxWaitMs'));
+  assert.ok(!unpinnedPreview.willChange.includes('collabWait.maxWaitMs'));
   const switchedUnpinned = applyPresetSwitch(unpinnedDoc, 'balanced');
-  assert.equal(
-    Object.prototype.hasOwnProperty.call(switchedUnpinned.overrides, 'collabWait.maxWaitMs'),
-    false,
-  );
+  assert.equal(switchedUnpinned.overrides['collabWait.maxWaitMs'], 12345);
 });
 
 /* ------------------------------------------------------------------ *
@@ -303,7 +299,7 @@ test('C1 preview: willChange / envControlled / pinnedKept stay distinct', (t) =>
   const preview = previewPresetSwitch(doc, 'turbo', previewEnv);
   assert.deepEqual(
     Object.keys(preview).sort(),
-    ['envControlled', 'fromPreset', 'pinnedKept', 'toPreset', 'willChange'],
+    ['changes', 'envControlled', 'fromPreset', 'pinnedKept', 'toPreset', 'willChange'],
   );
   assert.equal(preview.fromPreset, 'economy');
   assert.equal(preview.toPreset, 'turbo');
@@ -368,7 +364,7 @@ test('C1 view resolves env precedence, appliesWhen, panel-local metrics, and ind
   assert.equal(byKey.metrics.storage, 'localStorage');
 
   assert.equal(byKey['modeBudget.maxRounds'].source, 'preset');
-  assert.equal(byKey['modeBudget.maxRounds'].savedValue, 6);
+  assert.equal(byKey['modeBudget.maxRounds'].savedValue, 20);
   assert.equal(byKey['endpointQuota.agy.tokenBudget'].source, 'default');
   assert.equal(byKey['endpointQuota.agy.tokenBudget'].appliesWhen, 'immediate');
 
@@ -501,14 +497,14 @@ test('C1 writer: server-side merge, unsetKeys/null/fieldActions inherit, and ord
   assert.deepEqual(doc.pinnedKeys, []);
   assert.equal(doc.basePreset, 'balanced');
 
-  // Explicit fieldActions pin resolves the current saved value (balanced maxRounds = 6).
+  // Explicit fieldActions pin resolves the current saved value (balanced maxRounds = 20).
   const pinned = patchSharedSettings(
     { fieldActions: [{ type: 'pin', key: 'modeBudget.maxRounds' }] },
     { ...opts, expectedRevision: 3 },
   );
   assert.equal(pinned.ok, true, JSON.stringify(pinned));
   doc = readDoc(opts);
-  assert.equal(doc.overrides['modeBudget.maxRounds'], 6);
+  assert.equal(doc.overrides['modeBudget.maxRounds'], 20);
   assert.deepEqual(doc.pinnedKeys, ['modeBudget.maxRounds']);
 
   // fieldActions: inherit restores preset inheritance and drops the pin.
@@ -616,15 +612,11 @@ test('C1 UI: four daily groups + collapsible diagnostics, field metadata, endpoi
   );
   const previewHtml = renderPresetSwitchPreview(preview);
   assert.ok(previewHtml.includes('data-preset-preview'));
-  assert.ok(previewHtml.includes('data-will-change'));
-  assert.ok(previewHtml.includes('data-env-controlled'));
-  assert.ok(previewHtml.includes('data-pinned-kept'));
-  assert.ok(previewHtml.includes('将变化'));
-  assert.ok(previewHtml.includes('环境覆盖'));
-  assert.ok(previewHtml.includes('固定保留'));
-  assert.ok(previewHtml.includes('modeBudget.maxRounds'));
-  assert.ok(previewHtml.includes('tokenUsageMode'));
-  assert.ok(previewHtml.includes('collabWait.maxWaitMs'));
+  assert.ok(previewHtml.includes('data-preview-will-change'));
+  assert.ok(previewHtml.includes('AGY 工具调用交接提醒'));
+  assert.match(previewHtml, /12 轮 → 32 轮/);
+  assert.ok(!previewHtml.includes('tokenUsageMode'));
+  assert.ok(!previewHtml.includes('collabWait.maxWaitMs'));
 });
 
 function openUnifiedFixture(view) {
@@ -701,10 +693,9 @@ test('C1 UI dialog: preview switches before apply, field actions are collected, 
   fixture.presetSelect.value = 'turbo';
   fixture.presetSelect.onchange();
   assert.ok(fixture.previewHost.innerHTML.includes('data-preset-preview'));
-  assert.ok(fixture.previewHost.innerHTML.includes('data-to-preset="turbo"'));
-  assert.ok(fixture.previewHost.innerHTML.includes('将变化'));
-  assert.ok(fixture.previewHost.innerHTML.includes('固定保留'));
-  assert.ok(fixture.previewHost.innerHTML.includes('modeBudget.maxRounds'));
+  assert.ok(fixture.previewHost.innerHTML.includes('保存后会改变什么'));
+  assert.ok(!fixture.previewHost.innerHTML.includes('modeBudget.maxRounds'));
+  assert.ok(fixture.previewHost.innerHTML.includes('modeBudget.maxContextTokens'));
 
   fixture.pinButton.onclick();
   fixture.restoreButton.onclick();
