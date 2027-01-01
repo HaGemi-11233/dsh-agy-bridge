@@ -16,6 +16,7 @@
  */
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -94,10 +95,22 @@ test('package.json 测试清单完整覆盖 Batch A/B/C/D 与 d-g', () => {
 test('会话页共享操作一致，试点按产品能力展示', () => {
   assert.ok(fs.existsSync(UI_HTML), 'agy-plugin/ui/cli-sessions.html must exist');
   const source = normalizeLf(fs.readFileSync(UI_HTML, 'utf8'));
-  assert.ok(Buffer.byteLength(source, 'utf8') > 700_000, 'compiled cli-sessions.html looks truncated');
+  // Check that the actual module is complete, regardless of SDK bundling or UTF-8 size.
+  const script = source.match(/<script type="module">([\s\S]+?)<\/script>/)?.[1];
+  assert.ok(script?.includes('ui/initialize'), 'MCP handshake must be bundled');
+  const syntax = spawnSync(process.execPath, ['--check', '--input-type=module'], {
+    input: script, encoding: 'utf8', windowsHide: true,
+  });
+  assert.equal(syntax.status, 0, syntax.error?.message || syntax.stderr?.slice(-500));
   assert.match(source, /<!doctype html/i);
   assert.match(source, /<\/html>\s*$/i);
   for (const marker of [
+    'data-task-edit',
+    'data-archive-settings',
+    'agyAssignTask',
+    'dshAssignTask',
+    'dshPreview',
+    'dshTidy',
     'dsh_settings',
     'dsh_session_manage',
     'dsh_handoff_draft',

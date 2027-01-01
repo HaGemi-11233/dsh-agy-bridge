@@ -88,7 +88,9 @@ export function createPluginConfigSchema(Schema) {
       Schema.union([Schema.boolean(), Schema.object({})]),
       'Progress rules: boolean or a configuration object (preserved as-is).',
     );
-    return Schema.object({ tokenUsageMode, progressRules });
+    const autoArchiveBridgeSessions = schemaWithDescription(schemaWithDefault(Schema.boolean(), false),
+      '自动归档已完成且闲置 24 小时或空置 7 天的 Bridge 会话。默认关闭，工作区单独设置优先。');
+    return Schema.object({ tokenUsageMode, progressRules, autoArchiveBridgeSessions });
   } catch {
     return undefined;
   }
@@ -308,6 +310,7 @@ export function apply(ctx, rawConfig = {}) {
 
     ctx.inject(['tools'], (scoped) => {
       const disposeTools = registerDshBridgeTools(scoped, {
+        getDshSessions: () => activeServer?.dshSessions,
         store,
         config,
         getLlm: () =>

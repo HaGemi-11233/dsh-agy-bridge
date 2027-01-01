@@ -354,14 +354,15 @@ test('A1 index.js loads without schemastery and exposes schema + explicit edit e
       };
     },
     boolean() {
-      return {};
+      return { default(value) { this.defaultValue = value; return this; } };
     },
     object(dict) {
       return { dict };
     },
   };
   const schema = mod.createPluginConfigSchema(stub);
-  assert.deepEqual(Object.keys(schema.dict).sort(), ['progressRules', 'tokenUsageMode']);
+  assert.deepEqual(Object.keys(schema.dict).sort(), ['autoArchiveBridgeSessions', 'progressRules', 'tokenUsageMode']);
+  assert.equal(schema.dict.autoArchiveBridgeSessions.defaultValue, false);
   assert.deepEqual(unions[0], ['both', 'turn', 'step', 'off']);
 
   const { opts } = isolate(t);

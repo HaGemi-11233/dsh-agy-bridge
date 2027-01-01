@@ -1,3 +1,4 @@
+import { DSH_MANAGE_ACTIONS, DSH_MANAGE_FIELDS, DSH_MANAGE_HELP } from './dsh-session-management.mjs';
 import { mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
@@ -756,9 +757,31 @@ export function mergeAddDirs(primary, extra) {
 const AGY_RUN_BUDGET_HINT_THRESHOLD = 4;
 
 
-export function registerDshBridgeTools(ctx, { store, serverInfo, config = {}, getLlm, deps = {} } = {}) {
+export function registerDshBridgeTools(ctx, { store, serverInfo, getDshSessions, config = {}, getLlm, deps = {} } = {}) {
   const disposers = [];
   // 测试接缝：允许注入 mock driver（不传时行为与旧版完全一致）。
+  if (typeof getDshSessions === 'function') {
+    disposers.push(ctx.tools.register(makeTool({
+      name: 'bridge_sessions_manage',
+      description: DSH_MANAGE_HELP,
+      properties: {
+        action: { type: 'string', enum: [...DSH_MANAGE_ACTIONS] },
+        sessionId: { type: 'string' },
+        value: { type: 'boolean' },
+        ...DSH_MANAGE_FIELDS,
+      },
+      required: ['action'],
+      async execute(args, exec) {
+        const manager = getDshSessions();
+        const data = !DSH_MANAGE_ACTIONS.includes(args.action)
+          ? { ok: false, code: 'INVALID_ACTION', error: '未知会话操作。' }
+          : manager ? await manager.fromHost(args, callerSessionId(exec), exec?.signal)
+            : { ok: false, code: 'SESSION_MANAGER_UNAVAILABLE', error: '会话管理尚未启动。' };
+        return { text: JSON.stringify(data), data };
+      },
+    })));
+  }
+
   const runAgyFn = typeof deps?.runAgy === 'function' ? deps.runAgy : runAgy;
   const defaultMaxOutput = clampMaxOutputChars(config.maxOutputChars, DEFAULT_MAX_OUTPUT_CHARS);
   const resolveLlm = () => {

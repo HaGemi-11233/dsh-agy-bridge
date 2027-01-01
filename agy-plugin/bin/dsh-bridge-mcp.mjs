@@ -11,6 +11,9 @@ import {
   discoverDefaultRoots,
   formatCliSessionMarkdown,
   getCliSessionDetail,
+  assignCliTask,
+  linkCliHandoff,
+  withParentTasks,
   listCliSessions,
   fetchWarmStatusSafe,
   openPanel,
@@ -625,7 +628,7 @@ const TOOLS = [
   {
     name: 'dsh_session_manage',
     description:
-      'List bridge workspace groups, sessions and dispatch history, set a session display preference (pin/unpin/autoFold/hostArchive/manualTakeover), or run AGY track-A actions (createEmpty/reconcile/archive/unarchive/undo). Use dshList/dshArchive/dshRestore/dshKeep/dshRelease for native DSH sessions.',
+      'List bridge workspace groups, sessions and dispatch history, set a session display preference (pin/unpin/autoFold/hostArchive/manualTakeover), or run AGY track-A actions (createEmpty/reconcile/archive/unarchive/undo). Use dshList/dshArchive/dshRestore/dshKeep/dshRelease for native DSH sessions. dshSettings lists workspaces. dshSetAuto needs workspaceRoot + boolean value. dshPreview checks a workspaceRoot without archiving. Use dshTidy with its previewId and selected sessionIds only when asked. dshAssignTask/agyAssignTask: sessionIds + taskName (empty to ungroup).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -639,6 +642,7 @@ const TOOLS = [
             'hostArchive',
             'manualTakeover',
             'dshList', 'dshArchive', 'dshRestore', 'dshKeep', 'dshRelease',
+            'dshSettings', 'dshSetAuto', 'dshPreview', 'dshTidy', 'dshAssignTask', 'agyAssignTask',
             'createEmpty',
             'reconcile',
             'archive',
@@ -646,6 +650,10 @@ const TOOLS = [
             'undo',
           ],
         },
+        sessionIds: { type: 'array', items: { type: 'string' }, maxItems: 100 },
+        taskName: { type: 'string', maxLength: 80 },
+        previewId: { type: 'string' },
+        workspaceRoot: { type: 'string', description: 'Choose a workspace returned by dshSettings.' },
         sessionId: { type: 'string', description: 'Bridge-derived session id for preference actions.' },
         value: {
           type: 'boolean',
@@ -792,6 +800,7 @@ const TOOLS = [
         query: { type: 'string' },
         limit: { type: 'number' },
         quick: { type: 'boolean' },
+        byTask: { type: 'boolean', description: 'Keep related conversations together.' },
       },
       additionalProperties: false,
     },
@@ -1892,7 +1901,7 @@ async function handleToolCallImpl(name, args, panelSignal) {
         const trackAAction = TRACK_A_ACTIONS[action] || TRACK_A_ACTIONS[action.toLowerCase()] || '';
         if (
           trackAAction === '' &&
-          !['list', 'pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover', 'dshList', 'dshArchive', 'dshRestore', 'dshKeep', 'dshRelease'].includes(action)
+          !['list', 'pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover', 'dshList', 'dshArchive', 'dshRestore', 'dshKeep', 'dshRelease', 'dshSettings', 'dshSetAuto', 'dshPreview', 'dshTidy', 'dshAssignTask', 'agyAssignTask'].includes(action)
         ) {
           throw Object.assign(new Error(`unsupported dsh_session_manage action: ${action}`), {
             code: 'INVALID_ACTION',
@@ -1917,6 +1926,7 @@ async function handleToolCallImpl(name, args, panelSignal) {
             if (payload.title !== undefined) input.title = payload.title;
             if (payload.tags !== undefined) input.tags = payload.tags;
             result = await createEmptyHandoffConversation(input);
+            if (result?.ok && result.verified) await linkCliHandoff(sourceConversationId, result.targetConversationId);
           } else if (trackAAction === 'reconcile') {
             result = await reconcileUncertainConversation({
               projectId: payload.projectId,
@@ -1961,9 +1971,19 @@ async function handleToolCallImpl(name, args, panelSignal) {
           }
           return shape(payloadOut);
         }
-        if (action === 'list' || action === 'dshList') {
-          const path = action === 'dshList' ? '/bridge/sessions/manage?action=dshList' : '/bridge/sessions/manage';
-          return shape(await callBridge(path, { method: 'GET', timeoutMs: 30_000 }));
+        if (action === 'agyAssignTask') {
+          const result = await assignCliTask({ sessionIds: payload.sessionIds, taskName: payload.taskName });
+          return result;
+        }
+        if (['dshSetAuto', 'dshPreview', 'dshTidy', 'dshAssignTask'].includes(action)) {
+          const { workspaceRoot, value, sessionIds, taskName, previewId } = payload;
+          const body = { action, workspaceRoot, value, sessionIds, taskName, previewId };
+          return callBridge('/bridge/sessions/manage', { method: 'POST', body, timeoutMs: 60_000 });
+        }
+        if (['list', 'dshList', 'dshSettings'].includes(action)) {
+          const path = action === 'list' ? '/bridge/sessions/manage' : '/bridge/sessions/manage?action=' + action;
+          const result = await callBridge(path, { method: 'GET', timeoutMs: 30_000 });
+          return shape(action === 'dshList' ? await withParentTasks(result) : result);
         }
         const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
         if (sessionId === '') {
@@ -1994,13 +2014,13 @@ async function handleToolCallImpl(name, args, panelSignal) {
             code: 'SOURCE_SESSION_ID_REQUIRED',
           });
         }
-        return shape(
-          await callBridge('/bridge/handoff/draft', {
-            method: 'POST',
-            body: { ...payload, action, sourceSessionId },
-            timeoutMs: 30_000,
-          }),
-        );
+        const result = await callBridge('/bridge/handoff/draft', {
+          method: 'POST',
+          body: { ...payload, action, sourceSessionId },
+          timeoutMs: 30_000,
+        });
+        if (action === 'continue' && result?.ok) await linkCliHandoff(sourceSessionId, result.targetSessionId);
+        return shape(result);
       }
       case 'dsh_pilots': {
         const action =
@@ -2229,6 +2249,7 @@ async function handleToolCallImpl(name, args, panelSignal) {
           query: args.query,
           limit: args.limit ?? 40,
           quick: args.quick === true,
+          byTask: args.byTask === true,
           roots: discoverDefaultRoots(),
         });
         return {

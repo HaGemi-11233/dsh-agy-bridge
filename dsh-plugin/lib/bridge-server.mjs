@@ -1683,7 +1683,9 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
   }
   if (!reused && permission.verified) {
     deps.dshSessions?.remember({ sessionId: newSessionId, workspaceRoot: reuseTargetPath, clientId: 'agy',
-      permissionMode: wantPermissionMode, approvalPolicy: wantApprovalPolicy });
+      permissionMode: wantPermissionMode, approvalPolicy: wantApprovalPolicy,
+      sourceConversationId: conversationId || opts.sourceConversationId,
+      batchId: opts.batchId || opts.runId, taskTitle: opts.taskTitle });
   }
   let appliedTitle = '';
   const title = trimStr(opts.title);
@@ -2206,6 +2208,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
       ? config.jobRuntime
       : getSharedRuntime({ jobsRoot: sharedJobsRoot });
   const dshSessions = new DshSessionManager({
+    defaultAuto: config.autoArchiveBridgeSessions,
     stateDir: !trimStr(config.bridgeStateDir) && !trimStr(config.stateDir) &&
       (trimStr(config.discoveryFile) || trimStr(process.env.DSH_AGY_BRIDGE_FILE))
       ? dirname(discoveryFile) : resolveBridgeStateDir(config),
@@ -5365,12 +5368,14 @@ export async function startBridgeServer(ctx, store, config = {}) {
       }
     }
 
+    const batchId = randomUUID();
     const dispatched = await Promise.all(
       wave0.map(async (chunkId) => {
         const chunk = rawById.get(chunkId) || {};
         const prompt = trimStr(chunk.prompt);
         const title = pickText(chunk, 'title', base.title || chunkId);
-        const options = { title, prompt, forceNew: true };
+        const options = { title, prompt, forceNew: true, batchId, taskTitle: base.title,
+          sourceConversationId: body.conversationId || body.sourceConversationId };
         const cwd = pickText(chunk, 'cwd', base.cwd);
         if (cwd !== '') options.cwd = cwd;
         const permissionMode = pickText(chunk, 'permissionMode', base.permissionMode);
@@ -6919,12 +6924,14 @@ export async function startBridgeServer(ctx, store, config = {}) {
     };
   }
 
-  async function manageDsh(req, action, sessionId = '') {
+  async function manageDsh(req, action, input = {}) {
     const caller = readonlyCallerFromRequest(req);
-    const scope = action === 'dshList' ? 'read' : 'exec';
+    const clientId = 'agy';
+    const scope = ['dshList', 'dshSettings'].includes(action) ? 'read' : 'exec';
     const result = await dshSessions.request({
-      action, sessionId,
-      allowed: (root, record) => !!root && record?.clientId === 'agy' &&
+      action, sessionId: input.sessionId, input, clientId, owner: caller.callerSessionId,
+      roots: currentReadonlyWorkspaceRoots(caller),
+      allowed: (root, record) => !!root && (!record || record.clientId === clientId) &&
         authorizeWorkspacePolicy(scope, { targetPath: root, workspaceRoot: root, caller }).ok === true,
     });
     return { status: result.status || 200, body: result };
@@ -7681,15 +7688,16 @@ export async function startBridgeServer(ctx, store, config = {}) {
         return sendJson(res, out.status, out.body);
       }
       if (url.pathname === '/bridge/sessions/manage' && req.method === 'GET') {
-        const out = url.searchParams.get('action') === 'dshList'
-          ? await manageDsh(req, 'dshList')
+        const action = url.searchParams.get('action');
+        const out = ['dshList', 'dshSettings'].includes(action)
+          ? await manageDsh(req, action)
           : await handleBridgeSessionsManageGet(url);
         return sendJson(res, out.status, out.body);
       }
       if (url.pathname === '/bridge/sessions/manage' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        const out = ['dshArchive', 'dshRestore', 'dshKeep', 'dshRelease'].includes(body?.action)
-          ? await manageDsh(req, body.action, body.sessionId)
+        const out = ['dshArchive', 'dshRestore', 'dshKeep', 'dshRelease', 'dshSetAuto', 'dshPreview', 'dshTidy', 'dshAssignTask'].includes(body?.action)
+          ? await manageDsh(req, body.action, body)
           : handleBridgeSessionsManagePost(body);
         return sendJson(res, out.status, out.body);
       }
@@ -8070,7 +8078,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
       if (url.pathname === '/bridge/chunks/dispatch' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        const out = await handleDispatchChunks(body);
+        const out = await handleDispatchChunks({ ...body, sourceConversationId: readonlyCallerFromRequest(req).callerSessionId });
         const httpStatus = Number.isInteger(out?.httpStatus) ? out.httpStatus : out?.ok === false ? 400 : 200;
         return sendJson(res, httpStatus, out);
       }
@@ -8078,7 +8086,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
       if (url.pathname === '/bridge/session/create' && req.method === 'POST') {
         // W1a：requestId 幂等 + waitTimeoutSec 直等（旧 /bridge/create-session 行为不变）。
         const body = await readJsonBody(req);
-        const out = await handleSessionCreate(body);
+        const out = await handleSessionCreate({ ...body, sourceConversationId: readonlyCallerFromRequest(req).callerSessionId });
         return sendJson(res, out.status, out.body);
       }
 
