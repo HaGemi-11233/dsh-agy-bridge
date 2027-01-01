@@ -210,6 +210,7 @@ export function apply(ctx, rawConfig = {}) {
   // 服务端配置保持原样，仅追加账本实例（不用修改 config 对象本身）。
   const bridgePanel = createBridgePanel({
     runtime: () => activeServer?.jobRuntime,
+    sessions: () => activeServer?.dshSessions,
     providers: ['agy'],
     ignoreQuota: app => ignoresQuota(readSharedSettings(sharedSettingsOptions).settings, app),
   });
