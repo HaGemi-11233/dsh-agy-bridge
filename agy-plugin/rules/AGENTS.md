@@ -11,7 +11,7 @@
 | `dsh_dispatch_chunks` | 校验分块契约并一轮完成 Wave 0 并发派发（每块新建独立 DSH 会话，Wave 0 每块必须带非空 `prompt`）；返回 `targets[]` 可直接交给 `dsh_wait` | `dsh_dispatch_chunks({ contract:{chunks:[{chunkId,ownedFiles,readOnlyRefs,verifyCmd,dependsOn,prompt}]}, maxConcurrency?, cwd?, title?, permissionMode?, approvalPolicy? })` |
 | `dsh_send_message` | 显式传 sessionId 或使用已有绑定，追发提示（`auto`/`steer`/`queue`）；`interrupt:true` 硬打断当前回合。**正文一律用 `text`**；`message`/`prompt` 仅为兼容别名（优先级 `text` > `message` > `prompt`），新调用不要再用 | `dsh_send_message({ sessionId?, text, mode?, interrupt? })` |
 | `dsh_wait` | 等回合结束或收取 `ask_*`/`apr_*` 延迟回复；默认 `timeoutSec:120`（上限 **240**）、`stallTimeoutSec:90`、`messagesMode:"final_only"`。**多目标一律批量**：非空 `targets` 走 `POST /bridge/wait-batch`，N 路共用一个 deadline（≤8 路、`maxConcurrency` 默认 4），顶层回 `results`（按输入序）+ `summary:{total,replyReceived,stillRunning,stalled,timeout,failed}` + `returnWhen`/`wakeReason`。可选 `returnWhen`（`all` 默认 / `any` / `all_or_urgent` 推荐）、`waitMode:'turn_end'`（回合在跑时只有内容冻结才算 stall）与 `compactUnsettled`（默认 true，未定局空占位不占回包） | `dsh_wait({ targets:[{chunkId?,sessionId,sinceSeq?}], mode:"all", returnWhen?, runId?, timeoutSec?, waitMode?, compactUnsettled? })` |
-| `dsh_quote_session` | 按 Session ID 读某会话的**可见输入输出**：`view:"dialogue"` 纯对话（可按 `fromTurn`/`toTurn` 切片），`view:"evidence"` 某轮工具证据（需 `turn`，可给 `maxChars` 限长）。`provider:"auto"` 同 ID 多宿主命中时拒绝静默选错，按回包 `candidates` 显式给 `dsh` / `agy` | `dsh_quote_session({ sessionId, provider?: "auto"\|"dsh"\|"agy", view?, fromTurn?, toTurn?, turn?, maxChars? })` |
+| `dsh_quote_session` | 按 Session ID 读某会话的**可见输入输出**：`view:"dialogue"` 纯对话（可按 `fromTurn`/`toTurn` 切片），`view:"evidence"` 某轮工具证据（需 `turn`，可给 `maxChars` 限长）。`provider:"auto"` 同 ID 多宿主命中时拒绝静默选错，按回包 `candidates` 显式给 `dsh` / `agy` | `dsh_quote_session({ sessionId, provider?: "auto"\|"dsh"\|"agy", view?, lastTurns?, fromTurn?, toTurn?, turn?, maxChars? })` |
 | `dsh_dialogue_library` | 双端对话库只读检索（覆盖 `dsh` 与 `agy` 归档）：`list → search → dsh_quote_session` **零转换闭环**；翻页只用 `cursor` | `dsh_dialogue_library({ action: "list"\|"search"\|"status", query?, providers?, scope?: "current"\|"allowed"\|"all", limit?, cursor?, jobId?, verbose? })` |
 | `dsh_dialogue_sync` | 触发**异步**后台增量同步（立即 `202 + jobId`）；**不暴露 `force`**（全量重建仅限离线 CLI） | `dsh_dialogue_sync({ providers?, sinceMs?, limit?, concurrency? })` |
 | `dsh_cancel_turn` | 只取消已核实的目标。pending 或未知状态不得重投 | |
@@ -90,7 +90,8 @@ MCP 侧**不暴露 `force`**——全量重建只允许离线执行，不要试�
 | 重复读/写后验收 | 去重拦截 / 宿主 `git diff --stat` | 同会话同文件同范围 100% 覆盖去重（5 分钟 TTL）；刚写完代码禁止 AGY 整文件重读 |
 
 - **大文件整读拦截（W2 Read Guard）**：原生 `read_file` 无范围整读非多媒体文件 >30KB 会 deny；有界范围读上限 46KB（单次 ≤200 行）；同会话同文件同范围 100% 覆盖去重 5 分钟 TTL；必要整读/重读恢复窗 3–60 秒（单会话 10 分钟 ≤3 次、同文件快照 5 分钟 ≤1 次）。先 `quick_outline` / `batch_search` 定位再分段读；一键退回 `DSH_BRIDGE_HOOK_READ_GUARD=off`（阈值 `DSH_BRIDGE_READ_GUARD_MAX_BYTES` 默认 30720、`DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES` 默认 47104）。
-- **单会话对话优先切片**：用户给出 Session ID、要看某会话的「可见输入输出 / 纯对话 / 历史讨论」时，一律 `dsh_quote_session({ sessionId, provider: "auto", view: "dialogue", fromTurn?, toTurn? })`，**禁止直接读原生** `transcript_full.jsonl` / `rollout-*.jsonl` 等日志；`provider:"auto"` 撞多宿主会返回 `AMBIGUOUS_SESSION_ID`，按回包 `candidates` 显式指定 `provider: "dsh"` 或 `provider: "agy"` 重试，不要猜宿主。
+- **单会话对话优先切片**。已知宿主就指定它，未知用 `dsh_quote_session({ sessionId, provider: "auto", view: "dialogue" })`，重名按 `candidates` 选宿主。**禁止直接读原生** `transcript_full.jsonl`。
+- 只在等用户操作时简述进度和下一步，如“已同步登录修复，请重启客户端。回复后我会核对登录日志。”勿逐轮写交接稿。原对话直接按反馈继续，新对话先按提示的 `lastTurns` 读一次，缺什么补什么。空闲不代表已操作，历史只供参考。
 - **工具原始日志才用 evidence**：仅在用户追问某轮的工具调用/命令/输出时切 `view: "evidence"` 并给 `turn`（可加 `maxChars` 限长）；要整段对话仍回 `view: "dialogue"`。
 
 ## 授权与公开进度

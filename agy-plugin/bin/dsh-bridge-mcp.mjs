@@ -441,7 +441,7 @@ const TOOLS = [
           description: 'dialogue = pure human-AI turns; evidence = tool calls/commands/output of one turn.',
         },
         fromTurn: { type: 'integer', description: 'First turn to include (dialogue; 1-based).' },
-        lastTurns: { type: 'integer', minimum: 1, description: 'Read the most recent N dialogue turns. Each message is a turn. For a handoff start with lastTurns: 6. Omit turn/fromTurn/toTurn.' },
+        lastTurns: { type: 'integer', minimum: 1, description: 'Read the most recent N dialogue turns. Each message is a turn. Follow the handoff prompt: 1 for a pending user check, otherwise 6. Omit turn/fromTurn/toTurn.' },
         toTurn: { type: 'integer', description: 'Last turn to include (dialogue; inclusive).' },
         turn: { type: 'integer', description: 'Target turn for view="evidence".' },
         maxChars: { type: 'integer', description: 'Text budget per item/output (optional).' },
@@ -1927,7 +1927,7 @@ async function handleToolCallImpl(name, args, panelSignal) {
             }
             if (payload.quickHandoff === true) {
               const reply = await quickHandoff(sourceConversationId);
-              result = reply.target ? { ok: true, verified: true, targetConversationId: reply.target }
+              result = reply.target ? { ok: true, verified: true, targetConversationId: reply.target, waiting: reply.waiting }
                 : { ok: false, error: reply.error };
             } else {
               const input = { sourceConversationId };
