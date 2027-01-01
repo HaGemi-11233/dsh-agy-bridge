@@ -114,13 +114,75 @@ export function stripCustomAgentArgs(extraArgs = [], allowCustomAgent = false) {
 const EFFORT_SUFFIX_RE = /^(.*)-(low|medium|high|xhigh|max)$/i;
 const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 
-function clampEffortForBase(base, effort) {
+function probedEffortsForBase(base, availableModels = []) {
+  if (!base || !Array.isArray(availableModels) || availableModels.length === 0) return [];
+  const lowerBase = String(base).trim().toLowerCase();
+  const found = new Set();
+  for (const raw of availableModels) {
+    const id = String(raw || '').trim().toLowerCase();
+    const m = EFFORT_SUFFIX_RE.exec(id);
+    if (m && m[1] === lowerBase && VALID_EFFORTS.has(m[2])) {
+      found.add(m[2]);
+    }
+  }
+  const order = ['low', 'medium', 'high', 'xhigh', 'max'];
+  return order.filter((e) => found.has(e));
+}
+
+function clampEffortForBase(base, effort, availableModels = []) {
   const e = String(effort || '').trim().toLowerCase();
   if (!VALID_EFFORTS.has(e)) return null;
+  const probed = probedEffortsForBase(base, availableModels);
+  if (probed.length > 0) {
+    if (probed.includes(e)) return e;
+    if (e === 'max') return probed[probed.length - 1];
+    if (e === 'xhigh') return probed.includes('high') ? 'high' : probed[probed.length - 1];
+    return probed[0];
+  }
   const allowXHigh = /gemini-4-(neon|hydrogen)$/i.test(base);
   if (e === 'max') return allowXHigh ? 'xhigh' : 'high';
   if (e === 'xhigh' && !allowXHigh) return 'high';
   return e;
+}
+
+/**
+ * Dynamically matches a short family alias (e.g. `helium`) against probed CLI
+ * model IDs (`gemini-4-helium-medium`, etc.) so new Google/third-party models
+ * work without hardcoding aliases in `FAMILY_ALIASES`.
+ * Returns `null` when missing or ambiguous across multiple families.
+ */
+export function resolveDynamicFamilyAlias(alias, availableModels = []) {
+  const lower = String(alias || '').trim().toLowerCase();
+  if (!lower || !/^[a-z][a-z0-9]*$/.test(lower)) return null;
+  if (!Array.isArray(availableModels) || availableModels.length === 0) return null;
+
+  const byBase = new Map();
+  for (const raw of availableModels) {
+    const id = String(raw || '').trim().toLowerCase();
+    if (!id || !isKnownCliModelId(id) || /^gemini-pro-orchestrator/i.test(id)) continue;
+    const m = EFFORT_SUFFIX_RE.exec(id);
+    const base = m ? m[1] : id;
+    const eff = m ? m[2] : '';
+    const parts = base.split('-');
+    // Match trailing family segment (e.g. `gemini-4-helium` -> `helium`)
+    if (parts[parts.length - 1] !== lower) continue;
+    if (!byBase.has(base)) byBase.set(base, new Set());
+    if (eff && VALID_EFFORTS.has(eff)) byBase.get(base).add(eff);
+  }
+
+  if (byBase.size !== 1) return null;
+  const [[base, effSet]] = [...byBase.entries()];
+  const order = ['low', 'medium', 'high', 'xhigh', 'max'];
+  const efforts = order.filter((e) => effSet.has(e));
+  const defaultEffort = efforts.includes('medium')
+    ? 'medium'
+    : (efforts[0] || 'medium');
+  return {
+    base,
+    defaultEffort,
+    efforts,
+    allowXHigh: efforts.includes('xhigh'),
+  };
 }
 
 export function isAutoRouteAlias(s) {
@@ -322,8 +384,9 @@ export function selectModelForTask({
 
 /**
  * Backward-compatible model resolver (`{ model, tier, ... }`) over the CLI catalog only.
+ * Optional `opts.availableModels` enables dynamic family alias matching (e.g. `helium`).
  */
-export function resolveModel(model, engine = 'cli') {
+export function resolveModel(model, engine = 'cli', opts = {}) {
   const eng = normalizeEngine(engine);
   const catalog = MODEL_CATALOG[eng];
   if (!model || !String(model).trim()) {
@@ -350,6 +413,15 @@ export function resolveModel(model, engine = 'cli') {
     }
     return { model: fam.fixed ? fam.model : `${fam.base}-${fam.defaultEffort}`, tier: lower };
   }
+  const availableModels = Array.isArray(opts?.availableModels) ? opts.availableModels : [];
+  const dynamicFam = resolveDynamicFamilyAlias(lower, availableModels);
+  if (dynamicFam) {
+    return {
+      model: dynamicFam.efforts.length > 0 ? `${dynamicFam.base}-${dynamicFam.defaultEffort}` : dynamicFam.base,
+      tier: lower,
+      dynamicFamily: true,
+    };
+  }
   if (/^(gemini|claude|gpt|o\d)[-.]/i.test(s)) {
     return { model: s, tier: null };
   }
@@ -359,10 +431,12 @@ export function resolveModel(model, engine = 'cli') {
 /**
  * Resolves `(model, effort)` without triggering CLI `--model ... conflicts with --effort`.
  * When `auto` (or legacy `orchestrator`) is selected, `effort` is ignored so small tasks do not get bumped to High.
+ * Optional `opts.availableModels` validates efforts against real probed models when available.
  */
-export function resolveModelAndEffort(model, effort, engine = 'cli') {
+export function resolveModelAndEffort(model, effort, engine = 'cli', opts = {}) {
   const eng = normalizeEngine(engine);
-  const baseRes = resolveModel(model, eng);
+  const availableModels = Array.isArray(opts?.availableModels) ? opts.availableModels : [];
+  const baseRes = resolveModel(model, eng, { availableModels });
   if (baseRes.autoComplexity) {
     return { ...baseRes, cliEffort: null };
   }
@@ -382,7 +456,7 @@ export function resolveModelAndEffort(model, effort, engine = 'cli') {
   const m = EFFORT_SUFFIX_RE.exec(baseRes.model);
   if (m) {
     const prefix = m[1];
-    const mapped = clampEffortForBase(prefix, rawEffort);
+    const mapped = clampEffortForBase(prefix, rawEffort, availableModels);
     if (mapped) {
       return {
         ...baseRes,
