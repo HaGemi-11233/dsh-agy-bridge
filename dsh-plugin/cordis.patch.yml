@@ -2,6 +2,7 @@
     - id: dsh-agy-bridge
       name: "@local/dsh-agy-bridge"
       config:
+        tokenUsageMode: "both"
         host: "127.0.0.1"
         port: 47821
         portFallback: true

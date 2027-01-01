@@ -3,8 +3,12 @@
  * AGY PostInvocation hook: surface per-step / per-turn token usage inside the
  * native AGY session UI via `injectSteps[].systemMessage.metadata.user_markdown`.
  *
- * Mode is controlled by `DSH_BRIDGE_TOKEN_USAGE_MODE` (default `both`,
- * also `turn` / `step` / `off`).
+ * Mode is controlled by (in order of precedence):
+ *   1. `DSH_BRIDGE_TOKEN_USAGE_MODE` env var (when explicitly set)
+ *   2. `~/.dsh/dsh-agy-bridge-settings.json` (synced from DSH plugin settings;
+ *      override path with `DSH_BRIDGE_SETTINGS_FILE` or `DSH_HOME`)
+ *   3. default `both`
+ * Valid values: `both` / `turn` / `step` / `off`.
  *
  * Incremental byte-offset cursor:
  *   - Cache: `${DSH_BRIDGE_POST_INVOCATION_CURSOR_DIR || tmpdir()/dsh-bridge/
@@ -29,7 +33,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -320,10 +324,33 @@ function tryBuildWithCursor(transcriptPath, payload, mode, env) {
  * @param {Record<string, string | undefined>} [env]
  * @returns {Record<string, unknown>}
  */
+function readSyncedTokenUsageMode(env) {
+  try {
+    const override = env && typeof env.DSH_BRIDGE_SETTINGS_FILE === 'string'
+      ? env.DSH_BRIDGE_SETTINGS_FILE.trim()
+      : '';
+    const dshHome = env && typeof env.DSH_HOME === 'string' && env.DSH_HOME.trim()
+      ? env.DSH_HOME.trim()
+      : join(homedir(), '.dsh');
+    const settingsPath = override || join(dshHome, 'dsh-agy-bridge-settings.json');
+    const raw = readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (typeof parsed.tokenUsageMode !== 'string' || parsed.tokenUsageMode.trim() === '') return null;
+    return normalizeTokenMode(parsed.tokenUsageMode);
+  } catch {
+    return null;
+  }
+}
+
 export function processPostInvocation(input = {}, env = process.env) {
   try {
     const envSource = env && typeof env === 'object' ? env : {};
-    const mode = normalizeTokenMode(envSource.DSH_BRIDGE_TOKEN_USAGE_MODE ?? 'both');
+    const explicitEnvMode = envSource.DSH_BRIDGE_TOKEN_USAGE_MODE;
+    const rawMode = explicitEnvMode != null && String(explicitEnvMode).trim() !== ''
+      ? explicitEnvMode
+      : (readSyncedTokenUsageMode(envSource) ?? 'both');
+    const mode = normalizeTokenMode(rawMode);
     if (mode === 'off') return {};
 
     const payload = input && typeof input === 'object' && !Array.isArray(input)
