@@ -407,6 +407,9 @@ export function resolveToolDomain(toolName) {
 export function resolveRequiredDomain(method, pathname) {
   const m = String(method || 'GET').toUpperCase();
   const p = normalizePathname(pathname);
+  // Keep the panel reads in sync on both sides, outside the fixed Tier 0 prefix.
+  if (m === 'GET' && ['/bridge/settings', '/bridge/sessions/manage', '/bridge/pilots', '/bridge/models/catalog'].includes(p)) return 'read';
+  if (m === 'POST' && p === '/bridge/settings/preview') return 'read';
   for (const route of CAPABILITY_MANIFEST.routeDomains) {
     if (route.method !== m) continue;
     const matched = route.exact

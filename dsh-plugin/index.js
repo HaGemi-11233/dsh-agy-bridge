@@ -279,6 +279,7 @@ export function apply(ctx, rawConfig = {}) {
         const sid = session?.id ?? session?.header?.id ?? event?.sessionId;
         if (typeof sid === 'string' && sid) {
           const running = event?.type === 'turn/start' ? true : event?.type === 'turn/end' ? false : undefined;
+          activeServer?.dshSessions?.onEvent(sid, event);
           store.noteSessionActivity(sid, running);
           progress.event(sid, event?.type, event?.data);
         }

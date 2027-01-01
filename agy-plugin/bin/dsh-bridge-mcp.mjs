@@ -625,7 +625,7 @@ const TOOLS = [
   {
     name: 'dsh_session_manage',
     description:
-      'List bridge workspace groups, sessions and dispatch history, set a session display preference (pin/unpin/autoFold/hostArchive/manualTakeover), or run AGY track-A actions (createEmpty/reconcile/archive/unarchive/undo).',
+      'List bridge workspace groups, sessions and dispatch history, set a session display preference (pin/unpin/autoFold/hostArchive/manualTakeover), or run AGY track-A actions (createEmpty/reconcile/archive/unarchive/undo). Use dshList/dshArchive/dshRestore/dshKeep/dshRelease for native DSH sessions.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -638,6 +638,7 @@ const TOOLS = [
             'autoFold',
             'hostArchive',
             'manualTakeover',
+            'dshList', 'dshArchive', 'dshRestore', 'dshKeep', 'dshRelease',
             'createEmpty',
             'reconcile',
             'archive',
@@ -1891,7 +1892,7 @@ async function handleToolCallImpl(name, args, panelSignal) {
         const trackAAction = TRACK_A_ACTIONS[action] || TRACK_A_ACTIONS[action.toLowerCase()] || '';
         if (
           trackAAction === '' &&
-          !['list', 'pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover'].includes(action)
+          !['list', 'pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover', 'dshList', 'dshArchive', 'dshRestore', 'dshKeep', 'dshRelease'].includes(action)
         ) {
           throw Object.assign(new Error(`unsupported dsh_session_manage action: ${action}`), {
             code: 'INVALID_ACTION',
@@ -1960,8 +1961,9 @@ async function handleToolCallImpl(name, args, panelSignal) {
           }
           return shape(payloadOut);
         }
-        if (action === 'list') {
-          return shape(await callBridge('/bridge/sessions/manage', { method: 'GET', timeoutMs: 30_000 }));
+        if (action === 'list' || action === 'dshList') {
+          const path = action === 'dshList' ? '/bridge/sessions/manage?action=dshList' : '/bridge/sessions/manage';
+          return shape(await callBridge(path, { method: 'GET', timeoutMs: 30_000 }));
         }
         const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
         if (sessionId === '') {

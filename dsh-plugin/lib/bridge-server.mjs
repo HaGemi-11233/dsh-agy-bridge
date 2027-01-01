@@ -68,6 +68,7 @@ import {
 /** 插件根目录（本文件位于 `<root>/lib/bridge-server.mjs`），供 P-03 代码新鲜度扫描。 */
 const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url));
 import * as bridgeStoreModule from './bridge-store.mjs';
+import { DshSessionManager } from './dsh-session-management.mjs';
 import { RunStore, sanitizeChunkId, sanitizeRunId } from './run-store.mjs';
 import { VerifyStateMachine } from './verify-fsm.mjs';
 import {
@@ -1630,6 +1631,9 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
     }
   }
 
+  // Implicit reuse must never wake an archived conversation. Only a send
+  // explicitly targeting the original session may resume it.
+  if (reusedSession && deps.dshSessions?.isArchived(reusedSession.sessionId)) reusedSession = null;
   let newSessionId = trimStr(reusedSession?.sessionId);
   const reused = Boolean(newSessionId);
   if (!reused) {
@@ -1676,6 +1680,10 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
       permissionMode: wantPermissionMode,
       approvalPolicy: wantApprovalPolicy,
     });
+  }
+  if (!reused && permission.verified) {
+    deps.dshSessions?.remember({ sessionId: newSessionId, workspaceRoot: reuseTargetPath, clientId: 'agy',
+      permissionMode: wantPermissionMode, approvalPolicy: wantApprovalPolicy });
   }
   let appliedTitle = '';
   const title = trimStr(opts.title);
@@ -2197,6 +2205,20 @@ export async function startBridgeServer(ctx, store, config = {}) {
     config.jobRuntime && typeof config.jobRuntime === 'object'
       ? config.jobRuntime
       : getSharedRuntime({ jobsRoot: sharedJobsRoot });
+  const dshSessions = new DshSessionManager({
+    stateDir: !trimStr(config.bridgeStateDir) && !trimStr(config.stateDir) &&
+      (trimStr(config.discoveryFile) || trimStr(process.env.DSH_AGY_BRIDGE_FILE))
+      ? dirname(discoveryFile) : resolveBridgeStateDir(config),
+    store,
+    getService: name => getService(ctx, name),
+    preference: bridgeSessionPreferenceView,
+    busy: id => {
+      for (const job of jobRuntime?.jobs?.values?.() || []) {
+        if (!job.settled && (job.callerSessionId || job.metadata?.sessionId) === id) return true;
+      }
+      return false;
+    },
+  });
   // 启动即收口上一个进程遗留的非终态 Job（判定 orphaned）。纯状态收口，不新增定时器；
   // 只收口持有者已退出的 boot，仍存活的异构 boot 由 reconcileOrphanedJobs 跳过。
   // 失败不得阻断服务启动。`reconcileJobs === false` 可关闭（测试隔离用）。
@@ -3351,6 +3373,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     try {
       out = await createDshSession(ctx, store, opts, {
         config,
+        dshSessions,
         colabWorkspacePath: config.colabWorkspacePath ?? config.deps?.colabWorkspacePath,
         colabWorkspaceTitle: config.colabWorkspaceTitle ?? config.deps?.colabWorkspaceTitle,
         lifecycle,
@@ -5866,6 +5889,10 @@ export async function startBridgeServer(ctx, store, config = {}) {
 
     const targetId = trimStr(sessionId) || store.getBoundSession(conversationId);
     if (!targetId) return missingTarget();
+    const recovered = await dshSessions.recover(targetId, 'agy', root =>
+      authorizeWorkspacePolicy('exec', { workspaceRoot: root, targetPath: root }).ok === true);
+    if (recovered?.ok === false) return recovered;
+    if (recovered?.ok) dshSessions.cold.delete(targetId);
     const permissionCheck = await ensureSessionPermission(targetId);
     if (!permissionCheck.confirmed) {
       return {
@@ -5909,31 +5936,33 @@ export async function startBridgeServer(ctx, store, config = {}) {
       content: [{ type: 'text', text: trimmed }],
     };
 
-    try {
-      const receipt = await sessionController.prompt(request, AbortSignal.timeout(20_000));
-      if (promptRejected(receipt)) return rejectedPrompt();
-      store.recordAudit({
-        type: 'prompt_dsh',
-        sessionId: targetId,
-        conversationId: String(conversationId || ''),
-        mode: requested,
-        requestId: request.requestId,
-        textLength: trimmed.length,
-      });
-      return {
-        ok: true,
-        accepted: true,
-        sessionId: targetId,
-        mode: requested,
-        requestId: request.requestId,
-        ...interruptMeta,
-      };
-    } catch (err) {
-      // A transport failure can follow acceptance. Never retry with a second mode.
-      const error = err?.message || String(err);
-      store.recordAudit({type:'prompt_dsh_failed', sessionId:targetId, mode:requested, error});
-      return {ok:false, accepted:false, status:409, code:'PROMPT_UNCONFIRMED', error};
-    }
+    return dshSessions.deliver(targetId, async () => {
+      try {
+        const receipt = await sessionController.prompt(request, AbortSignal.timeout(20_000));
+        if (promptRejected(receipt)) return rejectedPrompt();
+        store.recordAudit({
+          type: 'prompt_dsh',
+          sessionId: targetId,
+          conversationId: String(conversationId || ''),
+          mode: requested,
+          requestId: request.requestId,
+          textLength: trimmed.length,
+        });
+        return {
+          ok: true,
+          accepted: true,
+          sessionId: targetId,
+          mode: requested,
+          requestId: request.requestId,
+          ...interruptMeta,
+        };
+      } catch (err) {
+        // A transport failure can follow acceptance. Never retry with a second mode.
+        const error = err?.message || String(err);
+        store.recordAudit({ type: 'prompt_dsh_failed', sessionId: targetId, mode: requested, error });
+        return { ok: false, accepted: false, status: 409, code: 'PROMPT_UNCONFIRMED', error };
+      }
+    });
   }
 
   async function executeBridgeTool(toolName, args = {}) {
@@ -6890,6 +6919,17 @@ export async function startBridgeServer(ctx, store, config = {}) {
     };
   }
 
+  async function manageDsh(req, action, sessionId = '') {
+    const caller = readonlyCallerFromRequest(req);
+    const scope = action === 'dshList' ? 'read' : 'exec';
+    const result = await dshSessions.request({
+      action, sessionId,
+      allowed: (root, record) => !!root && record?.clientId === 'agy' &&
+        authorizeWorkspacePolicy(scope, { targetPath: root, workspaceRoot: root, caller }).ok === true,
+    });
+    return { status: result.status || 200, body: result };
+  }
+
   async function handleBridgeSessionsManageGet(url) {
     const workspaceRoot = trimStr(url.searchParams.get('workspaceRoot') || url.searchParams.get('cwd') || '');
     const status = trimStr(url.searchParams.get('status')).toLowerCase();
@@ -7213,22 +7253,11 @@ export async function startBridgeServer(ctx, store, config = {}) {
         url.pathname === '/bridge/readonly/read-batch' || url.pathname === '/bridge/readonly/search';
       const isV1HealthRoute = url.pathname === '/v1/health' && req.method === 'GET';
       const isIntentGrantRoute = url.pathname === '/v1/dialogue/intent-grant' && req.method === 'POST';
-      // Batch D read surfaces (the manifest table stays untouched: it is a
-      // shared Tier-0 artifact): GET settings / sessions-manage / pilots need
-      // only the read secret; their POST counterparts keep the exec domain.
-      const isBatchDReadRoute =
-        (req.method === 'GET' &&
-          (url.pathname === '/bridge/settings' ||
-            url.pathname === '/bridge/sessions/manage' ||
-            url.pathname === '/bridge/pilots' ||
-            url.pathname === '/bridge/models/catalog')) ||
-        (req.method === 'POST' && url.pathname === '/bridge/settings/preview');
       const requiredDomain =
         url.pathname === '/bridge/health' ||
         isReadonlyRoute ||
         isV1HealthRoute ||
-        isIntentGrantRoute ||
-        isBatchDReadRoute
+        isIntentGrantRoute
           ? 'read'
           : resolveRequiredDomain(req.method, url.pathname);
       const domainAuth = verifyDomainSecret(
@@ -7652,12 +7681,16 @@ export async function startBridgeServer(ctx, store, config = {}) {
         return sendJson(res, out.status, out.body);
       }
       if (url.pathname === '/bridge/sessions/manage' && req.method === 'GET') {
-        const out = await handleBridgeSessionsManageGet(url);
+        const out = url.searchParams.get('action') === 'dshList'
+          ? await manageDsh(req, 'dshList')
+          : await handleBridgeSessionsManageGet(url);
         return sendJson(res, out.status, out.body);
       }
       if (url.pathname === '/bridge/sessions/manage' && req.method === 'POST') {
         const body = await readJsonBody(req);
-        const out = handleBridgeSessionsManagePost(body);
+        const out = ['dshArchive', 'dshRestore', 'dshKeep', 'dshRelease'].includes(body?.action)
+          ? await manageDsh(req, body.action, body.sessionId)
+          : handleBridgeSessionsManagePost(body);
         return sendJson(res, out.status, out.body);
       }
       if (url.pathname === '/bridge/handoff/draft' && req.method === 'POST') {
@@ -8240,6 +8273,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
   writeDiscoveryAtomic(discoveryFile, discovery);
 
   let closed = false;
+  dshSessions.start(ctx);
   return {
     server,
     host,
@@ -8251,6 +8285,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     instanceId,
     discoveryFile,
     mcpTools: MCP_TOOLS,
+    dshSessions,
     jobRuntime,
     jobReconcile,
     leaseManager,
@@ -8260,6 +8295,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     async close() {
       if (closed) return;
       closed = true;
+      dshSessions.dispose();
       // 1) 先**同步**销毁 sockets 并摘掉发现文件：从这一刻起外部既连不上、也发现不了本实例，
       //    不再出现「close 期间新连接又被接受」的窗口。
       for (const socket of liveSockets) {
