@@ -30,6 +30,7 @@ import {
   readEffectiveTokenUsageMode,
   readSharedSettings,
   rebuildEffectiveSnapshot,
+  resolveSharedProgressRules,
   resolveSettingsPaths,
   updateSharedSettings,
 } from './lib/plugin-settings.mjs';
@@ -361,7 +362,7 @@ export function apply(ctx, rawConfig = {}) {
   const effectiveProgressRules =
     config.progressRules !== undefined
       ? config.progressRules
-      : initialSharedSettings?.settings?.progressRules;
+    : resolveSharedProgressRules(initialSharedSettings?.settings);
   const progressRulesConfig = resolveProgressRulesConfig(effectiveProgressRules);
   if (progressRulesConfig !== null) {
     const mountProgressRules = (target) => {

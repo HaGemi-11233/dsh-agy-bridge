@@ -52,6 +52,7 @@ import {
   previewPresetSwitch,
   readSharedSettings,
   resolveSettingsPaths,
+  historyPreviewLimit,
   resolveSettingsView,
   restoreSettingsInheritance,
 } from './plugin-settings.mjs';
@@ -3593,7 +3594,11 @@ export async function startBridgeServer(ctx, store, config = {}) {
     const hasExplicitMaxTextChars = maxTextChars !== undefined && maxTextChars !== null && maxTextChars !== '';
     const effectiveLimit = hasExplicitLimit ? limit : compactDiscovery ? 3 : 8;
     const wantFull = parseBoolParam(full, false);
-    const messageCap = normalizeMessageCap(maxMessageChars);
+    const usePreference = trimmedSessionId && !wantFull && parseBoolParam(compact, true) &&
+      !hasExplicitMaxTextChars && maxMessageChars == null;
+    const messageCap = usePreference
+      ? historyPreviewLimit(readSharedSettings(settingsIoOptions).settings, 'agy')
+      : normalizeMessageCap(maxMessageChars);
     const effectiveMaxTextChars = hasExplicitMaxTextChars
       ? maxTextChars
       : wantFull ? 50_000 : Math.max(messageCap, compactDiscovery ? 600 : 4000);

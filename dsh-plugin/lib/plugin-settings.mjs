@@ -932,23 +932,23 @@ const UNIFIED_PRESET_VALUES = Object.freeze({
 export const SETTINGS_PRESETS = Object.freeze({
   economy: Object.freeze({
     id: 'economy',
-    label: '省流',
-    name: '省流',
-    description: '更小上下文与更少轮次，优先降低成本。',
+    label: '尽量省',
+    name: '尽量省',
+    description: '先读较短的历史回复，AGY 更早提醒交接。',
     values: UNIFIED_PRESET_VALUES.economy,
   }),
   balanced: Object.freeze({
     id: 'balanced',
-    label: '均衡',
-    name: '均衡',
-    description: '默认平衡档：过程提醒与成本控制并重。',
+    label: '正常用',
+    name: '正常用',
+    description: '保持常规阅读篇幅和提醒时间。',
     values: UNIFIED_PRESET_VALUES.balanced,
   }),
   turbo: Object.freeze({
     id: 'turbo',
-    label: '全速',
-    name: '全速',
-    description: '放宽限流/换仓催促，但保留读去重、工具打包与减少思考轮次。',
+    label: '少做限制',
+    name: '少做限制',
+    description: '少截短历史回复，AGY 更晚提醒交接，可能多用一些额度。',
     values: UNIFIED_PRESET_VALUES.turbo,
   }),
 });
@@ -962,8 +962,8 @@ const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
   Object.freeze({
     key: 'basePreset',
     group: 'mode_budget',
-    label: '行为预设',
-    description: '基础预设。单字段覆盖写入 overrides，跨预设固定值写入 pinnedKeys。',
+    label: '默认用量偏好',
+    description: '调整读取 DSH 长回复时的篇幅和长会话交接提醒。保留单独设置的应用、模型和权限。',
     type: 'select',
     default: 'balanced',
     options: UNIFIED_PRESET_ORDER,
@@ -1074,10 +1074,22 @@ const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
     storage: 'shared',
   }),
   Object.freeze({
+    key: 'endpointQuota.agy.mode',
+    group: 'mode_budget',
+    label: 'AGY 用量偏好',
+    description: '调整读取长回复的篇幅和长会话交接提醒。',
+    type: 'select',
+    options: Object.freeze(['inherit', ...UNIFIED_PRESET_ORDER]),
+    default: 'inherit',
+    endpoint: 'agy',
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
     key: 'endpointQuota.agy.tokenBudget',
     group: 'mode_budget',
     label: 'AGY 本机 token 预算',
-    description: '仅为本机调用预算上限（0=不设限），不改变账号订阅或开通状态。',
+    description: '旧版兼容值，仅保留记录，不执行扣费、限额或停用操作。',
     type: 'number',
     default: 0,
     endpoint: 'agy',
@@ -1088,7 +1100,7 @@ const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
     key: 'endpointQuota.agy.requestSoftLimit',
     group: 'mode_budget',
     label: 'AGY 本机请求软上限',
-    description: '仅为本机请求数软上限（0=不设限），不改变账号订阅或开通状态。',
+    description: '旧版兼容值，仅保留记录，不执行扣费、限额或停用操作。',
     type: 'number',
     default: 0,
     endpoint: 'agy',
@@ -1381,6 +1393,30 @@ export const UNIFIED_PRESET_CONTROLLED_KEYS = Object.freeze([
 ]);
 const UNIFIED_PRESET_CONTROLLED_SET = new Set(UNIFIED_PRESET_CONTROLLED_KEYS);
 
+// Changing a usage preference must not erase model selections or access policy.
+function keepOnPresetSwitch(document, key) {
+  if (key.startsWith('modelScene.') || key.startsWith('securityPerms.')) return true;
+  return isAgyThreshold(key) && endpointMode(document, 'agy') !== 'inherit';
+}
+
+function isAgyThreshold(key) {
+  return key === 'modeBudget.softWarnTokens' || key === 'modeBudget.maxContextTokens';
+}
+
+function endpointMode(document, endpoint) {
+  const value = unifiedLookupOverride(document, `endpointQuota.${endpoint}.mode`).value;
+  return UNIFIED_PRESET_ORDER.includes(value) ? value : 'inherit';
+}
+
+// A preview shortens only the returned assistant message. It never edits history.
+export function historyPreviewLimit(document, endpoint, fallback = 0) {
+  const mode = endpointMode(document, endpoint);
+  const active = mode === 'inherit' ? unifiedReadBasePreset(document).value : mode;
+  if (active === 'economy') return 1200;
+  if (active === 'turbo') return 0;
+  return fallback;
+}
+
 /** @param {unknown} value */
 function unifiedIsPlainObject(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -1583,6 +1619,11 @@ function unifiedReadNested(target, key) {
   return { found: true, value: cursor };
 }
 
+// Leave an absent value undefined so the host can apply its own progress rules.
+export function resolveSharedProgressRules(document) {
+  return unifiedLookupOverride(document, 'progressRules').value;
+}
+
 /** @param {unknown} document @param {string} key */
 function unifiedLookupOverride(document, key) {
   const doc = unifiedAsObject(document);
@@ -1653,7 +1694,8 @@ function unifiedResolveSavedValue(document, key, baseInfo) {
   }
   const override = unifiedLookupOverride(document, key);
   if (override.found) return { value: override.value, source: 'override' };
-  const presetValues = SETTINGS_PRESETS[baseInfo.value].values;
+  const appMode = isAgyThreshold(key) ? endpointMode(document, 'agy') : 'inherit';
+  const presetValues = SETTINGS_PRESETS[appMode === 'inherit' ? baseInfo.value : appMode].values;
   if (unifiedHasOwn(presetValues, key)) {
     return { value: presetValues[key], source: 'preset' };
   }
@@ -2092,7 +2134,7 @@ export function previewPresetSwitch(doc, nextPreset, env = process.env) {
       pinnedKept.push(definition.key);
       continue;
     }
-    if (definition.key === 'metrics') continue;
+    if (definition.key === 'metrics' || keepOnPresetSwitch(document, definition.key)) continue;
     if (fromPreset === toPreset) continue;
     const fromControlled = unifiedHasOwn(fromValues, definition.key);
     const toControlled = unifiedHasOwn(toValues, definition.key);
@@ -2128,7 +2170,7 @@ export function applyPresetSwitch(doc, nextPreset) {
   document.basePreset = toPreset;
   const pinnedSet = new Set(unifiedReadPinnedKeys(document));
   for (const key of UNIFIED_PRESET_CONTROLLED_KEYS) {
-    if (pinnedSet.has(key)) continue;
+    if (pinnedSet.has(key) || keepOnPresetSwitch(document, key)) continue;
     unifiedDeleteOverride(document, key);
     unifiedDeleteDocumentPath(document, key);
   }

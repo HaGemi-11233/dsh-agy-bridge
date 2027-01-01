@@ -253,13 +253,13 @@ function recursiveFiles(dir, prefix = '') {
   return out;
 }
 
-async function startTestServer(t) {
+async function startTestServer(t, ctx = {}) {
   const root = mkTemp('dsh-p0-bridge-server-');
   const settingsPath = path.join(root, 'settings', 'dsh-bridge-settings.json');
   const pilotRuntimeDir = path.join(root, 'pilot-runtime');
   let server;
   try {
-    server = await startBridgeServer({}, new BridgeStore(), {
+    server = await startBridgeServer(ctx, new BridgeStore(), {
       host: '127.0.0.1',
       port: 0,
       discoveryFile: path.join(root, 'bridge.json'),
@@ -439,6 +439,8 @@ test('P0 gate 6: daily settings hides five compatibility fields and keeps repo-s
   }));
   assert.deepEqual([...groups.keys()], ['mode_budget', 'collab_wait', 'model_scene', 'security_perms', 'diagnostics']);
   assert.match(groups.get('mode_budget')[0], /data-preset-select/);
+  assert.match(groups.get('mode_budget')[0], /data-app-mode="endpointQuota\.agy\.mode"/);
+  assert.doesNotMatch(content, /data-field-key="endpointQuota\.[^.]+\.(tokenBudget|requestSoftLimit)"/);
   assert.match(groups.get('mode_budget')[1], /modeBudget\.maxRounds/);
   assert.match(groups.get('collab_wait')[0], /data-settings-action="archive-settings"/);
   assert.match(groups.get('collab_wait')[1], /data-settings-section="repo-switch"/);
@@ -483,6 +485,54 @@ test('target models can follow the shared default, explicitly select auto, and r
     assert.equal(patch.overrides?.['modelScene.defaultModel'], undefined);
     page.dispose();
   }
+});
+
+test('usage preferences change history previews and handoff thresholds, never subscription limits or the stored reply', async (t) => {
+  const answer = 'R'.repeat(3800);
+  const { base, server } = await startTestServer(t, {
+    sessionController: { async list() { return { items: [{ sessionId: 'mode', origin: 'user' }] }; } },
+    sessionQuery: { async readSession() { return { events: [
+      { seq: 1, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: answer }] } }, time: 100 },
+    ] }; } },
+  });
+  const readHeaders = authHeaders(server);
+  const execHeaders = readHeaders;
+  const read = async (options = {}) => {
+    const query = new URLSearchParams({ sessionId: 'mode', roles: 'assistant', ...options });
+    const res = await requestJson(base, '/bridge/context?' + query, { headers: readHeaders });
+    assert.equal(res.status, 200, res.text);
+    return res.json.recentMessages[0];
+  };
+  const patch = async (expectedRevision, changes) => requestJson(base, '/bridge/settings', {
+    method: 'POST', headers: execHeaders, body: { action: 'patch', expectedRevision, patch: changes },
+  });
+  const key = 'endpointQuota.agy.mode';
+  const invalid = await patch(0, { overrides: { [key]: 'unknown' } });
+  assert.equal(invalid.status, 400);
+  const saved = await patch(0, { overrides: {
+    [key]: 'economy', 'endpointQuota.agy.tokenBudget': 1,
+    'modelScene.agyModel': 'inherit', 'securityPerms.approvalPolicy': 'on-request',
+  } });
+  assert.equal(saved.status, 200, saved.text);
+  const view = (await requestJson(base, '/bridge/settings', { headers: readHeaders })).json.view;
+  assert.equal(findField(view, key).effectiveValue, 'economy');
+  assert.equal(findField(view, 'modeBudget.softWarnTokens').effectiveValue, 40000);
+  assert.equal(findField(view, 'modeBudget.maxContextTokens').effectiveValue, 80000);
+  const preview = await read();
+  assert.equal(preview.truncated, true);
+  assert.equal(preview.originalChars, answer.length);
+  assert.equal(preview.text.match(/^R+/)[0].length, 1200);
+  assert.equal((await read({ full: true })).text, answer);
+  assert.equal((await read({ maxMessageChars: 2100 })).text.match(/^R+/)[0].length, 2100);
+  const switched = await patch(1, { basePreset: 'turbo' });
+  assert.equal(switched.status, 200, switched.text);
+  assert.equal(findField(switched.json.view, key).savedValue, 'economy');
+  assert.equal(findField(switched.json.view, 'modelScene.agyModel').savedValue, 'inherit');
+  assert.equal(findField(switched.json.view, 'securityPerms.approvalPolicy').savedValue, 'on-request');
+  assert.equal(findField(switched.json.view, 'endpointQuota.agy.tokenBudget').savedValue, 1);
+  const reset = await patch(2, { overrides: { [key]: 'inherit' } });
+  assert.equal(findField(reset.json.view, 'modeBudget.softWarnTokens').effectiveValue, 80000);
+  assert.equal((await read()).text, answer);
 });
 
 test('P0 gates 3 & 4: edits, explicit pin, inherit restoration, 409 conflict, and draft retention', async (t) => {
