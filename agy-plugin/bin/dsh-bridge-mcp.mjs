@@ -19,7 +19,7 @@ import {
   openPanel,
   panelEntry,
 } from './lib/cli-sessions.mjs';
-import { quickHandoffMounted, startQuickHandoff, quickHandoff } from './lib/quick-handoff.mjs';
+import { quickHandoffMounted, quickHandoff } from './lib/quick-handoff.mjs';
 import { startMcpStdioServer } from './lib/mcp-stdio.mjs';
 import { getResidentTools } from './lib/capability-manifest.mjs';
 import { getMcpAnnotations } from './lib/tool-catalog.mjs';
@@ -1171,7 +1171,6 @@ function isMainModule() {
   }
 }
 
-if (isMainModule()) void startQuickHandoff();
 if (isMainModule()) startMcpStdioServer({
   name: 'dsh-agy-bridge-mcp',
   version: JSON.parse(readFileSync(resolve(__dirname, '../plugin.json'), 'utf8')).version,
