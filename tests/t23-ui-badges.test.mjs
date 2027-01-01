@@ -1,8 +1,8 @@
 /**
- * T23：P-02 顶栏降档琥珀徽章 + P-07 通道来源徽章 + 「热进程池」残留清零。
+ * T23：P-02 低额度提醒 + P-07 通道来源徽章 + 「热进程池」残留清零。
  *
  * 覆盖三层：① `cli-sessions` 的通道映射透传（注入 warmProvider，0 网络）；
- * ② UI 源码与构建产物必须含降档文案、不含过期热池文案；③ 构建产物缺失时只验源码（不误报）。
+ * ② UI 源码与构建产物不得误报自动降档、不含过期热池文案；③ 构建产物缺失时只验源码（不误报）。
  */
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -110,13 +110,14 @@ test('t23-3 getCliSessionDetail: 详情页同样带通道与降档标记', async
   }
 });
 
-test('t23-4 UI 源码：热池残留清零，降档文案与琥珀告警类必须在位', () => {
+test('t23-4 UI 源码：热池残留清零，低额度提示与琥珀告警类必须在位', () => {
   const main = readText(join(UI_SRC, 'main.mjs'));
   const css = readText(join(UI_SRC, 'styles.css'));
 
   assert.equal(STALE_WARM_POOL_RE.test(main), false, 'main.mjs 不得残留「热进程池」类过期文案');
   assert.equal(STALE_WARM_POOL_RE.test(css), false, 'styles.css 不得残留「热进程池」类过期文案');
-  assert.ok(main.includes(DOWNGRADE_TEXT), '顶栏必须出现降档文案');
+  assert.ok(main.includes('剩余额度偏低') && main.includes('!q.ignoreQuota'));
+  assert.equal(main.includes(DOWNGRADE_TEXT), false, '低额度不能被误报为已启用自动降档');
   assert.ok(main.includes('channelBadgeHtml'), '会话卡/详情必须渲染通道徽章');
   assert.match(css, /\.badge\.warn\s*\{/, 'styles.css 必须定义琥珀告警类 .badge.warn');
 });
@@ -131,13 +132,14 @@ function decodeUnicodeEscapes(text) {
     .replace(/\\x([0-9a-fA-F]{2})/g, (_m, hex) => String.fromCharCode(Number.parseInt(hex, 16)));
 }
 
-test('t23-5 构建产物：存在即校验（降档文案在位、无热池残留）', (t) => {
+test('t23-5 构建产物：存在即校验（低额度提示在位、无热池残留）', (t) => {
   if (!existsSync(UI_BUNDLE)) {
     t.diagnostic('cli-sessions.html 尚未构建，跳过产物断言（先跑 npm run build:ui）');
     return;
   }
   const readable = decodeUnicodeEscapes(readText(UI_BUNDLE));
   assert.equal(STALE_WARM_POOL_RE.test(readable), false, '构建产物不得残留「热进程池」类过期文案');
-  assert.ok(readable.includes(DOWNGRADE_TEXT), '构建产物必须含降档文案（改了源码后必须重建 UI）');
+  assert.ok(readable.includes('剩余额度偏低'));
+  assert.equal(readable.includes(DOWNGRADE_TEXT), false, '构建产物不得把低额度误报为已降档');
   assert.ok(readable.includes('CLI·桥'), '构建产物必须含通道徽章文案');
 });

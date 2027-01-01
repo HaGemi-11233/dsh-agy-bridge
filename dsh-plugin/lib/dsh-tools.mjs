@@ -14,6 +14,7 @@ import {
   runAgy,
 } from './agy-driver.mjs';
 import { probeAgyUsage, getCachedAgyUsage } from './usage-probe.mjs';
+import { readSharedSettings, ignoresQuota } from './plugin-settings.mjs';
 import { resolveAgyDispatchSelection } from './model-router.mjs';
 import { cancelAcpSession, getAcpStats } from './acp-driver.mjs';
 import { evaluateAcpPermission } from './permission-policy.mjs';
@@ -986,9 +987,10 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, getDshSessions,
             store.bindConversation(args.conversationId, dshSessionId);
           }
 
+          const ignoreQuota = ignoresQuota(readSharedSettings({ settingsFile: config.settingsFile }).settings, 'agy');
           let cachedQuota = null;
           try {
-            cachedQuota = getCachedAgyUsage();
+            cachedQuota = ignoreQuota ? null : getCachedAgyUsage();
           } catch {
             cachedQuota = null;
           }
@@ -1096,6 +1098,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, getDshSessions,
           );
 
           const runAgyArgs = {
+            ignoreQuota,
             signal: jobCtx?.signal,
             registerPid: jobCtx?.registerPid,
             unregisterPid: jobCtx?.unregisterPid,
@@ -1187,7 +1190,13 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, getDshSessions,
           const retryBackoffMs = Number.isFinite(Number(config.retryBackoffMs))
             ? Math.max(0, Number(config.retryBackoffMs))
             : DEFAULT_RETRY_BACKOFF_MS;
-          const res = await runAgyWithRetry(() => runAgyFn(runAgyArgs), { retryBackoffMs, signal: jobCtx?.signal });
+          const run = () => runAgyWithRetry(() => runAgyFn(runAgyArgs), { retryBackoffMs, signal: jobCtx?.signal });
+          const res = !jobCtx && deps.bridgePanel
+            ? await deps.bridgePanel.track({
+              provider: 'agy', session: dshSessionId, thread: conversationIdForRun, prompt: args.task,
+              cwd: effectiveCwd, model: dispatchModel,
+            }, run)
+            : await run();
 
           const usage = normalizeUsage(res.usage);
           store.recordAudit({
@@ -1419,7 +1428,7 @@ export function registerDshBridgeTools(ctx, { store, serverInfo, getDshSessions,
         async execute(args) {
           let quota = null;
           try {
-            quota = getCachedAgyUsage();
+            quota = ignoresQuota(readSharedSettings({ settingsFile: config.settingsFile }).settings, 'agy') ? null : getCachedAgyUsage();
           } catch {
             quota = null;
           }

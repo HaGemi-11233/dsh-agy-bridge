@@ -626,7 +626,7 @@ async function runViaCliOneShot(opts = {}) {
     mode,
     conversationId,
     pinnedModel: pinned,
-    quotaSnapshot: getCachedAgyUsage(agyBin),
+    quotaSnapshot: opts.ignoreQuota ? null : getCachedAgyUsage(agyBin),
   });
   const bin = resolveAgyBinary(agyBin);
   const { tier, complexity: resolvedComplexity } = resolved;

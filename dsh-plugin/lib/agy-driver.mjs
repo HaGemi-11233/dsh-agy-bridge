@@ -214,7 +214,7 @@ async function runAgyDispatch(opts = {}) {
       mode: opts.mode,
       conversationId: opts.conversationId,
       pinnedModel: pinned,
-      quotaSnapshot: getCachedAgyUsage(opts.agyBin),
+      quotaSnapshot: opts.ignoreQuota ? null : getCachedAgyUsage(opts.agyBin),
     });
     const rawModel = String(opts.model || '').trim();
     const explicitComplexity = String(opts.complexity || '').trim().toLowerCase();

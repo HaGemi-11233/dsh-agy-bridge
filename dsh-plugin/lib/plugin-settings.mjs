@@ -1011,6 +1011,17 @@ const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
     storage: 'shared',
   }),
   Object.freeze({
+    key: 'endpointQuota.agy.ignoreQuota',
+    group: 'mode_budget',
+    label: '外派时不考虑 AGY 剩余额度',
+    description: '向 DSH 表明无需因剩余额度调低模型或改派。保留历史预览和长会话提醒，服务本身的限额仍然有效。',
+    type: 'boolean',
+    default: false,
+    endpoint: 'agy',
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
     key: 'endpointQuota.agy.tokenBudget',
     group: 'mode_budget',
     label: 'AGY 本机 token 预算',
@@ -1312,6 +1323,10 @@ const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
 ]);
 
 export const UNIFIED_PRESET_CONTROLLED_KEYS = AGY_THRESHOLDS;
+
+export function ignoresQuota(document, endpoint) {
+  return unifiedLookupOverride(document || {}, `endpointQuota.${endpoint}.ignoreQuota`).value === true;
+}
 
 function endpointMode(document, endpoint) {
   return usageMode(unifiedLookupOverride(document, `endpointQuota.${endpoint}.mode`).value, 'inherit');
@@ -2015,6 +2030,7 @@ function usageInput(document, environment) {
   for (const endpoint of ['agy']) {
     const mode = endpointMode(document, endpoint);
     if (mode !== 'inherit') overrides[`endpointQuota.${endpoint}.mode`] = mode;
+    if (ignoresQuota(document, endpoint)) overrides[`endpointQuota.${endpoint}.ignoreQuota`] = true;
   }
   return { basePreset: base.value, overrides, locked };
 }

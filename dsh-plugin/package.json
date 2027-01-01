@@ -15,6 +15,7 @@
   },
   "exports": {
     ".": "./index.js",
+    "./client": "./lib/bridge-client.mjs",
     "./cordis.patch.yml": "./cordis.patch.yml"
   },
   "files": [
@@ -23,6 +24,16 @@
     "lib/**/*.mjs"
   ],
   "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    },
     "bundle": {
       "patch": "./cordis.patch.yml"
     }

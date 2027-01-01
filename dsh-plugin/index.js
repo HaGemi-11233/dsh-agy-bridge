@@ -11,6 +11,8 @@ import { createProgressSink } from './lib/host-progress.mjs';
  *
  * Uses plain ESM + Node builtins only (zero `@deepseek-ai/*` static imports).
  */
+import { createBridgePanel, mountBridgePanel } from './lib/bridge-panel.mjs';
+import { ignoresQuota } from './lib/plugin-settings.mjs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { BridgeStore } from './lib/bridge-store.mjs';
@@ -142,7 +144,7 @@ function sessionIdOf(context) {
     const id = holder.session?.id ?? holder.id;
     if (typeof id === 'string' && id !== '') return id;
   }
-  return '';
+  return context.sessionId ?? context.session?.id ?? '';
 }
 
 export function apply(ctx, rawConfig = {}) {
@@ -206,6 +208,12 @@ export function apply(ctx, rawConfig = {}) {
     logWarn(`delta ledger unavailable: ${err?.message || err}`);
   }
   // 服务端配置保持原样，仅追加账本实例（不用修改 config 对象本身）。
+  const bridgePanel = createBridgePanel({
+    runtime: () => activeServer?.jobRuntime,
+    providers: ['agy'],
+    ignoreQuota: app => ignoresQuota(readSharedSettings(sharedSettingsOptions).settings, app),
+  });
+  mountBridgePanel(ctx, bridgePanel, sessionIdOf);
   const serverConfig = deltaLedger ? { ...config, deltaLedger } : config;
 
   const serverReady = startBridgeServer(ctx, store, serverConfig)
@@ -311,6 +319,7 @@ export function apply(ctx, rawConfig = {}) {
 
     ctx.inject(['tools'], (scoped) => {
       const disposeTools = registerDshBridgeTools(scoped, {
+        bridgePanel,
         getDshSessions: () => activeServer?.dshSessions,
         store,
         config,

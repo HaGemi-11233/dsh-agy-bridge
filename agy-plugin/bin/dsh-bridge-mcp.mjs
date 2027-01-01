@@ -19,6 +19,7 @@ import {
   openPanel,
   panelEntry,
 } from './lib/cli-sessions.mjs';
+import { quickHandoffMounted, startQuickHandoff, quickHandoff } from './lib/quick-handoff.mjs';
 import { startMcpStdioServer } from './lib/mcp-stdio.mjs';
 import { getResidentTools } from './lib/capability-manifest.mjs';
 import { getMcpAnnotations } from './lib/tool-catalog.mjs';
@@ -659,6 +660,7 @@ const TOOLS = [
           type: 'boolean',
           description: 'For autoFold/hostArchive/manualTakeover: false undoes the action (default true).',
         },
+        quickHandoff: { type: 'boolean', description: 'Only for a user-requested same-workspace empty handoff from an idle conversation.' },
         sourceConversationId: { type: 'string', description: 'Track A: AGY source conversation to hand off.' },
         conversationId: { type: 'string', description: 'Track A: AGY conversation id to archive/unarchive.' },
         projectId: { type: 'string', description: 'Track A reconcile: project id.' },
@@ -1169,6 +1171,7 @@ function isMainModule() {
   }
 }
 
+if (isMainModule()) void startQuickHandoff();
 if (isMainModule()) startMcpStdioServer({
   name: 'dsh-agy-bridge-mcp',
   version: JSON.parse(readFileSync(resolve(__dirname, '../plugin.json'), 'utf8')).version,
@@ -1315,11 +1318,12 @@ async function readBridgeCdpStatus(force = false) {
   const targetStatus = typeof safe.targetStatus === 'string' ? safe.targetStatus : 'none';
   const targetInstance =
     cdpService !== 'ready' ? 'missing' : safe.matched ? 'matched' : targetStatus === 'ambiguous' ? 'ambiguous' : 'missing';
+  const mounted = safe.matched && await quickHandoffMounted();
   const unsupported = { status: 'unsupported', reasonCode: 'CAPSULE_INJECTOR_UNAVAILABLE' };
   const cdp = {
     cdpService: bridgeCdpState(cdpService),
     targetInstance: bridgeCdpState(targetInstance),
-    bridgeCapsule: { ...unsupported },
+    bridgeCapsule: mounted ? bridgeCdpState('mounted') : { ...unsupported },
     composerDetector: { ...unsupported },
   };
   const checkedAt =
@@ -1346,7 +1350,7 @@ async function readBridgeCdpStatus(force = false) {
     reasonCode,
     cdpService,
     targetInstance,
-    bridgeCapsule: 'unsupported',
+    bridgeCapsule: mounted ? 'mounted' : 'unsupported',
     composerDetector: 'unsupported',
     diagnostics: safe,
   });
@@ -1921,12 +1925,18 @@ async function handleToolCallImpl(name, args, panelSignal) {
                 { code: 'SOURCE_CONVERSATION_ID_REQUIRED' },
               );
             }
-            const input = { sourceConversationId };
-            if (payload.expectedProjectId !== undefined) input.expectedProjectId = payload.expectedProjectId;
-            if (payload.title !== undefined) input.title = payload.title;
-            if (payload.tags !== undefined) input.tags = payload.tags;
-            result = await createEmptyHandoffConversation(input);
-            if (result?.ok && result.verified) await linkCliHandoff(sourceConversationId, result.targetConversationId);
+            if (payload.quickHandoff === true) {
+              const reply = await quickHandoff(sourceConversationId);
+              result = reply.target ? { ok: true, verified: true, targetConversationId: reply.target }
+                : { ok: false, error: reply.error };
+            } else {
+              const input = { sourceConversationId };
+              if (payload.expectedProjectId !== undefined) input.expectedProjectId = payload.expectedProjectId;
+              if (payload.title !== undefined) input.title = payload.title;
+              if (payload.tags !== undefined) input.tags = payload.tags;
+              result = await createEmptyHandoffConversation(input);
+              if (result?.ok && result.verified) await linkCliHandoff(sourceConversationId, result.targetConversationId);
+            }
           } else if (trackAAction === 'reconcile') {
             result = await reconcileUncertainConversation({
               projectId: payload.projectId,

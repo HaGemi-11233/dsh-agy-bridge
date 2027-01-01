@@ -51,6 +51,7 @@ import {
   pinSettingValue,
   previewPresetSwitch,
   readSharedSettings,
+  ignoresQuota,
   resolveSettingsPaths,
   historyPreviewLimit,
   resolveSettingsView,
@@ -8214,7 +8215,10 @@ export async function startBridgeServer(ctx, store, config = {}) {
         // 冷启动（无缓存）时补一次非阻塞后台刷新；响应仍用当前陈旧视图，绝不阻塞。
         // 仅当走生产默认的缓存读取器时才补刷：注入的 getQuotaSnapshot（测试接缝）一律不动。
         if (getQuotaSnapshot === getCachedAgyUsage) kickQuotaRefreshIfCold(snapshot);
-        return sendJson(res, 200, buildQuotaView(snapshot));
+        const view = buildQuotaView(snapshot);
+        const ignoreQuota = ignoresQuota(readSharedSettings(settingsIoOptions).settings, 'agy');
+        return sendJson(res, 200, ignoreQuota
+          ? { ...view, ignoreQuota: true, downgradeActive: false, downgradeReason: '' } : view);
       }
 
       return sendJson(res, 404, { error: 'Not found' });

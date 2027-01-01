@@ -291,9 +291,9 @@ test('End-to-end cross-process bilateral DSH <-> AGY bridge', async () => {
     });
     assert.equal(notifyRes.result.isError, undefined);
 
-    assert.equal(host.promptContexts.length, 1);
-    assert.equal(host.promptContexts[0].interpolate, false);
-    const digest = host.promptContexts[0].text({ agent: { session: { id: 'dsh-sess-1' } } });
+    assert.deepEqual(host.promptContexts.map(x => x.name), ['bridge:dispatch-preference', 'dsh-agy-bridge:inbox']);
+    assert.ok(host.promptContexts.every(x => x.interpolate === false));
+    const digest = host.promptContexts.map(x => x.text({ agent: { session: { id: 'dsh-sess-1' } } })).join('');
     assert.equal(digest, '');
     const inboxAfterNotify = await host.invokeTool('agy_bridge_inbox', { markRead: false });
     assert.match(inboxAfterNotify.val.text, /Step 1 \{\{safe\}\}/);
