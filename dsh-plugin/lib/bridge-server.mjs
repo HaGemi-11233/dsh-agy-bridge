@@ -1996,6 +1996,7 @@ async function handleQuoteRequest(body, policy) {
       ...(requestedProvider && requestedProvider !== 'auto' ? { provider: requestedProvider } : {}),
       ...(typeof input.view === 'string' && input.view.trim() ? { view: input.view.trim() } : {}),
       ...(input.fromTurn !== undefined && input.fromTurn !== null ? { fromTurn: input.fromTurn } : {}),
+      ...(input.lastTurns != null ? { lastTurns: input.lastTurns } : {}),
       ...(input.toTurn !== undefined && input.toTurn !== null ? { toTurn: input.toTurn } : {}),
       ...(input.turn !== undefined && input.turn !== null ? { turn: input.turn } : {}),
       ...(input.maxChars !== undefined && input.maxChars !== null ? { maxChars: input.maxChars } : {}),
@@ -7382,6 +7383,14 @@ export async function startBridgeServer(ctx, store, config = {}) {
             }),
           );
         }
+        const agyHandoff = input.source === 'agy-handoff';
+        if (agyHandoff) {
+          const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+          if (targets.length !== 1 || !uuid.test(targets[0]) || !uuid.test(callerSessionId) ||
+              targets[0].toLowerCase() === callerSessionId.toLowerCase()) {
+            return sendJson(res, 403, { ok: false, code: 'GRANT_SCOPE_DENIED', error: 'Expected one distinct source conversation' });
+          }
+        }
         const candidates = [];
         if (Array.isArray(input.candidates)) {
           for (const item of input.candidates) {
@@ -7390,7 +7399,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
           }
         }
         try {
-          const sessions = await listSessionsRaw({ includeSubagents: true });
+          const sessions = agyHandoff ? [] : await listSessionsRaw({ includeSubagents: true });
           for (const session of sessions) {
             const value = trimStr(session?.sessionId);
             if (value !== '' && !candidates.includes(value)) candidates.push(value);
@@ -7398,7 +7407,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
         } catch {
           /* 候选集合只辅助前缀解析；解析失败时完整 UUID 仍可登记 */
         }
-        const clientId = trimStr(input.clientId) || 'agy-plugin';
+        const clientId = agyHandoff ? 'agy-plugin' : trimStr(input.clientId) || 'agy-plugin';
         const issued = [];
         for (const target of targets) {
           const grant = workspacePolicy.issueUserIntentSessionGrant({
@@ -7408,7 +7417,8 @@ export async function startBridgeServer(ctx, store, config = {}) {
             requestedTarget: target,
             candidates,
             scope: WORKSPACE_POLICY_SCOPES.DIALOGUE_SESSION_ONLY,
-            ...(Number.isFinite(Number(input.ttlMs)) && Number(input.ttlMs) > 0
+            agyHandoff,
+            ...(!agyHandoff && Number.isFinite(Number(input.ttlMs)) && Number(input.ttlMs) > 0
               ? { ttlMs: Number(input.ttlMs) }
               : {}),
           });
@@ -7594,6 +7604,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
               callerSessionId,
               targetSessionId: trimStr(input.sessionId),
               view: requestedView,
+              provider: trimStr(input.provider).toLowerCase(),
             });
             if (!grantVerdict.ok) {
               const failure = policyFailure(grantVerdict);

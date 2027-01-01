@@ -552,6 +552,10 @@ test('resolver 完整透传 nextLine/nextTurn，并与切片层逐字段一致',
     agyBrainRoot: roots.agyBrainRoot,
     dshSessionsRoot: roots.dshSessionsRoot,
   });
+  const recent = await resolver.quoteSessionDialogue({ sessionId:'slice-resolver', lastTurns:2 });
+  assert.deepEqual(recent.returnedRange, { fromTurn:3, toTurn:4 });
+  const explicit = await resolver.quoteSessionDialogue({ sessionId:'slice-resolver', lastTurns:2, fromTurn:1, toTurn:1 });
+  assert.deepEqual(explicit.returnedRange, { fromTurn:1, toTurn:1 });
 
   const truncated = await resolver.quoteSessionDialogue({ sessionId: 'slice-resolver', maxChars: 35 });
   assert.equal(truncated.ok, true);

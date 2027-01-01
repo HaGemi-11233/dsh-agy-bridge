@@ -441,6 +441,7 @@ const TOOLS = [
           description: 'dialogue = pure human-AI turns; evidence = tool calls/commands/output of one turn.',
         },
         fromTurn: { type: 'integer', description: 'First turn to include (dialogue; 1-based).' },
+        lastTurns: { type: 'integer', minimum: 1, description: 'Read the most recent N dialogue turns. Each message is a turn. For a handoff start with lastTurns: 6. Omit turn/fromTurn/toTurn.' },
         toTurn: { type: 'integer', description: 'Last turn to include (dialogue; inclusive).' },
         turn: { type: 'integer', description: 'Target turn for view="evidence".' },
         maxChars: { type: 'integer', description: 'Text budget per item/output (optional).' },
@@ -919,7 +920,7 @@ function normalizeQuoteRequest(payload) {
     provider: QUOTE_PROVIDERS.has(payload.provider) ? payload.provider : 'auto',
     view: QUOTE_VIEWS.has(payload.view) ? payload.view : 'dialogue',
   };
-  for (const key of ['fromTurn', 'toTurn', 'turn']) {
+  for (const key of ['fromTurn', 'toTurn', 'turn', 'lastTurns']) {
     const n = quoteInt(payload[key]);
     if (n !== undefined) body[key] = n;
   }

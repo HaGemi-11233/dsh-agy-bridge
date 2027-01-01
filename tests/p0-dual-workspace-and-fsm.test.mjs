@@ -368,6 +368,23 @@ test('HTTP：/v1/dialogue/intent-grant + /v1/health 与 quote 单会话直通', 
   const forgedGrantBody = await forgedGrant.json();
   assert.equal(forgedGrantBody.code, 'CHALLENGE_UNTRUSTED_CHANNEL');
 
+  const destination = '33333333-2222-4222-8222-222222222222';
+  const register = ids => fetch(base + '/v1/dialogue/intent-grant', {
+    method:'POST', headers:{ ...authHeaders, 'x-dsh-hook-secret':server.hookSecret },
+    body:JSON.stringify({source:'agy-handoff', callerSessionId:destination, targetSessionIds:ids}),
+  });
+  assert.equal((await register([targetSessionId, destination])).status,403);
+  assert.equal((await register([targetSessionId.slice(0,8)])).status,403);
+  assert.equal((await register([targetSessionId])).status,200);
+  const read = (provider, view, callerSessionId = destination) => fetch(base + '/bridge/quote', {
+    method:'POST', headers:authHeaders,
+    body:JSON.stringify({sessionId:targetSessionId, provider, view, callerSessionId, lastTurns:1}),
+  });
+  assert.ok([200,404].includes((await read('agy','dialogue')).status));
+  assert.equal((await read('agy','evidence')).status,403);
+  assert.equal((await read('dsh','dialogue')).status,403);
+  assert.equal((await read('agy','dialogue','unrelated')).status,403);
+
   // D1 登记（单会话只读免审）：真实 hook 额外携带可信 Hook 通道凭据。
   const grantRes = await fetch(`${base}/v1/dialogue/intent-grant`, {
     method: 'POST',

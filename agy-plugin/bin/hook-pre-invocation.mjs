@@ -23,6 +23,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { callBridge } from './lib/bridge-client.mjs';
+import { handoffBrief } from './lib/handoff-brief.mjs';
 
 /** 轮询预算：宁可漏一轮指令，也不能拖住 AGY 的启动。 */
 const POLL_TIMEOUT_MS = 800;
@@ -429,8 +430,11 @@ export function buildIntentGrantBody(input, env = process.env, deps = {}) {
   const safeInput = input && typeof input === 'object' ? input : {};
   const userText = latestUserTextFromHookPayload(safeInput, env, deps);
   if (userText === '') return null;
-  const targetSessionIds = extractSessionIdsFromUserText(userText);
-  if (targetSessionIds.length === 0) return null;
+  const ids = extractSessionIdsFromUserText(userText);
+  if (ids.length === 0) return null;
+  // Refresh only the original read grant, even if a carried draft mentions other IDs.
+  const handoff = userText.startsWith(handoffBrief(ids[0]));
+  const targetSessionIds = handoff ? [ids[0]] : ids;
   const callerSessionId = firstString(
     safeInput.conversationId,
     safeInput.conversation_id,
@@ -440,7 +444,7 @@ export function buildIntentGrantBody(input, env = process.env, deps = {}) {
   return {
     callerSessionId,
     targetSessionIds,
-    source: INTENT_GRANT_SOURCE,
+    source: handoff ? 'agy-handoff' : INTENT_GRANT_SOURCE,
   };
 }
 
