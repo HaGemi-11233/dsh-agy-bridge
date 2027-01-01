@@ -126,7 +126,7 @@ const TOOLS = [
         maxMessageChars: {
           type: 'number',
           description:
-            'Incremental summary budget per message (200-50000). Prefer this over maxTextChars; summarized items carry truncated/originalChars.',
+            'Override the default assistant preview length (200-50000). Summarized items carry truncated/originalChars.',
         },
         full: {
           type: 'boolean',

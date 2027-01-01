@@ -738,7 +738,7 @@ function mirrorConversationToTopLevel(state, bucket, conversation) {
  * 观察一次工具调用：计数 → 判阈值 → 必要时生成结构化交接。
  * 任何异常都吞掉：预算守卫绝不允许影响安全判定或让 hook 崩掉。
  */
-function observeBudget(conversationId, env = process.env, input = {}) {
+function observeBudget(conversationId, env = process.env, input = {}, canShowAdvice = true) {
   try {
     const cfg = readConfig(env);
     if (!cfg.enabled) return null;
@@ -755,6 +755,17 @@ function observeBudget(conversationId, env = process.env, input = {}) {
 
     const context = evaluateContextWatermark(resolveContextTokens(input, env), env);
     const handoff = buildHandoff(cfg, bucket, rounds, context);
+
+    // Only consume the first soft warning on a response that can display it.
+    // An omitted reading is not evidence that the conversation got shorter.
+    if (convId && context.contextTokens !== null) {
+      if (context.level === 'none') delete bucket.softWarningAt;
+      if (context.level === 'soft' && canShowAdvice) {
+        const threshold = `${context.softWarnTokens}/${context.hardStopTokens}`;
+        if (bucket.softWarningAt === threshold) context.prompt = '';
+        else bucket.softWarningAt = threshold;
+      }
+    }
 
     if (convId) bucket.conversationId = convId;
     if (rounds > 0) bucket.toolRounds = rounds;
@@ -796,7 +807,12 @@ function joinReasonParts(parts) {
 export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   const safeInput = input && typeof input === 'object' ? input : {};
   // 计数在放行判定之前：非 DSH 工具同样占用 AGY 的工具轮次。
-  const { handoff, context } = observeBudget(safeInput.conversationId, env, safeInput) || {};
+  const fastMatched = matchFastTool(safeInput.toolCall);
+  const matched = fastMatched ? null : matchDshTool(safeInput.toolCall);
+  const canShowAdvice = fastMatched ? fastMatched.readOnly : Boolean(matched);
+  const { handoff, context } = observeBudget(
+    safeInput.conversationId || safeInput.conversation_id, env, safeInput, canShowAdvice,
+  ) || {};
   const advice = joinReasonParts([handoff?.prompt, context?.prompt]);
 
   // W3：双向经济性熔断观测（任何异常不影响安全判定）。
@@ -812,7 +828,6 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   const circuitForwardDeny = Boolean(circuit && circuit.action === 'deny' && circuit.direction === 'forward');
 
   // 内置 fast：仅 3 个纯只读工具自动 allow；写盘/命令工具显式 ask（严格回包无额外字段）。
-  const fastMatched = matchFastTool(safeInput.toolCall);
   if (fastMatched) {
     if (!fastMatched.readOnly) return { decision: 'ask' };
     if (circuitForwardDeny) {
@@ -830,7 +845,6 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
     return payload;
   }
 
-  const matched = matchDshTool(safeInput.toolCall);
   const makeWaitId = typeof deps.makeWaitId === 'function' ? deps.makeWaitId : generateWaitId;
   const nowMs = typeof deps.now === 'function' ? Number(deps.now()) : Date.now();
   const safeNowMs = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : Date.now();
