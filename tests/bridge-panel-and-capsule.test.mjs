@@ -98,6 +98,46 @@ test('DSH shows active jobs and synchronous runs, and opens results only by a kn
   assert.equal((await panel.handle('detail', { id: sync.id })).value.text, 'failed');
 });
 
+test('history distinguishes failed loads from empty results and stops scheduling when closed', async t => {
+  const source = readFileSync(new URL('../dsh-plugin/lib/bridge-client.mjs', import.meta.url), 'utf8');
+  const logic = source.slice(source.indexOf('function grouped('), source.indexOf('function Panel('));
+  const state = [], effects = [];
+  let cursor, calls = 0;
+  const useState = initial => {
+    const i = cursor++;
+    if (!(i in state)) state[i] = initial;
+    return [state[i], value => { state[i] = value; }];
+  };
+  const History = new Function('h', 'useState', 'useEffect', logic + '\nreturn History')(
+    (type, props, ...children) => ({ type, props, children }), useState, fn => effects.push(fn));
+  const rpc = async () => {
+    if (++calls === 1) throw new Error('读取会话历史超时，请稍后刷新。');
+    return { rows: [], pending: calls === 2 ? 10 : 0 };
+  };
+  const render = () => {
+    cursor = effects.length = 0;
+    return History({ rpc }).children[0];
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  render();
+  effects[0]();
+  await new Promise(resolve => setImmediate(resolve));
+  const failed = render();
+  assert.match(JSON.stringify(failed), /读取会话历史超时/);
+  assert.doesNotMatch(JSON.stringify(failed), /暂无记录/);
+  const refresh = failed.children[0].children[1].props.onClick;
+  await refresh();
+  assert.match(JSON.stringify(render()), /剩余 10 条/);
+  const cleanup = effects[1]();
+  cleanup();
+  t.mock.timers.tick(1000);
+  assert.equal(calls, 2);
+  effects[1]();
+  t.mock.timers.tick(1000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(JSON.stringify(render()), /暂无记录/);
+});
+
 test('the Agent switch survives each personal filter and a round trip through Agent only', () => {
   const source = readFileSync(new URL('../dsh-plugin/lib/bridge-client.mjs', import.meta.url), 'utf8');
   const logic = source.slice(source.indexOf('function sidebarView('), source.indexOf('function sidebarFilter('));

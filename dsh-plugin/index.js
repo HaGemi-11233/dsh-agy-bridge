@@ -409,3 +409,11 @@ export function apply(ctx, rawConfig = {}) {
     updateSettings: (patch, opts) => settingsEntry.update(patch, opts),
   };
 }
+
+// Cordis collects the entry point's return value as a teardown effect.
+// Direct callers still receive the service from the named apply() above.
+async function applyCordis(ctx, config) {
+  await apply(ctx, config).serverReady;
+}
+
+export default { name, inject, Config, apply: applyCordis };

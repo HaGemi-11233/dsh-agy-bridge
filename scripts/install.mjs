@@ -35,11 +35,13 @@ import {
   describeProfileFailure,
   dshHome,
   ensureDirLink,
+  isDirLink,
   lstatOrNull,
   nodeMajor,
   pathKey,
   printChanges,
   readJsonSafe,
+  realpathOrNull,
   removeDirLink,
   resolveProfile,
   sameContent,
@@ -501,6 +503,20 @@ function removeMountEntry({ dryRun }) {
   }
 }
 
+// Some Windows Global junctions are reported as directories and readlink
+// throws EINVAL. Only fall back to the resolved target for a verified link.
+function savedLinkTarget(link) {
+  try {
+    return readlinkSync(link);
+  } catch (error) {
+    if (process.platform !== 'win32' || error.code !== 'EINVAL' ||
+        !isDirLink(link, lstatOrNull(link))) throw error;
+    const target = realpathOrNull(link);
+    if (!target) throw error;
+    return target;
+  }
+}
+
 function runPermissionsStep(opts, { revert = false } = {}) {
   console.log('\n[3/4] AGY 全局权限精确同步（D2）');
   if (opts.skipPermissions) {
@@ -626,12 +642,13 @@ function install(opts) {
     }
     console.log(`\n[2/4] 创建免联网链接（node_modules/${DEP_NAME}）`);
     if (linkPlan.status !== 'unchanged') {
-      const prior = linkPlan.status === 'would-replace' ? readlinkSync(linkPath) : null;
+      const prior = linkPlan.status === 'would-replace' ? savedLinkTarget(linkPath) : null;
       trackParents(linkPath);
       undo.push(() => {
         if (lstatOrNull(linkPath)) {
-          if (prior && readlinkSync(linkPath) === prior) return;
-          if (pathKey(realpathSync(linkPath)) !== pathKey(realpathSync(PLUGIN_SOURCE))) throw new Error('链接已被外部修改');
+          if (prior && savedLinkTarget(linkPath) === prior) return;
+          const current = realpathOrNull(linkPath);
+          if (!current || pathKey(current) !== pathKey(realpathSync.native(PLUGIN_SOURCE))) throw new Error('链接已被外部修改');
           if (removeDirLink(linkPath).status !== 'removed') throw new Error('未能恢复插件链接');
         }
         if (prior) symlinkSync(prior, linkPath, process.platform === 'win32' ? 'junction' : 'dir');

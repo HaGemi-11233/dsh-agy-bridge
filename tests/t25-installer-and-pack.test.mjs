@@ -283,6 +283,7 @@ test('a late AGY copy error restores profile, link, permissions and prior client
   const link = linkPathFor(box, 'desktop');
   const old = join(box.root, 'prior-plugin');
   mkdirSync(old);
+  writeFileSync(join(old, 'prior.txt'), 'unchanged');
   assert.equal(ensureDirLink({ linkPath: link, targetPath: old }).status, 'created');
   const config = join(box.agyHome, 'config', 'config.json');
   writeFileSync(config, '{}');
@@ -305,7 +306,8 @@ test('a late AGY copy error restores profile, link, permissions and prior client
   assert.match(out.out, /simulated copy failure/);
   assert.doesNotMatch(out.out, /回滚失败|生效动作|重启 DeepSeek/);
   assert.deepEqual(readFileSync(profile), original);
-  assert.equal(realpathSync(link), realpathSync(old));
+  assert.equal(realpathSync.native(link), realpathSync.native(old));
+  assert.equal(readFileSync(join(old, 'prior.txt'), 'utf8'), 'unchanged');
   assert.equal(readFileSync(config, 'utf8'), '{}');
   assert.equal(existsSync(join(box.agyHome, 'dsh-agy-bridge', 'permissions-ledger.json')), false);
   assert.deepEqual(readdirSync(target).sort(), ['hooks.json', 'keep']);

@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
-import { apply } from '../dsh-plugin/index.js';
+import pluginEntry, { apply } from '../dsh-plugin/index.js';
+import { withIsolatedHome } from './helpers/isolated-home.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const pluginBin = (...parts) => join(REPO_ROOT, 'agy-plugin', 'bin', ...parts);
@@ -219,6 +220,41 @@ function runHookProcess(scriptPath, stdinObj, env = {}) {
     child.stdin.end(JSON.stringify(stdinObj));
   });
 }
+
+test('Cordis entry resolves without a service effect and keeps panel and HTTP bridge live', async t => {
+  await withIsolatedHome(t, async ({ dshHome }) => {
+    const host = createMockDshHost();
+    const routes = new Map();
+    host.ctx.connection = { fetch: { register: route => routes.set(route.path, route) } };
+    const discoveryFile = join(dshHome, 'dsh-agy-bridge.json');
+    const previous = process.env.DSH_AGY_BRIDGE_FILE;
+    process.env.DSH_AGY_BRIDGE_FILE = discoveryFile;
+    try {
+      const effect = await pluginEntry.apply(host.ctx, { port: 0, discoveryFile, auditFile: false, progressRules: false });
+      assert.equal(effect, undefined);
+      const info = JSON.parse(readFileSync(discoveryFile, 'utf8'));
+      const status = await fetch('http://127.0.0.1:' + info.port + '/bridge/status', {
+        headers: { authorization: 'Bearer ' + info.secrets.read },
+      });
+      assert.equal(status.status, 200);
+      assert.equal((await status.json()).service, 'dsh-agy-bridge');
+      const route = routes.get('/api/bridge-panel/list');
+      assert.ok(route);
+      const response = await route.fetch(new Request('http://localhost' + route.path, {
+        method: 'POST',
+        body: JSON.stringify({ type: 'client-request', method: 'bridge-panel/list', rpcId: 'check', payload: {} }),
+      }));
+      assert.equal(response.status, 200);
+      const { result } = await response.json();
+      assert.equal(result.ok, true);
+      assert.equal(result.value.ready, true);
+    } finally {
+      await host.dispose();
+      if (previous === undefined) delete process.env.DSH_AGY_BRIDGE_FILE;
+      else process.env.DSH_AGY_BRIDGE_FILE = previous;
+    }
+  });
+});
 
 test('End-to-end cross-process bilateral DSH <-> AGY bridge', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-agy-e2e-'));

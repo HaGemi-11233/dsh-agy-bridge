@@ -210,6 +210,48 @@ test('传 cwd 命中已注册 ws-1：转成 { workspaceId:\'ws-1\' } 且不含 c
   }
 });
 
+test('0.4 resolves an exact or nested cwd using the default environment and ignores the legacy path', async t => {
+  const { dir, cleanup } = withTempDir('dsh-main-dir-');
+  t.after(cleanup);
+  const ws = { id: 'new', defaultEnvironmentId: 'env', path: join(dir, 'stale') };
+  const registry = createMockWorkspaceRegistry([ws]);
+  registry.environments = { mainDirectory: id => id === 'env' ? dir : '' };
+  registry.findByMainDirectory = async cwd => cwd === dir ? [ws] : [];
+  const sc = createMockSessionController();
+  const ctx = buildCtx({ sessionController: sc, workspaceRegistry: registry });
+  for (const cwd of [dir, join(dir, 'sub')]) {
+    const result = await createDshSession(ctx, createMockStore(), { cwd });
+    assert.equal(result.ok, true);
+    assert.deepEqual(sc.calls.create.at(-1), { workspaceId: 'new' });
+  }
+  assert.equal(registry.calls.resolveByPath.length, 0);
+  const mismatch = await createDshSession(ctx, createMockStore(), { workspaceId: 'new', cwd: ws.path });
+  assert.equal(mismatch.status, 400);
+  assert.equal(sc.calls.create.length, 2);
+});
+
+test('0.4 refuses ambiguous roots and broken environment lookups before session creation', async t => {
+  const { dir, cleanup } = withTempDir('dsh-main-ambiguous-');
+  t.after(cleanup);
+  const records = ['a', 'b'].map(id => ({ id, defaultEnvironmentId: id, path: dir }));
+  const registry = createMockWorkspaceRegistry(records);
+  registry.environments = { mainDirectory: () => dir };
+  registry.findByMainDirectory = async cwd => cwd === dir ? records : [];
+  const sc = createMockSessionController();
+  const ctx = buildCtx({ sessionController: sc, workspaceRegistry: registry });
+  const create = args => createDshSession(ctx, createMockStore(), args);
+  for (const cwd of [dir, join(dir, 'sub')]) {
+    assert.equal((await create({ cwd })).code, 'WORKSPACE_AMBIGUOUS');
+  }
+  registry.findByMainDirectory = async () => { throw new Error('offline'); };
+  assert.equal((await create({ cwd: dir })).code, 'WORKSPACE_LOOKUP_FAILED');
+  registry.environments.mainDirectory = () => { throw new Error('missing'); };
+  registry.findByMainDirectory = async () => [records[0]];
+  assert.equal((await create({ cwd: dir })).code, 'WORKSPACE_LOOKUP_FAILED');
+  assert.equal((await create({ workspaceId: 'a' })).code, 'WORKSPACE_LOOKUP_FAILED');
+  assert.equal(sc.calls.create.length, 0);
+});
+
 test('autoRegisterWorkspace:false 的未注册 cwd：不调用 create，降级 { cwd } 且 workspaceResolution=cwd', async () => {
   const { dir, cleanup } = withTempDir('dsh-t4-cwd-');
   const registry = createMockWorkspaceRegistry([{ id: 'ws-1', title: 'other', path: join(dir, 'other') }]);

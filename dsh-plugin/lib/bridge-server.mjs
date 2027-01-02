@@ -649,11 +649,25 @@ function normalizePathKey(targetPath) {
   return key;
 }
 
+// DSH 0.4 owns the directory on the default environment. Never fall back
+// to a stale legacy path when that environment is missing or unreadable.
+function workspaceRecord(registry, record) {
+  if (!record || typeof record !== 'object') return null;
+  const id = record.id || record.workspaceId;
+  if (record.defaultEnvironmentId === undefined) return { ...record, id };
+  let path = '';
+  try {
+    const directory = registry.environments.mainDirectory(record.defaultEnvironmentId);
+    if (typeof directory === 'string' && isAbsolute(directory)) path = directory;
+  } catch { /* an invalid environment contributes no authorized root */ }
+  return { ...record, id, path };
+}
+
 function listWorkspaceRecords(workspaceRegistry) {
   try {
     if (workspaceRegistry && typeof workspaceRegistry.list === 'function') {
       const list = workspaceRegistry.list();
-      if (Array.isArray(list)) return list;
+      if (Array.isArray(list)) return list.map(w => workspaceRecord(workspaceRegistry, w)).filter(Boolean);
       if (typeof list?.then === 'function') void Promise.resolve(list).catch(() => {});
     }
   } catch {
@@ -668,7 +682,7 @@ function findWorkspaceById(workspaceRegistry, id) {
   try {
     if (workspaceRegistry && typeof workspaceRegistry.get === 'function') {
       const hit = workspaceRegistry.get(target);
-      if (hit && (hit.id || hit.path)) return hit;
+      if (hit && (hit.id || hit.workspaceId || hit.path)) return workspaceRecord(workspaceRegistry, hit);
     }
   } catch {
     /* ignore */
@@ -684,29 +698,41 @@ function isAncestorPath(ancestorPath, targetPath) {
   return target.startsWith(`${ancestor}/`);
 }
 
-// T7 三级解析的前两级：精确命中 → 祖先工作区（最长路径前缀）→ 未命中。
-// 返回 { matched, resolution }，resolution ∈ 'exact' | 'ancestor' | ''。
-function findWorkspaceByPathDetailed(workspaceRegistry, targetPath) {
+function workspaceLookupError(ambiguous = false) {
+  return ambiguous
+    ? { ok: false, status: 409, code: 'WORKSPACE_AMBIGUOUS', error: '多个工作区使用相同的主目录，请指定 workspaceId。' }
+    : { ok: false, status: 503, code: 'WORKSPACE_LOOKUP_FAILED', error: '无法核对 DSH 工作区目录，请检查默认环境。' };
+}
+
+// Prefer a unique exact match, then the closest unambiguous ancestor.
+async function findWorkspaceByPathDetailed(workspaceRegistry, targetPath) {
   const target = trimStr(targetPath);
   if (!target) return { matched: null, resolution: '' };
   const absolute = resolve(target);
-  try {
-    if (workspaceRegistry && typeof workspaceRegistry.resolveByPath === 'function') {
-      const hit = workspaceRegistry.resolveByPath(absolute);
-      if (hit && (hit.id || hit.workspaceId)) return { matched: hit, resolution: 'exact' };
+  if (typeof workspaceRegistry?.findByMainDirectory === 'function') {
+    const result = await withTimeoutProbe(() => workspaceRegistry.findByMainDirectory(absolute), 1500);
+    if (!result.ok || !Array.isArray(result.value)) return workspaceLookupError();
+    if (result.value.length > 1) return workspaceLookupError(true);
+    if (result.value.length === 1) {
+      const hit = workspaceRecord(workspaceRegistry, result.value[0]);
+      if (!trimStr(hit?.id) || !hit.path) return workspaceLookupError();
+      return { matched: hit, resolution: 'exact' };
     }
-  } catch {
-    /* ignore */
+  } else if (typeof workspaceRegistry?.resolveByPath === 'function') {
+    const result = await withTimeoutProbe(() => workspaceRegistry.resolveByPath(absolute), 1500);
+    const hit = workspaceRecord(workspaceRegistry, result.value);
+    if (hit?.defaultEnvironmentId !== undefined && !hit.path) return workspaceLookupError();
+    if (hit?.id) return { matched: hit, resolution: 'exact' };
   }
   const key = normalizePathKey(absolute);
   const records = listWorkspaceRecords(workspaceRegistry);
-  for (const ws of records) {
-    if (!ws) continue;
-    if (normalizePathKey(ws.path) === key) return { matched: ws, resolution: 'exact' };
-  }
+  const exact = records.filter(ws => ws.path && normalizePathKey(ws.path) === key);
+  if (exact.length > 1) return workspaceLookupError(true);
+  if (exact.length) return { matched: exact[0], resolution: 'exact' };
 
   let best = null;
   let bestLen = -1;
+  let ambiguous = false;
   for (const ws of records) {
     if (!ws || !trimStr(ws.id)) continue;
     if (!isAncestorPath(ws.path, absolute)) continue;
@@ -714,14 +740,14 @@ function findWorkspaceByPathDetailed(workspaceRegistry, targetPath) {
     if (len > bestLen) {
       best = ws;
       bestLen = len;
+      ambiguous = false;
+    } else if (len === bestLen) {
+      ambiguous = true;
     }
   }
+  if (ambiguous) return workspaceLookupError(true);
   if (best) return { matched: best, resolution: 'ancestor' };
   return { matched: null, resolution: '' };
-}
-
-function findWorkspaceByPath(workspaceRegistry, targetPath) {
-  return findWorkspaceByPathDetailed(workspaceRegistry, targetPath).matched;
 }
 
 /** 生命周期登记文件路径：config > env > 与自定义 discoveryFile 同目录 > 默认 `~/.dsh/dsh-agy-bridge-lifecycle.json`。 */
@@ -1558,9 +1584,10 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
     // 显式 workspaceId 优先；与 cwd 同时给出时按路径一致性判定（行为保持不变）。
     resolvedWorkspaceId = requestedWorkspaceId;
     workspaceResolution = 'exact';
+    const matched = findWorkspaceById(workspaceRegistry, requestedWorkspaceId);
+    if (matched?.defaultEnvironmentId !== undefined && !matched.path) return workspaceLookupError();
     if (requestedCwd) {
       const target = resolve(requestedCwd);
-      const matched = findWorkspaceById(workspaceRegistry, requestedWorkspaceId);
       if (matched && matched.path && normalizePathKey(matched.path) !== normalizePathKey(target)) {
         return { ok: false, status: 400, error: 'workspaceId and cwd point to different locations; pass only one' };
       }
@@ -1568,7 +1595,9 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
   } else if (requestedCwd) {
     // 仅 cwd（T7 三级解析）：精确命中 → 祖先工作区 → 降级 cwd；绝不自动登记工作区。
     const target = resolve(requestedCwd);
-    const { matched, resolution } = findWorkspaceByPathDetailed(workspaceRegistry, target);
+    const lookup = await findWorkspaceByPathDetailed(workspaceRegistry, target);
+    if (lookup.ok === false) return lookup;
+    const { matched, resolution } = lookup;
     if (matched && trimStr(matched.id)) {
       resolvedWorkspaceId = trimStr(matched.id);
       workspaceResolution = resolution || 'exact';
@@ -1587,7 +1616,8 @@ export async function createDshSession(ctx, store, options = {}, deps = {}) {
     } catch {
       /* 目录不可建时降级为 cwd */
     }
-    const colabResolved = findWorkspaceByPathDetailed(workspaceRegistry, colab.path);
+    const colabResolved = await findWorkspaceByPathDetailed(workspaceRegistry, colab.path);
+    if (colabResolved.ok === false) return colabResolved;
     const matched = colabResolved.matched;
     if (matched && trimStr(matched.id)) {
       resolvedWorkspaceId = trimStr(matched.id);
@@ -2818,7 +2848,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     if (typeof registry?.list === 'function') {
       const result = await withTimeoutProbe(() => registry.list(), 1500);
       if (result.ok && Array.isArray(result.value)) {
-        for (const record of result.value) push(record?.path);
+        for (const record of result.value) push(workspaceRecord(registry, record)?.path);
       }
     }
     return roots;
@@ -2831,15 +2861,19 @@ export async function startBridgeServer(ctx, store, config = {}) {
     if (!isAbsolute(raw)) return false;
     if (roots.some(root => isPathWithinRoot(raw, root))) return true;
     const registry = getService(ctx, 'workspaceRegistry');
-    if (typeof registry?.resolveByPath !== 'function') return false;
+    if (typeof registry?.findByMainDirectory !== 'function' && typeof registry?.resolveByPath !== 'function') return false;
     const target = resolveCanonicalPath(raw);
     if (!target.ok || !target.isDirectory) return false;
     const dir = target.canonicalPath;
     if (dir === parse(dir).root || normalizePathKey(dir) === normalizePathKey(homedir())) return false;
     const options = { permission: 'dialogue', deniedRoots: workspacePolicy.listDeniedRoots() };
     if (!matchWorkspaceRoot(raw, [dir], options).ok) return false;
-    const result = await withTimeoutProbe(() => registry.resolveByPath(dir), 1500);
-    const hit = result.value;
+    const modern = typeof registry.findByMainDirectory === 'function';
+    const result = await withTimeoutProbe(() => modern ? registry.findByMainDirectory(dir) : registry.resolveByPath(dir), 1500);
+    if (modern && (!Array.isArray(result.value) || result.value.length !== 1)) return false;
+    const rawHit = modern ? result.value[0] : result.value;
+    const hit = typeof rawHit === 'string' ? rawHit : workspaceRecord(registry, rawHit);
+    if (hit?.defaultEnvironmentId !== undefined && !hit.path) return false;
     if (!result.ok || !trimStr(typeof hit === 'string' ? hit : hit?.id || hit?.workspaceId)) return false;
     const hostRoot = trimStr(hit?.path || hit?.workspaceRoot || hit?.root) || dir;
     if (!isAbsolute(hostRoot) || !matchWorkspaceRoot(raw, [hostRoot], options).ok) return false;
@@ -3622,7 +3656,7 @@ export async function startBridgeServer(ctx, store, config = {}) {
     if (wantMeta) {
       try {
         if (workspaceRegistry && typeof workspaceRegistry.list === 'function') {
-          workspaces = workspaceRegistry.list().map((w) => ({ id: w.id, title: w.title, path: w.path }));
+          workspaces = listWorkspaceRecords(workspaceRegistry).map((w) => ({ id: w.id, title: w.title, path: w.path }));
         }
       } catch {
         /* ignore */

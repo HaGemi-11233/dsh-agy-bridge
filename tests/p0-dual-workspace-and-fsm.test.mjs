@@ -212,8 +212,11 @@ test('WorkspacePolicy：精确优先 → 最长合法祖先匹配，拒绝 UNC/�
   const outside = path.join(base, 'outside');
   fs.mkdirSync(outside, { recursive: true });
   fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
+  const link = path.join(workspace, 'escape-link');
+  let linked = false;
   try {
-    fs.symlinkSync(outside, path.join(workspace, 'escape-link'), 'junction');
+    fs.symlinkSync(outside, link, 'junction');
+    linked = true;
     const escaped = policy.authorizePath({
       permission: 'exec',
       targetPath: path.join(workspace, 'escape-link', 'secret.txt'),
@@ -222,7 +225,14 @@ test('WorkspacePolicy：精确优先 → 最长合法祖先匹配，拒绝 UNC/�
     assert.equal(escaped.httpStatus, 403);
     assert.equal(escaped.code, POLICY_CODES.SYMLINK_ESCAPE_DENIED);
   } catch (error) {
-    if (!['EPERM', 'EACCES', 'EEXIST', 'ENOSYS'].includes(error?.code)) throw error;
+    if (linked || !['EPERM', 'EACCES', 'EEXIST', 'ENOSYS'].includes(error?.code)) throw error;
+  } finally {
+    // A Windows Global junction may look like an ordinary directory to Node.
+    if (linked) {
+      if (fs.lstatSync(link).isSymbolicLink()) fs.unlinkSync(link);
+      else fs.rmdirSync(link);
+      assert.equal(fs.readFileSync(path.join(outside, 'secret.txt'), 'utf8'), 'secret');
+    }
   }
 
   assert.equal(resolveCanonicalPath('', { home }).httpStatus, 403);
